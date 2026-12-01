@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use sled::Db;
 
 const SESSION_SECRET_KEY: &str = "meta:session_secret";
+/// Length of the HMAC session key; anything else stored under `meta:session_secret` is corrupt.
+const SESSION_SECRET_LEN: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -148,9 +150,15 @@ impl Store {
 
     pub fn ensure_session_secret(&self) -> Result<Vec<u8>> {
         if let Some(encoded) = self.get_str(SESSION_SECRET_KEY)? {
-            return Ok(base64::engine::general_purpose::STANDARD.decode(encoded)?);
+            // A stored value that does not decode to exactly 32 bytes is corrupt: never hand out
+            // an HMAC key of the wrong length (an empty or truncated key is trivially forgeable).
+            if let Ok(secret) = base64::engine::general_purpose::STANDARD.decode(encoded) {
+                if secret.len() == SESSION_SECRET_LEN {
+                    return Ok(secret);
+                }
+            }
         }
-        let secret = rand::random::<[u8; 32]>();
+        let secret = rand::random::<[u8; SESSION_SECRET_LEN]>();
         self.set_str(
             SESSION_SECRET_KEY,
             &base64::engine::general_purpose::STANDARD.encode(secret),
@@ -268,6 +276,41 @@ mod tests {
         };
         let s = store(d.path());
         assert_eq!(s.ensure_session_secret().unwrap(), secret);
+    }
+
+    /// Seeds `meta:session_secret` with `corrupt`, then asserts `ensure_session_secret`
+    /// replaces it with a persisted 32-byte secret instead of handing the corrupt key back.
+    fn assert_corrupt_secret_is_regenerated(corrupt: &[u8]) {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        let encoded = base64::engine::general_purpose::STANDARD.encode(corrupt);
+        s.set_str("meta:session_secret", &encoded).unwrap();
+
+        let secret = s.ensure_session_secret().unwrap();
+        assert_eq!(secret.len(), 32);
+        assert_ne!(secret.as_slice(), corrupt);
+
+        let stored = s.get_str("meta:session_secret").unwrap().unwrap();
+        assert_ne!(stored, encoded);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&stored)
+                .unwrap(),
+            secret
+        );
+
+        // Regenerated value is persisted, not recomputed per call.
+        assert_eq!(s.ensure_session_secret().unwrap(), secret);
+    }
+
+    #[test]
+    fn empty_session_secret_is_regenerated() {
+        assert_corrupt_secret_is_regenerated(&[]);
+    }
+
+    #[test]
+    fn short_session_secret_is_regenerated() {
+        assert_corrupt_secret_is_regenerated(&[1, 2, 3, 4]);
     }
 
     #[test]

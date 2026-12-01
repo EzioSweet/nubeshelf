@@ -12,6 +12,9 @@ use super::{GraphError, TokenManager};
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 pub const DEFAULT_MAX_ITEMS: usize = 2000;
+/// Marker carried in `GraphError::Upstream` when a body exceeded the caller's limit; callers map it
+/// to 413 rather than to a 502, since the drive did nothing wrong.
+pub const TOO_LARGE: &str = "too_large";
 /// Longest upstream body kept in an error message, so a large HTML error page never reaches the logs.
 const BODY_EXCERPT_CHARS: usize = 200;
 const CHILDREN_SELECT: &str = "id,name,size,folder,file,image,video,audio,lastModifiedDateTime";
@@ -145,7 +148,7 @@ impl Graph {
             .await
             .map_err(|error| GraphError::Upstream(error.to_string()))?;
         if body.len() > limit {
-            return Err(GraphError::Upstream("too_large".to_string()));
+            return Err(GraphError::Upstream(TOO_LARGE.to_string()));
         }
         Ok(body.to_vec())
     }

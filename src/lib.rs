@@ -25,6 +25,9 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub secret: Vec<u8>,
     pub http: reqwest::Client,
+    /// Used only to fetch presigned URLs for streaming. It carries no total deadline — see
+    /// `STREAM_READ_TIMEOUT` — because a video transfer legitimately outlives any request budget.
+    pub stream_http: reqwest::Client,
     pub tokens: Arc<TokenManager>,
     pub graph: Arc<Graph>,
     pub guard: Arc<Guard>,
@@ -32,6 +35,15 @@ pub struct AppState {
 }
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A stream is bounded per read, not in total: a stalled CDN still aborts after 30 s of silence,
+/// while a long transfer stays alive for as long as bytes keep arriving. A total timeout here would
+/// truncate every download larger than 30 s of bandwidth.
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a proxied request may take to produce response headers, so an unresponsive host does not
+/// hold a connection open forever before the body starts.
+const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The largest JSON request body any handler accepts. Every payload here is a handful of short
 /// strings, so 1 MiB is generous and keeps a hostile caller from buffering arbitrarily much.
@@ -90,6 +102,11 @@ pub fn build_app_state_with(
         .timeout(HTTP_TIMEOUT)
         .build()
         .context("build http client")?;
+    let stream_http = reqwest::Client::builder()
+        .connect_timeout(STREAM_CONNECT_TIMEOUT)
+        .read_timeout(STREAM_READ_TIMEOUT)
+        .build()
+        .context("build streaming http client")?;
     let store = Arc::new(Store::open(data_dir)?);
     let secret = store.ensure_session_secret()?;
     let settings = Settings::load(&store)?;
@@ -112,6 +129,7 @@ pub fn build_app_state_with(
         store,
         secret,
         http,
+        stream_http,
         tokens,
         graph,
         guard,

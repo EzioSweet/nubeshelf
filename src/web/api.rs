@@ -3,12 +3,13 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use actix_web::cookie::{time, Cookie, CookieBuilder, SameSite};
+use actix_web::http::header;
 use actix_web::{get, post, web, HttpRequest, HttpResponse, ResponseError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLockReadGuard;
 
-use crate::graph::{GraphError, ItemKind, ListResult, REFRESH_TOKEN_KEY};
+use crate::graph::{GraphError, ItemKind, ListResult, REFRESH_TOKEN_KEY, TOO_LARGE};
 use crate::store::{Settings, StreamMode};
 use crate::util::normalize_path;
 use crate::web::cookies::{
@@ -16,6 +17,7 @@ use crate::web::cookies::{
     SESSION_COOKIE, UNLOCK_COOKIE,
 };
 use crate::web::guard::filter_hidden;
+use crate::web::stream::{basename, content_disposition, fetch, mime_for, proxy};
 use crate::AppState;
 
 const DEFAULT_TENANT: &str = "organizations";
@@ -25,6 +27,8 @@ pub struct ApiError {
     status: actix_web::http::StatusCode,
     code: &'static str,
     message: String,
+    /// Set only for `locked`, so the UI can address the directory that demands a password.
+    locked_at: Option<String>,
 }
 
 impl ApiError {
@@ -37,6 +41,20 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            locked_at: None,
+        }
+    }
+
+    /// 403 `locked`: the path is inside a directory whose `.password` has not been entered.
+    ///
+    /// The status keeps it distinguishable from a 401 (which the browser answers with the site
+    /// password screen) while `lockedAt` names the exact directory to unlock.
+    pub fn locked(locked_at: impl Into<String>) -> Self {
+        Self {
+            status: actix_web::http::StatusCode::FORBIDDEN,
+            code: "locked",
+            message: "该目录已加锁，请先解锁".to_string(),
+            locked_at: Some(locked_at.into()),
         }
     }
 
@@ -120,9 +138,11 @@ impl ResponseError for ApiError {
     }
 
     fn error_response(&self) -> HttpResponse {
-        HttpResponse::build(self.status).json(json!({
-            "error": { "code": self.code, "message": self.message }
-        }))
+        let mut error = json!({ "code": self.code, "message": self.message });
+        if let Some(locked_at) = self.locked_at.as_ref() {
+            error["lockedAt"] = json!(locked_at);
+        }
+        HttpResponse::build(self.status).json(json!({ "error": error }))
     }
 }
 
@@ -243,6 +263,12 @@ fn constant_time_eq(secret: &[u8], left: &str, right: &str) -> bool {
 
 async fn settings_snapshot(state: &AppState) -> Settings {
     state.settings.read().await.clone()
+}
+
+/// The stream mode, read without cloning the rest of the settings (which carry the site password
+/// and the Azure secret) on a path that runs once per media request.
+async fn stream_mode(state: &AppState) -> StreamMode {
+    state.settings.read().await.stream_mode
 }
 
 fn authorized(state: &AppState) -> Result<bool, ApiError> {
@@ -618,6 +644,192 @@ pub async fn list(
         .insert(path.clone(), Arc::clone(&result))
         .await;
     Ok(HttpResponse::Ok().json(ListResponse::listed(path, &result)))
+}
+
+/// The path of a single file, resolved for every content endpoint.
+///
+/// The order is fixed and security-relevant: session, then normalization, then the lock check.
+/// The lock walk runs before any Graph content call and its error is propagated — a failed probe
+/// must never be read as "unlocked".
+async fn file_path(
+    req: &HttpRequest,
+    state: &AppState,
+    query_path: &str,
+) -> Result<String, ApiError> {
+    if !session_ok(req, state) {
+        return Err(ApiError::unauthorized("请先登录"));
+    }
+    let requested = if query_path.is_empty() {
+        "/"
+    } else {
+        query_path
+    };
+    let path = normalize_path(requested)
+        .map_err(|error| ApiError::bad_request(format!("路径无效：{error}")))?;
+
+    let unlocked = unlocked_paths(req, state);
+    if let Some(locked_at) = state
+        .guard
+        .locked_at(&path, &unlocked)
+        .await
+        .map_err(graph_error)?
+    {
+        return Err(ApiError::locked(locked_at));
+    }
+    Ok(path)
+}
+
+/// The presigned download URL of `path`, cached for 45 minutes as the CDN URLs stay valid for
+/// about an hour. Concurrent callers share one Graph request.
+async fn download_url(state: &AppState, path: &str) -> Result<String, ApiError> {
+    state
+        .caches
+        .urls
+        .try_get_with(path.to_string(), state.graph.download_url(path))
+        .await
+        .map_err(|error| graph_error((*error).clone()))
+}
+
+/// The client's `Range` value, verbatim, or `None` when absent or not ASCII.
+///
+/// It is forwarded as-is: rewriting byte ranges would break players that rely on open-ended or
+/// suffix forms, and the CDN is the only party that can decide what a range means.
+fn request_range(req: &HttpRequest) -> Option<String> {
+    req.headers()
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+/// 302 to an upstream-supplied URL.
+///
+/// The URL is re-serialized from its parsed form before it becomes a header: `Url` normalizes away
+/// tabs, CR and LF, so a hostile Graph answer can neither split the header nor point the browser at
+/// a scheme we did not intend (`javascript:`, `data:`).
+fn redirect_to(url: &str) -> Result<HttpResponse, ApiError> {
+    let parsed = url::Url::parse(url)
+        .map_err(|error| ApiError::upstream(format!("上游返回的地址无效：{error}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ApiError::upstream("上游返回的地址协议不受支持"));
+    }
+    Ok(HttpResponse::Found()
+        .insert_header((header::LOCATION, parsed.as_str()))
+        .finish())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StreamQuery {
+    #[serde(default)]
+    path: String,
+    /// `download=1` forces the proxy path; see `wants_download`.
+    #[serde(default)]
+    download: Option<String>,
+}
+
+/// `download=1` (or the bare/`true` spelling) asks for a saved file rather than playback.
+///
+/// A download is always proxied, even in redirect mode: the presigned URL's own
+/// `Content-Disposition` is not ours to set, and the browser would otherwise save a meaningless
+/// name.
+fn wants_download(query: &StreamQuery) -> bool {
+    query
+        .download
+        .as_deref()
+        .is_some_and(|value| matches!(value, "" | "1" | "true"))
+}
+
+/// `GET /api/stream`: playback via redirect or proxy, or a forced download.
+#[get("/api/stream")]
+pub async fn stream_file(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    query: web::Query<StreamQuery>,
+) -> Result<HttpResponse, ApiError> {
+    let path = file_path(&req, &state, &query.path).await?;
+    let url = download_url(&state, &path).await?;
+    let download = wants_download(&query);
+
+    if !download && stream_mode(&state).await == StreamMode::Redirect {
+        return redirect_to(&url);
+    }
+
+    let range = request_range(&req);
+    let upstream = fetch(&state.stream_http, &url, range.as_deref()).await?;
+    let disposition = download.then(|| content_disposition("attachment", basename(&path)));
+    Ok(proxy(upstream, disposition.as_deref(), None))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PathQuery {
+    #[serde(default)]
+    path: String,
+}
+
+/// `GET /api/preview`: inline rendering, always proxied and always typed by the file extension.
+///
+/// Redirect mode is not an option here: Microsoft decides the headers of a redirect, and a browser
+/// shown `application/octet-stream` cannot render a PDF inline.
+#[get("/api/preview")]
+pub async fn preview_file(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    query: web::Query<PathQuery>,
+) -> Result<HttpResponse, ApiError> {
+    let path = file_path(&req, &state, &query.path).await?;
+    let url = download_url(&state, &path).await?;
+    let disposition = content_disposition("inline", basename(&path));
+    let content_type = mime_for(&path);
+
+    let range = request_range(&req);
+    let upstream = fetch(&state.stream_http, &url, range.as_deref()).await?;
+    Ok(proxy(upstream, Some(&disposition), Some(&content_type)))
+}
+
+/// Text previews stop here; a larger file is refused rather than buffered.
+const RAW_LIMIT: usize = 1024 * 1024;
+
+/// `GET /api/raw`: the file body as UTF-8 text, at most 1 MiB.
+#[get("/api/raw")]
+pub async fn raw_text(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    query: web::Query<PathQuery>,
+) -> Result<HttpResponse, ApiError> {
+    let path = file_path(&req, &state, &query.path).await?;
+    let content = state
+        .graph
+        .fetch_content(&path, RAW_LIMIT)
+        .await
+        // The drive answered; the file is just too big to preview, which is a 413 and not a 502.
+        .map_err(|error| match error {
+            GraphError::Upstream(detail) if detail == TOO_LARGE => {
+                ApiError::too_large("文件超过 1 MiB，无法在线预览")
+            }
+            other => graph_error(other),
+        })?;
+    Ok(HttpResponse::Ok()
+        .insert_header((header::CONTENT_TYPE, "text/plain; charset=utf-8"))
+        .body(content))
+}
+
+/// `GET /api/thumb`: a redirect to the presigned thumbnail, cached for 30 minutes.
+#[get("/api/thumb")]
+pub async fn thumb_url(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    query: web::Query<PathQuery>,
+) -> Result<HttpResponse, ApiError> {
+    let path = file_path(&req, &state, &query.path).await?;
+    let url = state
+        .caches
+        .thumbs
+        .try_get_with(path.clone(), state.graph.thumbnail_url(&path))
+        .await
+        .map_err(|error| graph_error((*error).clone()))?;
+    match url {
+        Some(url) => redirect_to(&url),
+        None => Err(ApiError::not_found("该文件没有缩略图")),
+    }
 }
 
 #[cfg(test)]

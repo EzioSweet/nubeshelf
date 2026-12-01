@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use actix_web::cookie::{time, Cookie, CookieBuilder, SameSite};
@@ -7,11 +8,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLockReadGuard;
 
-use crate::graph::REFRESH_TOKEN_KEY;
+use crate::graph::{GraphError, ItemKind, ListResult, REFRESH_TOKEN_KEY};
 use crate::store::{Settings, StreamMode};
+use crate::util::normalize_path;
 use crate::web::cookies::{
-    hmac_sha256, sign_session, verify_session, COOKIE_TTL_SECS, SESSION_COOKIE,
+    hmac_sha256, sign_session, verify_session, verify_unlock, COOKIE_TTL_SECS, SESSION_COOKIE,
+    UNLOCK_COOKIE,
 };
+use crate::web::guard::filter_hidden;
 use crate::AppState;
 
 const DEFAULT_TENANT: &str = "organizations";
@@ -374,6 +378,133 @@ pub async fn me(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResp
         authenticated: session_ok(&req, &state),
         site_auth_required: !settings.site_password.is_empty(),
     }))
+}
+
+/// Maps a Graph failure onto the shared envelope. A missing authorization is an upstream problem
+/// from the caller's point of view — the instance simply cannot reach the drive — so it is a 502
+/// with code `upstream` rather than a 401 that would suggest the caller's own session is bad.
+fn graph_error(error: GraphError) -> ApiError {
+    match error {
+        GraphError::NotFound => ApiError::not_found("资源不存在"),
+        GraphError::Unauthorized => ApiError::unauthorized("OneDrive 授权已失效，请重新授权"),
+        GraphError::NotConfigured => ApiError::upstream("OneDrive 尚未授权"),
+        GraphError::Upstream(detail) => ApiError::upstream(format!("上游请求失败：{detail}")),
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListItem {
+    id: String,
+    name: String,
+    kind: ItemKind,
+    size: Option<u64>,
+    modified: Option<String>,
+    /// Always `null` until progress tracking lands; the field is part of the wire contract.
+    progress: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListResponse {
+    path: String,
+    locked: bool,
+    locked_at: Option<String>,
+    truncated: bool,
+    items: Vec<ListItem>,
+}
+
+impl ListResponse {
+    fn locked(path: String, locked_at: String) -> Self {
+        Self {
+            path,
+            locked: true,
+            locked_at: Some(locked_at),
+            truncated: false,
+            items: Vec::new(),
+        }
+    }
+
+    fn listed(path: String, result: &ListResult) -> Self {
+        Self {
+            path,
+            locked: false,
+            locked_at: None,
+            truncated: result.truncated,
+            items: filter_hidden(result.items.clone())
+                .into_iter()
+                .map(|item| ListItem {
+                    id: item.id,
+                    name: item.name,
+                    kind: item.kind,
+                    size: item.size,
+                    modified: item.modified,
+                    progress: None,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    #[serde(default)]
+    path: String,
+}
+
+/// The `unlocked` cookie's paths, or an empty list for any missing/invalid/expired cookie.
+fn unlocked_paths(req: &HttpRequest, state: &AppState) -> Vec<String> {
+    req.cookie(UNLOCK_COOKIE)
+        .and_then(|cookie| verify_unlock(&state.secret, cookie.value(), unix_now()))
+        .map(|payload| payload.paths)
+        .unwrap_or_default()
+}
+
+#[get("/api/list")]
+pub async fn list(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    query: web::Query<ListQuery>,
+) -> Result<HttpResponse, ApiError> {
+    if !session_ok(&req, &state) {
+        return Err(ApiError::unauthorized("请先登录"));
+    }
+    let raw = if query.path.is_empty() {
+        "/"
+    } else {
+        &query.path
+    };
+    let path =
+        normalize_path(raw).map_err(|error| ApiError::bad_request(format!("路径无效：{error}")))?;
+
+    // The lock check comes first and its failure is never swallowed: a probe error must not let an
+    // unfiltered listing through, and a locked directory must not be served from the list cache.
+    let unlocked = unlocked_paths(&req, &state);
+    if let Some(locked_at) = state
+        .guard
+        .locked_at(&path, &unlocked)
+        .await
+        .map_err(graph_error)?
+    {
+        return Ok(HttpResponse::Ok().json(ListResponse::locked(path, locked_at)));
+    }
+
+    if let Some(cached) = state.caches.lists.get(&path).await {
+        return Ok(HttpResponse::Ok().json(ListResponse::listed(path, &cached)));
+    }
+
+    let result = state
+        .graph
+        .list_children(&path)
+        .await
+        .map_err(graph_error)?;
+    let result = Arc::new(result);
+    state
+        .caches
+        .lists
+        .insert(path.clone(), Arc::clone(&result))
+        .await;
+    Ok(HttpResponse::Ok().json(ListResponse::listed(path, &result)))
 }
 
 #[cfg(test)]

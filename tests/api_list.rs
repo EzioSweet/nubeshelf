@@ -406,7 +406,9 @@ async fn a_rejected_refresh_token_asks_for_reauthorization_without_a_401() {
     // 401 would send the browser to the site-password screen, which cannot fix a dead token.
     assert_ne!(res.status, StatusCode::UNAUTHORIZED);
     assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(res.error_code(), "internal");
+    // The code, not only the status, has to say "re-authorize": a routine token expiry must stay
+    // distinguishable from a genuine server bug (`internal`).
+    assert_eq!(res.error_code(), "reauthorize");
     assert!(res.json()["error"]["message"]
         .as_str()
         .unwrap_or_default()
@@ -437,6 +439,35 @@ async fn an_unlocked_cookie_lifts_the_lock_on_that_directory() {
     assert_eq!(res.status, StatusCode::OK);
     assert_eq!(res.json()["locked"], false);
     assert_eq!(res.names(), ["a.txt".to_string()]);
+}
+
+#[actix_web::test]
+async fn an_unlocked_ancestor_lifts_the_lock_for_its_descendants() {
+    let f = Fixture::new().await;
+    f.authorized("").await;
+    f.mount_locked("/a").await;
+    f.mount_children("/a/b", json!({"value": [file("1", "b.txt")]}), 1)
+        .await;
+
+    // The cookie names the locked ancestor, not the request path: unlocking `/a` must also open
+    // everything reachable through it, otherwise the UI would have to unlock each child in turn.
+    let token = one_go::web::cookies::sign_unlock(
+        &f.state.secret,
+        one_go::web::api::unix_now() + 60,
+        &["/a".to_string()],
+    );
+    let res = send(
+        &f.state,
+        test::TestRequest::get()
+            .uri("/api/list?path=/a/b")
+            .cookie(Cookie::new("unlocked", token)),
+    )
+    .await;
+
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json()["locked"], false);
+    assert!(res.json()["lockedAt"].is_null());
+    assert_eq!(res.names(), ["b.txt".to_string()]);
 }
 
 #[actix_web::test]

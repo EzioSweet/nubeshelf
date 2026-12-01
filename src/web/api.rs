@@ -93,6 +93,19 @@ impl ApiError {
             message,
         )
     }
+
+    /// 500 with the `reauthorize` code: the OneDrive credential is dead and only the user can renew it.
+    ///
+    /// Shares the 500 status with `internal` so the frontend never mistakes it for a lost site
+    /// session, but carries its own code so a routine token expiry stays distinguishable from a
+    /// server bug.
+    pub fn reauthorize(message: impl Into<String>) -> Self {
+        Self::new(
+            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "reauthorize",
+            message,
+        )
+    }
 }
 
 impl fmt::Display for ApiError {
@@ -380,16 +393,18 @@ pub async fn me(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResp
     }))
 }
 
-/// Maps a Graph failure onto the shared envelope.
+/// Maps a Graph failure onto the shared envelope. Shared by every Graph-backed handler.
 ///
-/// A rejected or missing OneDrive authorization is never the caller's fault and never a 401: the
-/// browser treats 401 as "the site session is gone" and bounces to the site-password screen, which
-/// cannot fix a dead refresh token. `NotConfigured` and `Upstream` are 502 `upstream`; a rejected
-/// credential is 500 `internal` with a re-authorize prompt, matching the spec's error mapping.
-fn graph_error(error: GraphError) -> ApiError {
+/// - `NotFound` → 404 `not_found`: the item or directory is gone.
+/// - `Unauthorized` → 500 `reauthorize`: the refresh token was rejected; the UI must ask for a new
+///   authorization. Never a 401 — the browser treats 401 as "the site session is gone" and bounces
+///   to the site-password screen, which cannot fix a dead refresh token.
+/// - `NotConfigured` → 502 `upstream`: no OneDrive authorization has been stored yet.
+/// - `Upstream(detail)` → 502 `upstream`: Graph answered with an error; `detail` is passed through.
+pub(crate) fn graph_error(error: GraphError) -> ApiError {
     match error {
         GraphError::NotFound => ApiError::not_found("资源不存在"),
-        GraphError::Unauthorized => ApiError::internal("OneDrive 授权已失效，请重新授权"),
+        GraphError::Unauthorized => ApiError::reauthorize("OneDrive 授权已失效，请重新授权"),
         GraphError::NotConfigured => ApiError::upstream("OneDrive 尚未授权"),
         GraphError::Upstream(detail) => ApiError::upstream(format!("上游请求失败：{detail}")),
     }

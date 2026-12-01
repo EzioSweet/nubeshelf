@@ -1,0 +1,14 @@
+pub mod cli;
+
+use actix_web::{get, web, HttpResponse, Responder};
+
+#[get("/api/health")]
+async fn health() -> impl Responder {
+    HttpResponse::Ok()
+        .content_type("application/json")
+        .body(r#"{"ok":true}"#)
+}
+
+pub fn configure_app(cfg: &mut web::ServiceConfig) {
+    cfg.service(health);
+}

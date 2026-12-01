@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod cli;
 pub mod graph;
 pub mod store;

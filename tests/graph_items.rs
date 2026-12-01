@@ -1,0 +1,593 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use one_go::graph::{Graph, GraphError, Item, ItemKind, OAuthEndpoints, TokenManager};
+use one_go::store::{Settings, Store};
+use serde_json::{json, Value};
+use tokio::sync::RwLock;
+use wiremock::matchers::{bearer_token, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const TENANT: &str = "contoso-tenant";
+const TOKEN_PATH: &str = "/contoso-tenant/oauth2/v2.0/token";
+const LIST_SELECT: &str = "id,name,size,folder,file,image,video,audio,lastModifiedDateTime";
+
+struct Fixture {
+    server: MockServer,
+    graph: Graph,
+    base: String,
+    _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    async fn new(max_items: usize) -> Self {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        store.set_str("meta:refresh_token", "rt1").unwrap();
+        let settings = Settings {
+            tenant: TENANT.to_string(),
+            client_id: "client-id".to_string(),
+            client_secret: "client-secret".to_string(),
+            ..Settings::default()
+        };
+        settings.save(&store).unwrap();
+        let tokens = Arc::new(TokenManager::new(
+            reqwest::Client::new(),
+            store,
+            Arc::new(RwLock::new(settings)),
+            OAuthEndpoints { base: server.uri() },
+        ));
+        Mock::given(method("POST"))
+            .and(path(TOKEN_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "at",
+                "expires_in": 3600,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let base = format!("{}/v1.0", server.uri());
+        let graph = Graph::new(reqwest::Client::new(), tokens, base.clone(), max_items);
+        Self {
+            server,
+            graph,
+            base,
+            _dir: dir,
+        }
+    }
+
+    async fn mount_get(&self, request_path: &str, template: ResponseTemplate, times: u64) {
+        Mock::given(method("GET"))
+            .and(path(request_path))
+            .respond_with(template)
+            .expect(times)
+            .mount(&self.server)
+            .await;
+    }
+
+    async fn mount_json(&self, request_path: &str, status: u16, body: Value, times: u64) {
+        self.mount_get(
+            request_path,
+            ResponseTemplate::new(status).set_body_json(body),
+            times,
+        )
+        .await;
+    }
+
+    async fn get_request_urls(&self) -> Vec<String> {
+        self.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method == wiremock::http::Method::GET)
+            .map(|request| request.url.to_string())
+            .collect()
+    }
+}
+
+fn file(id: &str, name: &str) -> Value {
+    json!({"id": id, "name": name, "file": {"mimeType": "text/plain"}, "size": 10})
+}
+
+#[tokio::test]
+async fn lists_all_pages_folders_first_then_name_case_insensitively() {
+    let fixture = Fixture::new(100).await;
+    let next_link = format!("{}/page2", fixture.base);
+    Mock::given(method("GET"))
+        .and(path("/v1.0/root/children"))
+        .and(bearer_token("at"))
+        .and(query_param("$select", LIST_SELECT))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                file("1", "b.TXT"),
+                {"id": "2", "name": "Photos", "folder": {"childCount": 1}},
+            ],
+            "@odata.nextLink": next_link,
+        })))
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+    fixture
+        .mount_json(
+            "/v1.0/page2",
+            200,
+            json!({
+                "value": [
+                    {"id": "3", "name": "apple.txt", "file": {}, "size": 1},
+                    {"id": "4", "name": "docs", "folder": {"childCount": 0}},
+                    {
+                        "id": "5",
+                        "name": "clip.mp4",
+                        "video": {"duration": 1},
+                        "size": 5,
+                        "lastModifiedDateTime": "2024-05-01T00:00:00Z",
+                    },
+                    {"id": "6", "name": "song.mp3", "audio": {}},
+                    {"id": "7", "name": "pic.jpg", "image": {}},
+                ],
+            }),
+            1,
+        )
+        .await;
+
+    let result = fixture.graph.list_children("/").await.unwrap();
+
+    assert!(!result.truncated);
+    let names: Vec<&str> = result.items.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "docs",
+            "Photos",
+            "apple.txt",
+            "b.TXT",
+            "clip.mp4",
+            "pic.jpg",
+            "song.mp3"
+        ]
+    );
+    let kinds: Vec<ItemKind> = result.items.iter().map(|item| item.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            ItemKind::Folder,
+            ItemKind::Folder,
+            ItemKind::File,
+            ItemKind::File,
+            ItemKind::Video,
+            ItemKind::Image,
+            ItemKind::Audio,
+        ]
+    );
+    let clip = result
+        .items
+        .iter()
+        .find(|item| item.name == "clip.mp4")
+        .unwrap();
+    assert_eq!(clip.id, "5");
+    assert_eq!(clip.size, Some(5));
+    assert_eq!(clip.modified.as_deref(), Some("2024-05-01T00:00:00Z"));
+}
+
+#[tokio::test]
+async fn non_root_listing_uses_the_escaped_path_form() {
+    let fixture = Fixture::new(100).await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/root:/my%20photos:/children"))
+        .and(query_param("$select", LIST_SELECT))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [{"id": "1", "name": "nested", "folder": {"childCount": 0}}],
+        })))
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+
+    let result = fixture.graph.list_children("/my photos/").await.unwrap();
+
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].name, "nested");
+    assert_eq!(result.items[0].kind, ItemKind::Folder);
+}
+
+#[tokio::test]
+async fn stops_at_max_items_and_flags_truncated() {
+    let fixture = Fixture::new(5).await;
+    let next_link = format!("{}/page2", fixture.base);
+    fixture
+        .mount_json(
+            "/v1.0/root/children",
+            200,
+            json!({
+                "value": [file("1", "a"), file("2", "b"), file("3", "c")],
+                "@odata.nextLink": next_link,
+            }),
+            1,
+        )
+        .await;
+    fixture
+        .mount_json(
+            "/v1.0/page2",
+            200,
+            json!({"value": [file("4", "d"), file("5", "e"), file("6", "f")]}),
+            1,
+        )
+        .await;
+
+    let result = fixture.graph.list_children("/").await.unwrap();
+
+    assert_eq!(result.items.len(), 5);
+    let names: Vec<&str> = result.items.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(names, ["a", "b", "c", "d", "e"]);
+    assert!(result.truncated);
+}
+
+#[tokio::test]
+async fn exactly_max_items_without_more_is_not_truncated() {
+    let fixture = Fixture::new(3).await;
+    fixture
+        .mount_json(
+            "/v1.0/root/children",
+            200,
+            json!({"value": [file("1", "a"), file("2", "b"), file("3", "c")]}),
+            1,
+        )
+        .await;
+
+    let result = fixture.graph.list_children("/").await.unwrap();
+
+    assert_eq!(result.items.len(), 3);
+    assert!(!result.truncated);
+}
+
+#[tokio::test]
+async fn self_referential_next_link_terminates() {
+    let fixture = Fixture::new(100).await;
+    let url = format!(
+        "{}/root:/loop:/children?$select={}",
+        fixture.base, LIST_SELECT
+    );
+    Mock::given(method("GET"))
+        .and(path("/v1.0/root:/loop:/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [file("1", "a")],
+            "@odata.nextLink": url,
+        })))
+        .mount(&fixture.server)
+        .await;
+
+    let result = tokio::time::timeout(Duration::from_secs(2), fixture.graph.list_children("/loop"))
+        .await
+        .expect("list_children did not terminate")
+        .unwrap();
+
+    assert_eq!(result.items.len(), 1);
+    assert!(result.truncated);
+    assert_eq!(fixture.get_request_urls().await.len(), 1);
+}
+
+#[tokio::test]
+async fn mutually_referencing_next_links_terminate() {
+    let fixture = Fixture::new(100).await;
+    let first = format!(
+        "{}/root:/loop:/children?$select={}",
+        fixture.base, LIST_SELECT
+    );
+    let second = format!("{}/loop-again", fixture.base);
+    Mock::given(method("GET"))
+        .and(path("/v1.0/root:/loop:/children"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [file("1", "a")],
+            "@odata.nextLink": second,
+        })))
+        .mount(&fixture.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/loop-again"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [file("2", "b")],
+            "@odata.nextLink": first,
+        })))
+        .mount(&fixture.server)
+        .await;
+
+    let result = tokio::time::timeout(Duration::from_secs(2), fixture.graph.list_children("/loop"))
+        .await
+        .expect("list_children did not terminate")
+        .unwrap();
+
+    assert_eq!(result.items.len(), 2);
+    assert!(result.truncated);
+    assert_eq!(fixture.get_request_urls().await.len(), 2);
+}
+
+#[tokio::test]
+async fn empty_page_with_a_fresh_next_link_terminates() {
+    let fixture = Fixture::new(100).await;
+    let second = format!("{}/empty-1", fixture.base);
+    let third = format!("{}/empty-2", fixture.base);
+    fixture
+        .mount_json(
+            "/v1.0/root/children",
+            200,
+            json!({"value": [file("1", "a")], "@odata.nextLink": second}),
+            1,
+        )
+        .await;
+    fixture
+        .mount_json(
+            "/v1.0/empty-1",
+            200,
+            json!({"value": [], "@odata.nextLink": third}),
+            1,
+        )
+        .await;
+
+    let result = tokio::time::timeout(Duration::from_secs(2), fixture.graph.list_children("/"))
+        .await
+        .expect("list_children did not terminate")
+        .unwrap();
+
+    assert_eq!(result.items.len(), 1);
+    assert!(result.truncated);
+    assert_eq!(fixture.get_request_urls().await.len(), 2);
+}
+
+#[tokio::test]
+async fn missing_directory_is_not_found() {
+    let fixture = Fixture::new(100).await;
+    fixture
+        .mount_json(
+            "/v1.0/root:/gone:/children",
+            404,
+            json!({"error": {"code": "itemNotFound"}}),
+            1,
+        )
+        .await;
+
+    assert_eq!(
+        fixture.graph.list_children("/gone").await,
+        Err(GraphError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn unauthorized_response_is_unauthorized() {
+    let fixture = Fixture::new(100).await;
+    fixture
+        .mount_json(
+            "/v1.0/root/children",
+            401,
+            json!({"error": {"code": "InvalidAuthenticationToken"}}),
+            1,
+        )
+        .await;
+
+    assert_eq!(
+        fixture.graph.list_children("/").await,
+        Err(GraphError::Unauthorized)
+    );
+}
+
+#[tokio::test]
+async fn server_error_is_upstream_with_a_short_body_excerpt() {
+    let fixture = Fixture::new(100).await;
+    fixture
+        .mount_get(
+            "/v1.0/root/children",
+            ResponseTemplate::new(503).set_body_string("x".repeat(1000)),
+            1,
+        )
+        .await;
+
+    let error = fixture.graph.list_children("/").await.unwrap_err();
+    let GraphError::Upstream(message) = error else {
+        panic!("expected Upstream, got {error:?}");
+    };
+    assert!(message.contains("503"), "{message}");
+    assert!(message.len() < 300, "excerpt was not truncated: {message}");
+}
+
+#[tokio::test]
+async fn fetch_content_over_limit_is_too_large() {
+    let fixture = Fixture::new(100).await;
+    fixture
+        .mount_get(
+            "/v1.0/root:/big.bin:/content",
+            ResponseTemplate::new(200).set_body_string("0123456789"),
+            1,
+        )
+        .await;
+
+    assert_eq!(
+        fixture.graph.fetch_content("/big.bin", 4).await,
+        Err(GraphError::Upstream("too_large".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn fetch_content_follows_the_download_redirect_within_the_limit() {
+    let fixture = Fixture::new(100).await;
+    let location = format!("{}/download/file", fixture.base);
+    fixture
+        .mount_get(
+            "/v1.0/root:/small.bin:/content",
+            ResponseTemplate::new(302).insert_header("location", location.as_str()),
+            1,
+        )
+        .await;
+    fixture
+        .mount_get(
+            "/v1.0/download/file",
+            ResponseTemplate::new(200).set_body_string("payload"),
+            1,
+        )
+        .await;
+
+    assert_eq!(
+        fixture
+            .graph
+            .fetch_content("/small.bin", 100)
+            .await
+            .unwrap(),
+        b"payload"
+    );
+}
+
+#[tokio::test]
+async fn thumbnails_prefer_large_then_medium_then_small() {
+    let fixture = Fixture::new(100).await;
+    fixture
+        .mount_json(
+            "/v1.0/root:/large.png:/thumbnails",
+            200,
+            json!({"value": [{
+                "id": "0",
+                "large": {"url": "https://cdn/large"},
+                "medium": {"url": "https://cdn/medium"},
+                "small": {"url": "https://cdn/small"},
+            }]}),
+            1,
+        )
+        .await;
+    fixture
+        .mount_json(
+            "/v1.0/root:/medium.png:/thumbnails",
+            200,
+            json!({"value": [{
+                "id": "0",
+                "medium": {"url": "https://cdn/medium"},
+                "small": {"url": "https://cdn/small"},
+            }]}),
+            1,
+        )
+        .await;
+    fixture
+        .mount_json(
+            "/v1.0/root:/none.png:/thumbnails",
+            404,
+            json!({"error": {"code": "itemNotFound"}}),
+            1,
+        )
+        .await;
+
+    assert_eq!(
+        fixture.graph.thumbnail_url("/large.png").await.unwrap(),
+        Some("https://cdn/large".to_string())
+    );
+    assert_eq!(
+        fixture.graph.thumbnail_url("/medium.png").await.unwrap(),
+        Some("https://cdn/medium".to_string())
+    );
+    assert_eq!(
+        fixture.graph.thumbnail_url("/none.png").await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn download_url_returns_the_presigned_url() {
+    let fixture = Fixture::new(100).await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/root:/doc.pdf:"))
+        .and(query_param("$select", "@microsoft.graph.downloadUrl,size"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "@microsoft.graph.downloadUrl": "https://cdn/doc.pdf?sig=abc",
+            "size": 42,
+        })))
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+
+    assert_eq!(
+        fixture.graph.download_url("/doc.pdf").await.unwrap(),
+        "https://cdn/doc.pdf?sig=abc"
+    );
+}
+
+#[tokio::test]
+async fn password_file_probe_maps_200_to_true_and_404_to_false() {
+    let fixture = Fixture::new(100).await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/root:/locked:/.password"))
+        .and(query_param("$select", "id"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})))
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+    fixture
+        .mount_json(
+            "/v1.0/root:/open:/.password",
+            404,
+            json!({"error": {"code": "itemNotFound"}}),
+            1,
+        )
+        .await;
+
+    assert!(fixture.graph.has_password_file("/locked").await.unwrap());
+    assert!(!fixture.graph.has_password_file("/open").await.unwrap());
+}
+
+#[tokio::test]
+async fn root_password_probe_omits_the_drive_path() {
+    let fixture = Fixture::new(100).await;
+    fixture
+        .mount_json(
+            "/v1.0/root/.password",
+            404,
+            json!({"error": {"code": "itemNotFound"}}),
+            1,
+        )
+        .await;
+
+    assert!(!fixture.graph.has_password_file("/").await.unwrap());
+}
+
+#[tokio::test]
+async fn null_facets_are_not_treated_as_the_kind_and_broken_items_are_skipped() {
+    let fixture = Fixture::new(100).await;
+    fixture
+        .mount_json(
+            "/v1.0/root/children",
+            200,
+            json!({"value": [
+                {"id": "1", "name": "plain", "folder": null, "image": null, "file": {}},
+                {"id": "2"},
+                {"name": "no-id"},
+            ]}),
+            1,
+        )
+        .await;
+
+    let result = fixture.graph.list_children("/").await.unwrap();
+
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].kind, ItemKind::File);
+}
+
+#[test]
+fn item_kinds_serialise_as_lowercase_strings() {
+    for (kind, expected) in [
+        (ItemKind::Folder, "\"folder\""),
+        (ItemKind::Image, "\"image\""),
+        (ItemKind::Video, "\"video\""),
+        (ItemKind::Audio, "\"audio\""),
+        (ItemKind::File, "\"file\""),
+    ] {
+        assert_eq!(serde_json::to_string(&kind).unwrap(), expected);
+    }
+
+    let item = Item {
+        id: "1".to_string(),
+        name: "a.txt".to_string(),
+        kind: ItemKind::File,
+        size: None,
+        modified: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&item).unwrap(),
+        json!({"id": "1", "name": "a.txt", "kind": "file", "size": null, "modified": null})
+    );
+}

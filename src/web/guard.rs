@@ -22,8 +22,8 @@ impl Guard {
         }
     }
 
-    /// Deepest-first walk over the ancestors of `path`; the first locked directory that is not
-    /// exactly listed in `unlocked` wins. Unlock membership is never inferred by prefix, so a
+    /// Deepest-first walk over `path` itself and its ancestors; the first locked directory that is
+    /// not exactly listed in `unlocked` wins. Unlock membership is never inferred by prefix, so a
     /// parent unlock cannot clear a child's own lock (and vice versa).
     pub async fn locked_at(
         &self,
@@ -31,19 +31,26 @@ impl Guard {
         unlocked: &[String],
     ) -> Result<Option<String>, GraphError> {
         let unlocked: HashSet<String> = unlocked.iter().map(|entry| normalized(entry)).collect();
-        for dir in ancestors(path) {
-            if self.locked(&dir).await? && !unlocked.contains(&dir) {
-                return Ok(Some(dir));
-            }
-        }
-        Ok(None)
+        self.first_lock(path, Some(&unlocked)).await
     }
 
-    /// The deepest locked ancestor of `path`, regardless of unlocks; the publish endpoints use it
-    /// to decide whether the unlock cookie has to be checked at all.
+    /// The deepest locked directory covering `path`, itself included, regardless of unlocks;
+    /// `POST /api/unlock` uses it to resolve which directory's `.password` to compare against, so
+    /// it must ignore the cookie (the cookie is what the caller is about to extend).
     pub async fn nearest_lock(&self, path: &str) -> Result<Option<String>, GraphError> {
-        for dir in ancestors(path) {
-            if self.locked(&dir).await? {
+        self.first_lock(path, None).await
+    }
+
+    /// The single C1 rule: probe a directory, then treat it as open when it is exactly unlocked.
+    /// The probe comes first so an unlocked directory is still known to be locked (and its cache
+    /// entry warm) for callers that pass no unlock set.
+    async fn first_lock(
+        &self,
+        path: &str,
+        unlocked: Option<&HashSet<String>>,
+    ) -> Result<Option<String>, GraphError> {
+        for dir in self_and_ancestors(path) {
+            if self.locked(&dir).await? && !unlocked.is_some_and(|set| set.contains(&dir)) {
                 return Ok(Some(dir));
             }
         }
@@ -66,10 +73,13 @@ pub fn filter_hidden(items: Vec<Item>) -> Vec<Item> {
         .collect()
 }
 
-/// Ancestors from the deepest parent up to the root, so the nearest lock is found first.
-fn ancestors(path: &str) -> Vec<String> {
-    let mut dirs = parent_dirs(&normalized(path));
-    dirs.reverse();
+/// `path` itself first, then its parents up to the root, so the nearest lock wins and a directory's
+/// own `.password` locks that directory (spec §6.5): `/a/b/x` → `["/a/b/x", "/a/b", "/a", "/"]`,
+/// `/` → `["/"]`.
+fn self_and_ancestors(path: &str) -> Vec<String> {
+    let path = normalized(path);
+    let mut dirs = vec![path.clone()];
+    dirs.extend(parent_dirs(&path).into_iter().rev());
     dirs
 }
 

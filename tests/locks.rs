@@ -105,7 +105,64 @@ async fn locked_at_reports_the_locking_ancestor() {
         fixture.guard.locked_at("/a/b", &[]).await.unwrap(),
         Some("/a".to_string())
     );
+    assert_eq!(fixture.probe_count().await, 2);
+}
+
+/// Spec §6.5: a `.password` file inside a folder locks that folder itself.
+#[tokio::test]
+async fn dir_with_its_own_password_is_locked() {
+    let fixture = Fixture::new().await;
+    fixture.mount_locked("/a", 1).await;
+
+    assert_eq!(
+        fixture.guard.locked_at("/a", &[]).await.unwrap(),
+        Some("/a".to_string())
+    );
     assert_eq!(fixture.probe_count().await, 1);
+}
+
+/// A `.password` at the drive root locks the root listing itself.
+#[tokio::test]
+async fn root_lock_blocks_the_root_listing() {
+    let fixture = Fixture::new().await;
+    fixture.mount_locked("/", 1).await;
+
+    assert_eq!(
+        fixture.guard.locked_at("/", &[]).await.unwrap(),
+        Some("/".to_string())
+    );
+    assert_eq!(fixture.probe_count().await, 1);
+}
+
+/// Task 10 resolves the target directory from `nearest_lock`, so it must see the target's own
+/// `.password` — otherwise the unlock endpoint 404s for the very folder that is locked.
+#[tokio::test]
+async fn nearest_lock_sees_the_target_itself() {
+    let fixture = Fixture::new().await;
+    fixture.mount_locked("/a", 1).await;
+
+    assert_eq!(
+        fixture.guard.nearest_lock("/a").await.unwrap(),
+        Some("/a".to_string())
+    );
+    assert_eq!(fixture.probe_count().await, 1);
+}
+
+/// Entering a folder's own password opens it: the walk continues past it to the root.
+#[tokio::test]
+async fn an_unlocked_dir_whose_own_password_was_entered_is_open() {
+    let fixture = Fixture::new().await;
+    fixture.mount_locked("/a", 1).await;
+
+    assert_eq!(
+        fixture
+            .guard
+            .locked_at("/a", &unlocked(&["/a"]))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(fixture.probe_count().await, 2);
 }
 
 /// Spec case 2: a parent unlock must not cover a lock on a deeper directory.
@@ -123,7 +180,7 @@ async fn a_parent_unlock_does_not_cover_a_nested_lock() {
             .unwrap(),
         Some("/a/b".to_string())
     );
-    assert_eq!(fixture.probe_count().await, 1);
+    assert_eq!(fixture.probe_count().await, 2);
 }
 
 /// The walk is deepest first, so the nearest lock wins and shallower probes are never issued.
@@ -137,7 +194,7 @@ async fn the_deepest_lock_wins() {
         fixture.guard.locked_at("/a/b", &[]).await.unwrap(),
         Some("/a".to_string())
     );
-    assert_eq!(fixture.probe_count().await, 1);
+    assert_eq!(fixture.probe_count().await, 2);
 }
 
 /// An unlock entry equal to the locking directory clears it, and the walk continues past it.
@@ -154,7 +211,7 @@ async fn an_exactly_unlocked_directory_is_not_locked() {
             .unwrap(),
         None
     );
-    assert_eq!(fixture.probe_count().await, 3);
+    assert_eq!(fixture.probe_count().await, 4);
 }
 
 /// Spec case 3: repeated lookups are served from the probe cache, so Graph sees one probe only.
@@ -168,7 +225,7 @@ async fn repeat_lookups_probe_graph_only_once() {
 
     assert_eq!(first, Some("/a".to_string()));
     assert_eq!(second, Some("/a".to_string()));
-    assert_eq!(fixture.probe_count().await, 1);
+    assert_eq!(fixture.probe_count().await, 2);
 }
 
 /// Spec case 4: unlocking a descendant leaves the ancestor lock in force.
@@ -287,7 +344,9 @@ async fn nearest_lock_ignores_the_unlocked_list() {
         Some("/a".to_string())
     );
     assert_eq!(fixture.guard.nearest_lock("/z/x").await.unwrap(), None);
-    assert_eq!(fixture.probe_count().await, 4);
+    // Self-inclusive walks: /a/b/x, /a/b, /a for the first call; /a/x; /z/x, /z, / for the last;
+    // the repeated lookups for /a/b/x and /a are served from the probe cache.
+    assert_eq!(fixture.probe_count().await, 7);
 }
 
 #[tokio::test]
@@ -303,7 +362,9 @@ async fn case_and_trailing_slash_variants_share_one_probe() {
         fixture.guard.locked_at("/a/b/", &[]).await.unwrap(),
         Some("/a".to_string())
     );
-    assert_eq!(fixture.probe_count().await, 1);
+    // Each lookup probes `/a/b` itself and then `/a`; the case and trailing-slash variants share
+    // the `/a/b` cache entry, so the pair costs two probes rather than four.
+    assert_eq!(fixture.probe_count().await, 2);
 }
 
 #[tokio::test]

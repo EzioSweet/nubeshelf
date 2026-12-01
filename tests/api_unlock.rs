@@ -69,9 +69,15 @@ impl Fixture {
             ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})),
         )
         .await;
+        self.mount_content(dir, ResponseTemplate::new(200).set_body_string(password))
+            .await;
+    }
+
+    /// The `.password` download alone, so a test can answer it differently from the probe.
+    async fn mount_content(&self, dir: &str, template: ResponseTemplate) {
         Mock::given(method("GET"))
             .and(request_path(content_path(dir)))
-            .respond_with(ResponseTemplate::new(200).set_body_string(password))
+            .respond_with(template)
             .mount(&self.server)
             .await;
     }
@@ -324,7 +330,7 @@ async fn a_password_file_with_trailing_line_endings_still_matches() {
 }
 
 #[actix_web::test]
-async fn a_non_utf8_password_file_never_matches() {
+async fn a_non_utf8_password_file_is_an_upstream_error() {
     let f = Fixture::new().await;
     f.authorized("").await;
     f.mount_probe(
@@ -332,18 +338,119 @@ async fn a_non_utf8_password_file_never_matches() {
         ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})),
     )
     .await;
-    Mock::given(method("GET"))
-        .and(request_path(content_path("/a")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0xff, 0xfe, b'\n']))
-        .mount(&f.server)
-        .await;
+    f.mount_content(
+        "/a",
+        ResponseTemplate::new(200).set_body_bytes(vec![0xff, 0xfe, b'\n']),
+    )
+    .await;
 
-    // U+FFFD is what a lossy decode would produce; that must never be accepted as the password.
-    let res = f.unlock("/a", "\u{fffd}").await;
+    let res = f.unlock("/a", "pw").await;
 
-    assert_eq!(res.status, StatusCode::FORBIDDEN);
-    assert_eq!(res.error_code(), "unauthorized");
+    // A corrupt file is a data fault, not a wrong password: 502, never 403.
+    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(res.error_code(), "upstream");
+    assert_eq!(res.json()["error"]["message"], "口令文件编码无效");
     assert!(res.unlock_cookie().is_none());
+
+    // U+FFFD is what a lossy decode would have produced; that must never be accepted either.
+    let lossy = f.unlock("/a", "\u{fffd}").await;
+    assert_eq!(lossy.status, StatusCode::BAD_GATEWAY);
+    assert!(lossy.unlock_cookie().is_none());
+}
+
+#[actix_web::test]
+async fn an_empty_password_file_is_never_satisfiable() {
+    for content in [Vec::new(), b"\n\n".to_vec(), b"\r\n".to_vec()] {
+        let f = Fixture::new().await;
+        f.authorized("").await;
+        f.mount_content(
+            "/a",
+            ResponseTemplate::new(200).set_body_bytes(content.clone()),
+        )
+        .await;
+        f.mount_probe(
+            "/a",
+            ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})),
+        )
+        .await;
+        f.forbid_children("/a").await;
+
+        // The default `password` is `""`, so an empty lock file would otherwise be a fail-open.
+        let res = f.unlock("/a", "").await;
+
+        assert_eq!(res.status, StatusCode::BAD_GATEWAY, "content: {content:?}");
+        assert_eq!(res.error_code(), "upstream");
+        assert_eq!(res.json()["error"]["message"], "口令文件为空");
+        assert!(res.unlock_cookie().is_none(), "content: {content:?}");
+    }
+}
+
+#[actix_web::test]
+async fn a_missing_password_file_after_a_locked_probe_is_404() {
+    let f = Fixture::new().await;
+    f.authorized("").await;
+    // The probe says the directory is locked, but the file is gone by the time it is fetched.
+    f.mount_content(
+        "/a",
+        ResponseTemplate::new(404).set_body_json(json!({"error": {"code": "itemNotFound"}})),
+    )
+    .await;
+    f.mount_probe(
+        "/a",
+        ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})),
+    )
+    .await;
+
+    let res = f.unlock("/a", "pw").await;
+
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    assert_eq!(res.error_code(), "not_found");
+    assert_eq!(res.json()["error"]["message"], "该目录没有设置密码");
+    assert!(res.unlock_cookie().is_none());
+}
+
+#[actix_web::test]
+async fn trailing_spaces_in_the_password_file_are_significant() {
+    let f = Fixture::new().await;
+    f.authorized("").await;
+    f.mount_locked("/a", "pw ").await;
+
+    let trimmed = f.unlock("/a", "pw").await;
+    assert_eq!(trimmed.status, StatusCode::FORBIDDEN);
+    assert!(trimmed.unlock_cookie().is_none());
+
+    let exact = f.unlock("/a", "pw ").await;
+    assert_eq!(exact.status, StatusCode::OK);
+    assert_eq!(exact.json(), json!({"path": "/a"}));
+}
+
+#[actix_web::test]
+async fn a_deep_path_unlocks_its_nearest_locked_ancestor() {
+    let f = Fixture::new().await;
+    f.authorized("").await;
+    f.mount_locked("/a", "pw").await;
+    f.mount_probe(
+        "/a/b",
+        ResponseTemplate::new(404).set_body_json(json!({"error": {"code": "itemNotFound"}})),
+    )
+    .await;
+    f.mount_probe(
+        "/a/b/c",
+        ResponseTemplate::new(404).set_body_json(json!({"error": {"code": "itemNotFound"}})),
+    )
+    .await;
+
+    let res = f.unlock("/a/b/c", "pw").await;
+
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json(), json!({"path": "/a"}));
+    let payload = one_go::web::cookies::verify_unlock(
+        &f.state.secret,
+        &res.unlock_token(),
+        one_go::web::api::unix_now(),
+    )
+    .expect("valid unlock cookie");
+    assert_eq!(payload.paths, vec!["/a".to_string()]);
 }
 
 #[actix_web::test]

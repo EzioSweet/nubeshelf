@@ -444,17 +444,25 @@ pub async fn unlock(
         .graph
         .fetch_content(&password_file, PASSWORD_FILE_LIMIT)
         .await
-        .map_err(graph_error)?;
-    // A submitted password is always valid UTF-8, so a `.password` file that is not can never match
-    // it; `from_utf8_lossy` would fold invalid bytes into U+FFFD and let such a password through.
+        // A locked probe followed by a vanished `.password` means the directory no longer has a
+        // lock; reporting "资源不存在" would name the wrong cause. Other Graph failures keep the
+        // shared mapping.
+        .map_err(|error| match error {
+            GraphError::NotFound => ApiError::not_found("该目录没有设置密码"),
+            other => graph_error(other),
+        })?;
+    // Both malformed-file cases below are data faults, not credential faults: they must answer 502,
+    // so the user can tell "the lock file is broken" apart from "I typed the wrong password".
     let Ok(expected) = std::str::from_utf8(&content) else {
-        return Err(ApiError::forbidden("密码错误"));
+        return Err(ApiError::upstream("口令文件编码无效"));
     };
-    if !constant_time_eq(
-        &state.secret,
-        &body.password,
-        expected.trim_end_matches(['\r', '\n']),
-    ) {
+    // An empty (or newlines-only) file must never be satisfiable: `UnlockBody.password` defaults to
+    // `""`, so an empty expectation would let anyone in with no password at all.
+    let expected = expected.trim_end_matches(['\r', '\n']);
+    if expected.is_empty() {
+        return Err(ApiError::upstream("口令文件为空"));
+    }
+    if !constant_time_eq(&state.secret, &body.password, expected) {
         return Err(ApiError::forbidden("密码错误"));
     }
 

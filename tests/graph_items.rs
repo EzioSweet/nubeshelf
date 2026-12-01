@@ -335,6 +335,63 @@ async fn empty_page_with_a_fresh_next_link_terminates() {
     assert_eq!(fixture.get_request_urls().await.len(), 2);
 }
 
+/// A hostile `@odata.nextLink` must never receive the bearer token: the follow-up request is built by
+/// the client itself, so reqwest's redirect credential stripping does not apply to it.
+#[tokio::test]
+async fn foreign_host_next_link_is_not_followed() {
+    let fixture = Fixture::new(100).await;
+    fixture
+        .mount_json(
+            "/v1.0/root/children",
+            200,
+            json!({
+                "value": [file("1", "a"), file("2", "b")],
+                "@odata.nextLink": "https://evil.example.com/v1.0/page2",
+            }),
+            1,
+        )
+        .await;
+
+    let result = tokio::time::timeout(Duration::from_secs(2), fixture.graph.list_children("/"))
+        .await
+        .expect("list_children did not terminate")
+        .unwrap();
+
+    let names: Vec<&str> = result.items.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert!(result.truncated);
+    assert_eq!(fixture.get_request_urls().await.len(), 1);
+}
+
+/// The port is part of the origin, so a nextLink on the right host but a different port is foreign too.
+#[tokio::test]
+async fn next_link_with_a_foreign_port_is_not_followed() {
+    let fixture = Fixture::new(100).await;
+    let foreign_port = fixture
+        .server
+        .address()
+        .port()
+        .checked_add(1)
+        .expect("no port left to point at");
+    fixture
+        .mount_json(
+            "/v1.0/root:/dir:/children",
+            200,
+            json!({
+                "value": [file("1", "a")],
+                "@odata.nextLink": format!("http://127.0.0.1:{foreign_port}/v1.0/page2"),
+            }),
+            1,
+        )
+        .await;
+
+    let result = fixture.graph.list_children("/dir").await.unwrap();
+
+    assert_eq!(result.items.len(), 1);
+    assert!(result.truncated);
+    assert_eq!(fixture.get_request_urls().await.len(), 1);
+}
+
 #[tokio::test]
 async fn missing_directory_is_not_found() {
     let fixture = Fixture::new(100).await;

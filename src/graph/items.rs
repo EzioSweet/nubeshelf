@@ -4,6 +4,7 @@ use std::sync::Arc;
 use reqwest::{Client, Response};
 use serde::Serialize;
 use serde_json::Value;
+use url::Url;
 
 use crate::util::graph_escape;
 
@@ -45,6 +46,7 @@ pub struct Graph {
     http: Client,
     tokens: Arc<TokenManager>,
     base: String,
+    base_origin: Option<Url>,
     max_items: usize,
 }
 
@@ -53,6 +55,7 @@ impl Graph {
         Self {
             http,
             tokens,
+            base_origin: Url::parse(&base).ok(),
             base,
             max_items,
         }
@@ -108,6 +111,12 @@ impl Graph {
                 break;
             }
             if !seen.insert(next.clone()) {
+                truncated = true;
+                break;
+            }
+            // The follow-up request carries the bearer token and is built by us, so reqwest's
+            // redirect credential stripping never runs on it; an off-origin nextLink is dropped.
+            if !self.is_same_origin(&next) {
                 truncated = true;
                 break;
             }
@@ -181,6 +190,16 @@ impl Graph {
         } else {
             format!("{}/root:{}:", self.base, graph_escape(trimmed))
         }
+    }
+
+    /// Scheme, host and port must all match `base`; credentials only ever go to the configured origin.
+    fn is_same_origin(&self, url: &str) -> bool {
+        let (Some(base), Ok(candidate)) = (self.base_origin.as_ref(), Url::parse(url)) else {
+            return false;
+        };
+        candidate.scheme() == base.scheme()
+            && candidate.host_str() == base.host_str()
+            && candidate.port_or_known_default() == base.port_or_known_default()
     }
 
     async fn get_json(&self, url: &str) -> Result<Value, GraphError> {

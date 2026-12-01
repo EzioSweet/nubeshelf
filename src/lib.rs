@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod store;
+pub mod util;
 
 use actix_web::{get, web, HttpResponse, Responder};
 

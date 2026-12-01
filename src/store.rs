@@ -17,14 +17,14 @@ pub enum StreamMode {
 }
 
 impl StreamMode {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             StreamMode::Redirect => "redirect",
             StreamMode::Proxy => "proxy",
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         [StreamMode::Redirect, StreamMode::Proxy]
             .into_iter()
             .find(|mode| mode.as_str() == value)

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use one_go::graph::{GraphError, OAuthEndpoints, TokenManager};
 use one_go::store::{Settings, Store};
@@ -497,6 +498,129 @@ async fn changing_client_id_discards_the_cached_token() {
     let bodies = fixture.request_bodies().await;
     assert_eq!(bodies.len(), 2);
     assert!(bodies[1].contains("client_id=another-client-id"));
+}
+
+#[tokio::test]
+async fn authorize_url_uses_the_snapshot_when_the_lock_is_busy() {
+    let fixture = Fixture::new().await;
+    let updated = Settings {
+        tenant: "snapshot-tenant".to_string(),
+        client_id: "snapshot-client".to_string(),
+        ..Settings::default()
+    };
+    fixture.tokens.update_settings(&updated);
+
+    // Hold the write lock so `try_read` fails and the snapshot is the only available source.
+    let settings = Arc::clone(&fixture.settings);
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let holder = tokio::spawn(async move {
+        let _guard = settings.write().await;
+        locked_tx.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+    locked_rx.await.unwrap();
+
+    let url = fixture.tokens.authorize_url(REDIRECT_URI, "state-1");
+    assert!(
+        url.contains("/snapshot-tenant/oauth2/v2.0/authorize"),
+        "unexpected url: {url}"
+    );
+    assert!(
+        url.contains("client_id=snapshot-client"),
+        "unexpected url: {url}"
+    );
+    holder.await.unwrap();
+}
+
+#[tokio::test]
+async fn hung_token_endpoint_times_out_instead_of_blocking_callers() {
+    let fixture = Fixture::new().await;
+    fixture.seed_refresh_token("rt1");
+    Mock::given(method("POST"))
+        .and(path(TOKEN_PATH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(30))
+                .set_body_json(json!({"access_token": "at", "expires_in": 3600})),
+        )
+        .mount(&fixture.server)
+        .await;
+    let tokens = TokenManager::with_timeout(
+        reqwest::Client::new(),
+        Arc::clone(&fixture.store),
+        Arc::clone(&fixture.settings),
+        OAuthEndpoints {
+            base: fixture.server.uri(),
+        },
+        Duration::from_millis(200),
+    );
+
+    let started = Instant::now();
+    let result = tokens.access_token().await;
+    assert!(matches!(result, Err(GraphError::Upstream(_))), "{result:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "timed out too slowly: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn cancelled_refresh_still_persists_rotated_token() {
+    let fixture = Fixture::new().await;
+    fixture.seed_refresh_token("rt1");
+    Mock::given(method("POST"))
+        .and(path(TOKEN_PATH))
+        .respond_with(
+            ResponseTemplate::new(200).set_delay(Duration::from_millis(300)).set_body_json(
+                json!({"access_token": "at", "refresh_token": "rt-rotated", "expires_in": 3600}),
+            ),
+        )
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+
+    // The caller gives up immediately; Microsoft may still rotate the token behind it.
+    let tokens = Arc::clone(&fixture.tokens);
+    let cancelled = tokio::time::timeout(Duration::from_millis(1), tokens.access_token()).await;
+    assert!(cancelled.is_err(), "the call was expected to be cancelled");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fixture.stored_refresh_token().as_deref() != Some("rt-rotated") {
+        assert!(
+            Instant::now() < deadline,
+            "rotated refresh token was lost: {:?}",
+            fixture.stored_refresh_token()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn authorize_url_falls_back_to_production_base_for_an_unusable_base() {
+    let fixture = Fixture::new().await;
+    let tokens = TokenManager::new(
+        reqwest::Client::new(),
+        Arc::clone(&fixture.store),
+        Arc::new(RwLock::new(Settings {
+            tenant: "organizations".to_string(),
+            client_id: CLIENT_ID.to_string(),
+            ..Settings::default()
+        })),
+        OAuthEndpoints {
+            base: "not a url".to_string(),
+        },
+    );
+
+    let url = tokens.authorize_url(REDIRECT_URI, "state-1");
+    assert!(
+        url.contains("/organizations/oauth2/v2.0/authorize"),
+        "unexpected url: {url}"
+    );
+    assert!(
+        url.contains(&format!("client_id={CLIENT_ID}")),
+        "unexpected url: {url}"
+    );
 }
 
 #[tokio::test]

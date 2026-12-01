@@ -1,10 +1,11 @@
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex as SyncMutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use reqwest::Client;
 use serde::Deserialize;
 use tokio::sync::{Mutex, RwLock};
-use url::Url;
+use url::{form_urlencoded, Url};
 
 use crate::store::{Settings, Store};
 
@@ -15,6 +16,15 @@ const SCOPE: &str = "Files.Read offline_access";
 /// Refresh this many seconds before the access token actually expires.
 const EXPIRY_SKEW_SECS: i64 = 300;
 const DEFAULT_EXPIRES_IN: i64 = 3600;
+const PRODUCTION_BASE: &str = "https://login.microsoftonline.com";
+/// Upper bound on a single token request, so a hung endpoint cannot block every caller forever.
+const DEFAULT_TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Everything not unreserved, so a tenant is encoded as a single path segment.
+const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 pub struct OAuthEndpoints {
     pub base: String,
@@ -23,7 +33,7 @@ pub struct OAuthEndpoints {
 impl OAuthEndpoints {
     pub fn microsoft() -> Self {
         Self {
-            base: "https://login.microsoftonline.com".to_string(),
+            base: PRODUCTION_BASE.to_string(),
         }
     }
 
@@ -98,6 +108,9 @@ pub struct TokenManager {
     store: Arc<Store>,
     settings: Arc<RwLock<Settings>>,
     endpoints: OAuthEndpoints,
+    timeout: Duration,
+    /// Last settings seen by an async path, so the sync `authorize_url` never has to wait on the lock.
+    settings_snapshot: SyncMutex<Option<Settings>>,
     cached: Mutex<Option<CacheEntry>>,
     grant_lock: Mutex<()>,
 }
@@ -109,45 +122,88 @@ impl TokenManager {
         settings: Arc<RwLock<Settings>>,
         endpoints: OAuthEndpoints,
     ) -> Self {
+        Self::with_timeout(http, store, settings, endpoints, DEFAULT_TOKEN_TIMEOUT)
+    }
+
+    /// Same as `new` with an explicit per-request timeout; tests use a short one.
+    pub fn with_timeout(
+        http: Client,
+        store: Arc<Store>,
+        settings: Arc<RwLock<Settings>>,
+        endpoints: OAuthEndpoints,
+        timeout: Duration,
+    ) -> Self {
         Self {
             http,
             store,
             settings,
             endpoints,
+            timeout,
+            settings_snapshot: SyncMutex::new(None),
             cached: Mutex::new(None),
             grant_lock: Mutex::new(()),
         }
     }
 
+    /// Records the current settings for the sync `authorize_url`; Task 12 calls this after saving.
+    pub fn update_settings(&self, settings: &Settings) {
+        *self.snapshot() = Some(settings.clone());
+    }
+
     pub fn authorize_url(&self, redirect_uri: &str, state: &str) -> String {
-        // Synchronous by contract, so the async RwLock can only be polled without waiting; under
-        // contention fall back to the persisted settings, which the settings API writes.
-        let settings = match self.settings.try_read() {
-            Ok(settings) => settings.clone(),
-            Err(_) => Settings::load(&self.store).unwrap_or_default(),
-        };
-        let mut url = self
-            .endpoints
-            .endpoint(&settings.tenant, "authorize")
-            .unwrap_or_else(|| Url::parse(&self.endpoints.base).expect("valid oauth base url"));
-        url.query_pairs_mut()
+        let settings = self.current_settings();
+        let base = self.authorize_base(&settings.tenant);
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        query
             .append_pair("client_id", &settings.client_id)
             .append_pair("response_type", "code")
             .append_pair("redirect_uri", redirect_uri)
             .append_pair("scope", SCOPE)
             .append_pair("state", state);
-        url.to_string()
+        format!("{base}?{}", query.finish())
+    }
+
+    /// `{base}/{tenant}/oauth2/v2.0/authorize`, falling back to the production base when the
+    /// configured base cannot be turned into a URL.
+    fn authorize_base(&self, tenant: &str) -> String {
+        if let Some(mut url) = self
+            .endpoints
+            .endpoint(tenant, "authorize")
+            .or_else(|| OAuthEndpoints::microsoft().endpoint(tenant, "authorize"))
+        {
+            url.set_query(None);
+            url.set_fragment(None);
+            return url.to_string();
+        }
+        let tenant = utf8_percent_encode(tenant, PATH_SEGMENT);
+        format!("{PRODUCTION_BASE}/{tenant}/oauth2/v2.0/authorize")
+    }
+
+    /// `try_read` for a live value, else the last recorded snapshot, else the defaults.
+    fn current_settings(&self) -> Settings {
+        match self.settings.try_read() {
+            Ok(settings) => settings.clone(),
+            Err(_) => self.snapshot().clone().unwrap_or_default(),
+        }
+    }
+
+    fn snapshot(&self) -> MutexGuard<'_, Option<Settings>> {
+        self.settings_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub async fn exchange_code(&self, code: &str, redirect_uri: &str) -> Result<(), GraphError> {
         let _grant = self.grant_lock.lock().await;
-        let (grant, credentials) = self
-            .post_token(vec![
+        let (token_url, form, credentials) = self
+            .prepare_token_request(vec![
                 ("grant_type", "authorization_code".to_string()),
                 ("code", code.to_string()),
                 ("redirect_uri", redirect_uri.to_string()),
             ])
             .await?;
+        let grant = request_token(&self.http, token_url, &form, self.timeout).await?;
+        persist_refresh_token(&self.store, &grant)?;
         self.store_token(grant, credentials).await;
         Ok(())
     }
@@ -165,12 +221,27 @@ impl TokenManager {
         let refresh_token = self
             .stored_refresh_token()?
             .ok_or(GraphError::NotConfigured)?;
-        let (grant, credentials) = self
-            .post_token(vec![
+        let (token_url, form, credentials) = self
+            .prepare_token_request(vec![
                 ("grant_type", "refresh_token".to_string()),
                 ("refresh_token", refresh_token),
             ])
             .await?;
+
+        // Run the POST and the rotation write in their own task: if the caller is dropped after
+        // Microsoft rotated the refresh token but before the sled write, the stored token would be
+        // dead forever. The task owns everything it needs, so only the result is lost.
+        let http = self.http.clone();
+        let store = Arc::clone(&self.store);
+        let timeout = self.timeout;
+        let task = tokio::spawn(async move {
+            let grant = request_token(&http, token_url, &form, timeout).await?;
+            persist_refresh_token(&store, &grant)?;
+            Ok::<TokenGrant, GraphError>(grant)
+        });
+        let grant = task.await.map_err(|error| {
+            GraphError::Upstream(format!("token request task failed: {error}"))
+        })??;
         Ok(self.store_token(grant, credentials).await.access_token)
     }
 
@@ -206,14 +277,15 @@ impl TokenManager {
             .map_err(|error| GraphError::Upstream(error.to_string()))
     }
 
-    /// Posts a token grant; returns the grant together with the credentials it was minted under so
-    /// the cache entry is labelled with the settings snapshot the request actually used.
-    async fn post_token(
+    /// Resolves the token URL, the full form and the credentials snapshot for a grant request, and
+    /// keeps the sync settings snapshot up to date with what was just read.
+    async fn prepare_token_request(
         &self,
         params: Vec<(&str, String)>,
-    ) -> Result<(TokenGrant, Credentials), GraphError> {
+    ) -> Result<(Url, Vec<(String, String)>, Credentials), GraphError> {
         let (token_url, credentials) = {
             let settings = self.settings.read().await;
+            self.update_settings(&settings);
             (
                 self.endpoints.endpoint(&settings.tenant, "token"),
                 Credentials::from_settings(&settings),
@@ -226,50 +298,68 @@ impl TokenManager {
             GraphError::Upstream(format!("invalid oauth base url {}", self.endpoints.base))
         })?;
 
-        let mut form = params;
-        form.push(("client_id", credentials.client_id.clone()));
-        form.push(("client_secret", credentials.client_secret.clone()));
-        form.push(("scope", SCOPE.to_string()));
+        let mut form: Vec<(String, String)> = params
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect();
+        form.push(("client_id".to_string(), credentials.client_id.clone()));
+        form.push((
+            "client_secret".to_string(),
+            credentials.client_secret.clone(),
+        ));
+        form.push(("scope".to_string(), SCOPE.to_string()));
 
-        let response = self
-            .http
-            .post(token_url)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|error| GraphError::Upstream(error.to_string()))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(match status.as_u16() {
-                400 | 401 | 403 => GraphError::Unauthorized,
-                _ => GraphError::Upstream(format!("token endpoint returned {status}: {body}")),
-            });
-        }
-
-        let grant: TokenGrant = response
-            .json()
-            .await
-            .map_err(|error| GraphError::Upstream(format!("invalid token response: {error}")))?;
-        if grant.access_token.is_empty() {
-            return Err(GraphError::Upstream(
-                "token response without access_token".to_string(),
-            ));
-        }
-
-        if let Some(refresh_token) = grant
-            .refresh_token
-            .as_deref()
-            .filter(|refresh_token| !refresh_token.is_empty())
-        {
-            self.store
-                .set_str(REFRESH_TOKEN_KEY, refresh_token)
-                .map_err(|error| GraphError::Upstream(error.to_string()))?;
-        }
-
-        Ok((grant, credentials))
+        Ok((token_url, form, credentials))
     }
+}
+
+/// POSTs a token grant, bounded by `timeout` so a hung endpoint cannot pin the grant lock forever.
+async fn request_token(
+    http: &Client,
+    token_url: Url,
+    form: &[(String, String)],
+    timeout: Duration,
+) -> Result<TokenGrant, GraphError> {
+    let response = match tokio::time::timeout(timeout, http.post(token_url).form(form).send()).await
+    {
+        Ok(response) => response.map_err(|error| GraphError::Upstream(error.to_string()))?,
+        Err(_) => return Err(GraphError::Upstream("token request timed out".to_string())),
+    };
+
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(match status.as_u16() {
+            400 | 401 | 403 => GraphError::Unauthorized,
+            _ => GraphError::Upstream(format!("token endpoint returned {status}: {body}")),
+        });
+    }
+
+    let grant: TokenGrant = response
+        .json()
+        .await
+        .map_err(|error| GraphError::Upstream(format!("invalid token response: {error}")))?;
+    if grant.access_token.is_empty() {
+        return Err(GraphError::Upstream(
+            "token response without access_token".to_string(),
+        ));
+    }
+    Ok(grant)
+}
+
+/// Writes a rotated refresh token before the access token is used, so a rotated token is never lost
+/// to a crash or a cancelled caller.
+fn persist_refresh_token(store: &Store, grant: &TokenGrant) -> Result<(), GraphError> {
+    if let Some(refresh_token) = grant
+        .refresh_token
+        .as_deref()
+        .filter(|refresh_token| !refresh_token.is_empty())
+    {
+        store
+            .set_str(REFRESH_TOKEN_KEY, refresh_token)
+            .map_err(|error| GraphError::Upstream(error.to_string()))?;
+    }
+    Ok(())
 }
 
 fn now() -> i64 {

@@ -17,7 +17,9 @@ use crate::web::cookies::{
     SESSION_COOKIE, UNLOCK_COOKIE,
 };
 use crate::web::guard::filter_hidden;
-use crate::web::stream::{basename, content_disposition, fetch, mime_for, proxy};
+use crate::web::stream::{
+    content_disposition, download_name, fetch, preview_mime, proxy, PREVIEW_CSP,
+};
 use crate::AppState;
 
 const DEFAULT_TENANT: &str = "organizations";
@@ -755,8 +757,11 @@ pub async fn stream_file(
 
     let range = request_range(&req);
     let upstream = fetch(&state.stream_http, &url, range.as_deref()).await?;
-    let disposition = download.then(|| content_disposition("attachment", basename(&path)));
-    Ok(proxy(upstream, disposition.as_deref(), None))
+    // The saved name comes from the raw query path: `path` is normalized (lowercased), so using it
+    // here would rename `MyVideo.MP4` to `myvideo.mp4`.
+    let disposition =
+        download.then(|| content_disposition("attachment", download_name(&query.path, &path)));
+    Ok(proxy(upstream, disposition.as_deref(), None, None))
 }
 
 #[derive(Debug, Deserialize)]
@@ -765,10 +770,14 @@ pub struct PathQuery {
     path: String,
 }
 
-/// `GET /api/preview`: inline rendering, always proxied and always typed by the file extension.
+/// `GET /api/preview`: inline rendering, always proxied, typed by extension and sandboxed.
 ///
 /// Redirect mode is not an option here: Microsoft decides the headers of a redirect, and a browser
 /// shown `application/octet-stream` cannot render a PDF inline.
+///
+/// Because the bytes are served inline from the app's own origin, the type is the *preview* type —
+/// markup and script are downgraded to `text/plain` — and every response carries a sandboxing CSP,
+/// so a hostile `.html`/`.svg`/`.xml` file cannot run same-origin script with the viewer's session.
 #[get("/api/preview")]
 pub async fn preview_file(
     req: HttpRequest,
@@ -777,12 +786,17 @@ pub async fn preview_file(
 ) -> Result<HttpResponse, ApiError> {
     let path = file_path(&req, &state, &query.path).await?;
     let url = download_url(&state, &path).await?;
-    let disposition = content_disposition("inline", basename(&path));
-    let content_type = mime_for(&path);
+    let disposition = content_disposition("inline", download_name(&query.path, &path));
+    let content_type = preview_mime(&path);
 
     let range = request_range(&req);
     let upstream = fetch(&state.stream_http, &url, range.as_deref()).await?;
-    Ok(proxy(upstream, Some(&disposition), Some(&content_type)))
+    Ok(proxy(
+        upstream,
+        Some(&disposition),
+        Some(&content_type),
+        Some(PREVIEW_CSP),
+    ))
 }
 
 /// Text previews stop here; a larger file is refused rather than buffered.

@@ -21,6 +21,17 @@ struct Fixture {
 
 impl Fixture {
     async fn new(max_items: usize) -> Self {
+        Self::build(max_items, None).await
+    }
+
+    /// A fixture whose Graph traffic goes to `base` instead of the mock server, so a hand-written
+    /// HTTP response can be shaped in ways wiremock's `Full` bodies cannot express (chunked, no
+    /// `Content-Length`, a body that never finishes).
+    async fn pointing_at(base: &str) -> Self {
+        Self::build(100, Some(base.to_string())).await
+    }
+
+    async fn build(max_items: usize, base_override: Option<String>) -> Self {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path()).unwrap());
@@ -48,7 +59,7 @@ impl Fixture {
             .mount(&server)
             .await;
 
-        let base = format!("{}/v1.0", server.uri());
+        let base = base_override.unwrap_or_else(|| format!("{}/v1.0", server.uri()));
         let graph = Graph::new(reqwest::Client::new(), tokens, base.clone(), max_items);
         Self {
             server,
@@ -90,6 +101,55 @@ impl Fixture {
 
 fn file(id: &str, name: &str) -> Value {
     json!({"id": id, "name": name, "file": {"mimeType": "text/plain"}, "size": 10})
+}
+
+/// Serves one hand-written HTTP response, then closes the connection.
+///
+/// wiremock can only answer with a `Full` body, which always carries a `Content-Length`; the two
+/// shapes that matter here — a chunked body with no declared length, and a body that announces far
+/// more than it sends — can only be produced by writing the response by hand. Returns the Graph base
+/// URL that points at the responder.
+fn spawn_raw_graph(response: Vec<u8>, hold: Duration) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind raw responder");
+    let address = listener.local_addr().expect("local addr");
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        // Drain the request head so the client is not still writing while we answer.
+        let mut request = Vec::new();
+        let mut byte = [0u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            match std::io::Read::read(&mut stream, &mut byte) {
+                Ok(1) => request.push(byte[0]),
+                _ => return,
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&request).starts_with("GET "),
+            "unexpected request"
+        );
+        if std::io::Write::write_all(&mut stream, &response).is_err() {
+            return;
+        }
+        // Deliberately leave the exchange open: the body never ends, so a reader that waits for it
+        // hangs, and only a reader that stops at its own limit can return.
+        std::thread::sleep(hold);
+    });
+    format!("http://{address}/v1.0")
+}
+
+/// A chunked 200 with no `Content-Length` and no terminating chunk, i.e. a body of unknown length
+/// that never finishes.
+fn unfinished_chunked_response(sent: usize) -> Vec<u8> {
+    let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    let chunk = "x".repeat(1024);
+    let mut written = 0;
+    while written < sent {
+        response.extend_from_slice(format!("{:x}\r\n{chunk}\r\n", chunk.len()).as_bytes());
+        written += chunk.len();
+    }
+    response
 }
 
 #[tokio::test]
@@ -462,6 +522,46 @@ async fn fetch_content_over_limit_is_too_large() {
         fixture.graph.fetch_content("/big.bin", 4).await,
         Err(GraphError::Upstream("too_large".to_string()))
     );
+}
+
+#[tokio::test]
+async fn fetch_content_stops_reading_a_bodiless_length_at_the_limit() {
+    // A body of unknown length (chunked, no `Content-Length`) that never ends: only a reader that
+    // counts as it reads can stop. Buffering first would hang here until the connection closed.
+    let base = spawn_raw_graph(
+        unfinished_chunked_response(64 * 1024),
+        Duration::from_secs(5),
+    );
+    let fixture = Fixture::pointing_at(&base).await;
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.graph.fetch_content("/big.txt", 4096),
+    )
+    .await
+    .expect("fetch_content did not stop at the limit");
+
+    assert_eq!(result, Err(GraphError::Upstream("too_large".to_string())));
+}
+
+#[tokio::test]
+async fn fetch_content_rejects_an_oversized_content_length_without_reading_the_body() {
+    // The header promises a gibibyte; the responder sends a handful of bytes and then stalls. Only a
+    // `Content-Length` pre-check can answer without waiting for a body that never arrives.
+    let base = spawn_raw_graph(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\n\r\nshort".to_vec(),
+        Duration::from_secs(5),
+    );
+    let fixture = Fixture::pointing_at(&base).await;
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.graph.fetch_content("/big.txt", 4096),
+    )
+    .await
+    .expect("fetch_content did not reject an oversized Content-Length");
+
+    assert_eq!(result, Err(GraphError::Upstream("too_large".to_string())));
 }
 
 #[tokio::test]

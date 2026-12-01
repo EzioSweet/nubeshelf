@@ -17,6 +17,8 @@ const SITE_PASSWORD: &str = "site-pw";
 /// Where the presigned download URL points, inside the mock server.
 const CDN: &str = "/cdn/file";
 const FULL_BODY: &[u8] = b"0123456789";
+/// The CSP a previewed file must carry, so its bytes can never run as a same-origin document.
+const PREVIEW_CSP: &str = "default-src 'none'; sandbox";
 
 struct Fixture {
     state: Data<AppState>,
@@ -534,6 +536,137 @@ async fn preview_forces_the_pdf_content_type_and_an_inline_disposition() {
         res.header("content-disposition"),
         "inline; filename*=UTF-8''report.pdf"
     );
+}
+
+#[actix_web::test]
+async fn preview_downgrades_every_scriptable_type_to_plain_text() {
+    // One fixture per type keeps the CDN mock unambiguous: wiremock serves the first matching mock.
+    for name in ["x.html", "x.xhtml", "x.svg", "x.xml"] {
+        let f = Fixture::new().await;
+        f.authorized("", StreamMode::Proxy).await;
+        f.mount_download_url(&format!("/docs/{name}"), 1).await;
+        // Upstream claims to be a real document; the extension decides, and the answer is "text".
+        f.mount_cdn(
+            ResponseTemplate::new(200).set_body_bytes(b"<script>alert(1)</script>".to_vec()),
+            1,
+        )
+        .await;
+
+        let res = f.get(&format!("/api/preview?path=/docs/{name}")).await;
+
+        assert_eq!(res.status, StatusCode::OK, "{name}");
+        // Same-origin, so the declared type must never be one a browser will execute.
+        assert_eq!(
+            res.header("content-type"),
+            "text/plain; charset=utf-8",
+            "{name}"
+        );
+        assert_eq!(res.header("content-security-policy"), PREVIEW_CSP, "{name}");
+        assert_eq!(res.header("x-content-type-options"), "nosniff", "{name}");
+        // The bytes still reach the user, just as source rather than as a document.
+        assert_eq!(res.body, b"<script>alert(1)</script>", "{name}");
+    }
+}
+
+#[actix_web::test]
+async fn preview_keeps_the_pdf_type_and_still_carries_the_sandbox() {
+    let f = Fixture::new().await;
+    f.authorized("", StreamMode::Proxy).await;
+    f.mount_download_url("/docs/report.pdf", 1).await;
+    f.mount_cdn(
+        ResponseTemplate::new(200).set_body_bytes(b"%PDF-1.4".to_vec()),
+        1,
+    )
+    .await;
+
+    let res = f.get("/api/preview?path=/docs/report.pdf").await;
+
+    // A PDF is not scriptable, so it keeps its type and remains renderable inline.
+    assert_eq!(res.header("content-type"), "application/pdf");
+    assert_eq!(res.header("content-security-policy"), PREVIEW_CSP);
+    assert_eq!(res.header("x-content-type-options"), "nosniff");
+}
+
+#[actix_web::test]
+async fn download_of_a_scriptable_file_is_untouched_by_the_preview_downgrade() {
+    // An attachment is never rendered, so neither the downgrade nor the preview CSP may leak in.
+    for name in ["x.html", "x.xhtml", "x.svg", "x.xml"] {
+        let f = Fixture::new().await;
+        f.authorized("", StreamMode::Proxy).await;
+        f.mount_download_url(&format!("/docs/{name}"), 1).await;
+        f.mount_cdn(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_bytes(b"<h1>hi</h1>".to_vec()),
+            1,
+        )
+        .await;
+
+        let res = f
+            .get(&format!("/api/stream?path=/docs/{name}&download=1"))
+            .await;
+
+        assert_eq!(res.status, StatusCode::OK, "{name}");
+        assert_eq!(res.header("content-type"), "text/html", "{name}");
+        assert!(
+            res.headers.get("content-security-policy").is_none(),
+            "{name}"
+        );
+        assert!(
+            res.header("content-disposition")
+                .starts_with("attachment; filename*=UTF-8''"),
+            "{name}"
+        );
+    }
+}
+
+#[actix_web::test]
+async fn a_download_keeps_the_filename_case_that_the_path_normalization_loses() {
+    let f = Fixture::new().await;
+    f.authorized("", StreamMode::Proxy).await;
+    // The Graph call uses the lowercased path; only the saved name keeps the original case.
+    f.mount_download_url("/videos/myvideo.mp4", 1).await;
+    f.mount_cdn(
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "video/mp4")
+            .set_body_bytes(FULL_BODY.to_vec()),
+        1,
+    )
+    .await;
+
+    let res = f
+        .get("/api/stream?path=/Videos/MyVideo.MP4&download=1")
+        .await;
+
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(
+        res.header("content-disposition"),
+        "attachment; filename*=UTF-8''MyVideo.MP4"
+    );
+}
+
+#[actix_web::test]
+async fn a_download_filename_with_quotes_cr_and_lf_still_yields_a_clean_header() {
+    let f = Fixture::new().await;
+    f.authorized("", StreamMode::Proxy).await;
+    // The Graph path is normalized (lowercased); the saved name keeps the raw segment's `B`.
+    f.mount_download_url("/a/\"\r\nb.mp4", 1).await;
+    f.mount_cdn(
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "video/mp4")
+            .set_body_bytes(FULL_BODY.to_vec()),
+        1,
+    )
+    .await;
+
+    let res = f.get("/api/stream?path=/a/%22%0D%0AB.mp4&download=1").await;
+
+    assert_eq!(res.status, StatusCode::OK);
+    let disposition = res.header("content-disposition");
+    assert_eq!(disposition, "attachment; filename*=UTF-8''B.mp4");
+    assert!(!disposition.contains('"'), "{disposition}");
+    assert!(!disposition.contains('\r'), "{disposition}");
+    assert!(!disposition.contains('\n'), "{disposition}");
 }
 
 #[actix_web::test]

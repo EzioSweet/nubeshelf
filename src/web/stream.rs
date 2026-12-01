@@ -16,8 +16,23 @@ const FILENAME_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 
 /// The last path segment, i.e. the file name the browser should save or display.
+///
+/// A trailing slash is ignored, so `/a/b/` names `b` rather than nothing.
 pub fn basename(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or("")
+}
+
+/// The name to advertise in `Content-Disposition`: the last segment of the **raw** query path.
+///
+/// `normalize_path` lowercases, so taking the name from the normalized path would save
+/// `MyVideo.MP4` as `myvideo.mp4`. The raw form is safe to use because that same normalization has
+/// already validated it (no dot segments) and because `content_disposition` re-encodes whatever it
+/// is handed. Falls back to the normalized name only when the raw path names nothing (`""`, `/`).
+pub fn download_name<'a>(raw: &'a str, normalized: &'a str) -> &'a str {
+    match basename(raw) {
+        "" => basename(normalized),
+        name => name,
+    }
 }
 
 /// `Content-Type` from the file extension, `application/octet-stream` when unknown.
@@ -30,6 +45,34 @@ pub fn mime_for(path: &str) -> String {
         .first_or_octet_stream()
         .to_string()
 }
+
+/// The type a **preview** may declare, which is never one a browser would execute.
+///
+/// Previews are served inline from the app's own origin, so a scriptable type would run attacker
+/// script with the viewer's session cookie attached (and could then enumerate the drive, exfiltrate
+/// any file body and rewrite the credentials through `POST /api/setup`). The spec scopes preview to
+/// PDF and text, so markup and script are downgraded to `text/plain`: the user still sees the
+/// source, nothing executes. `+xml` covers `application/xhtml+xml` and `image/svg+xml` as well as
+/// any future XML dialect, all of which can carry script.
+pub fn preview_mime(path: &str) -> String {
+    let mime = mime_for(path);
+    let scriptable = matches!(
+        mime.as_str(),
+        "text/html" | "text/xml" | "application/xml" | "text/javascript" | "application/javascript"
+    ) || mime.ends_with("+xml");
+    if scriptable {
+        "text/plain; charset=utf-8".to_string()
+    } else {
+        mime
+    }
+}
+
+/// `Content-Security-Policy` for every preview response: nothing may load and nothing may run.
+///
+/// `sandbox` alone already denies same-origin privileges to the document; `default-src 'none'`
+/// additionally stops subresource loads. It is defence in depth behind `preview_mime`, so a preview
+/// stays inert even if a downgrade is ever missed.
+pub const PREVIEW_CSP: &str = "default-src 'none'; sandbox";
 
 /// Builds `Content-Disposition` with an RFC 5987 encoded filename.
 ///
@@ -68,7 +111,7 @@ pub async fn fetch(
 }
 
 /// Relays an upstream response: status, `Content-Range`/`Content-Length`/`Accept-Ranges`/
-/// `Content-Type`, plus an optional disposition, with the body streamed chunk by chunk.
+/// `Content-Type`, plus an optional disposition and CSP, with the body streamed chunk by chunk.
 ///
 /// Nothing is buffered: the reqwest body is handed to actix as a byte stream, so a multi-gigabyte
 /// video costs the same memory as a small one. Relaying `Content-Length` lets actix mark the
@@ -80,6 +123,7 @@ pub fn proxy(
     upstream: reqwest::Response,
     disposition: Option<&str>,
     content_type: Option<&str>,
+    csp: Option<&str>,
 ) -> HttpResponse {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -109,6 +153,9 @@ pub fn proxy(
     // Inline previews are served from the app's own origin, so the declared type must be believed
     // verbatim: without `nosniff` a browser may sniff a mislabelled body into something executable.
     builder.insert_header((header::X_CONTENT_TYPE_OPTIONS, "nosniff"));
+    if let Some(value) = csp.filter(|value| HeaderValue::from_str(value).is_ok()) {
+        builder.insert_header((header::CONTENT_SECURITY_POLICY, value));
+    }
 
     builder.streaming(
         upstream
@@ -151,7 +198,12 @@ mod tests {
 
     #[actix_web::test]
     async fn proxy_streams_the_body_instead_of_buffering_it() {
-        let response = proxy(upstream(200, &[("content-type", "video/mp4")]), None, None);
+        let response = proxy(
+            upstream(200, &[("content-type", "video/mp4")]),
+            None,
+            None,
+            None,
+        );
 
         // An unknown-length body stays a stream: had `proxy` collected the body it would be sized.
         assert_eq!(response.body().size(), BodySize::Stream);
@@ -175,6 +227,7 @@ mod tests {
             ),
             None,
             None,
+            None,
         );
 
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
@@ -192,6 +245,7 @@ mod tests {
             upstream(200, &[("content-type", "application/octet-stream")]),
             Some("attachment; filename*=UTF-8''a.mp4"),
             Some("application/pdf"),
+            Some(PREVIEW_CSP),
         );
 
         assert_eq!(header(&response, "content-type"), "application/pdf");
@@ -207,17 +261,75 @@ mod tests {
             upstream(416, &[("content-range", "bytes */10")]),
             None,
             None,
+            None,
         );
 
         assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(header(&response, "content-range"), "bytes */10");
     }
 
+    #[actix_web::test]
+    async fn proxy_carries_the_csp_only_when_it_is_given_one() {
+        let preview = proxy(
+            upstream(200, &[("content-type", "application/pdf")]),
+            None,
+            None,
+            Some(PREVIEW_CSP),
+        );
+        assert_eq!(header(&preview, "content-security-policy"), PREVIEW_CSP);
+
+        // Downloads and playback must not inherit a policy that would break a PDF viewer or a player.
+        let download = proxy(
+            upstream(200, &[("content-type", "video/mp4")]),
+            None,
+            None,
+            None,
+        );
+        assert!(download.headers().get("content-security-policy").is_none());
+    }
+
     #[test]
     fn basename_is_the_last_segment() {
         assert_eq!(basename("/a/b/c.mp4"), "c.mp4");
         assert_eq!(basename("/c.mp4"), "c.mp4");
+        // A trailing slash names the directory, not nothing.
+        assert_eq!(basename("/a/b/"), "b");
         assert_eq!(basename("/"), "");
+        assert_eq!(basename(""), "");
+    }
+
+    #[test]
+    fn download_name_prefers_the_raw_segment_and_keeps_its_case() {
+        // The normalized path is lowercased; the raw one still spells the file as the user does.
+        assert_eq!(
+            download_name("/Videos/MyVideo.MP4", "/videos/myvideo.mp4"),
+            "MyVideo.MP4"
+        );
+        // A raw path with nothing to name falls back to the normalized form rather than to "".
+        assert_eq!(download_name("", "/"), "");
+        assert_eq!(download_name("/", "/a/b.mp4"), "b.mp4");
+    }
+
+    #[test]
+    fn preview_mime_downgrades_every_scriptable_type() {
+        for name in [
+            "x.html", "x.htm", "x.xhtml", "x.svg", "x.xml", "x.js", "x.mjs",
+        ] {
+            assert_eq!(
+                preview_mime(&format!("/docs/{name}")),
+                "text/plain; charset=utf-8",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_mime_keeps_harmless_types() {
+        assert_eq!(preview_mime("/docs/report.pdf"), "application/pdf");
+        assert_eq!(preview_mime("/notes.txt"), "text/plain");
+        assert_eq!(preview_mime("/a/photo.png"), "image/png");
+        assert_eq!(preview_mime("/a/clip.mp4"), "video/mp4");
+        assert_eq!(preview_mime("/a/unknown.zzz"), "application/octet-stream");
     }
 
     #[test]

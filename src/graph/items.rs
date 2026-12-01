@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use futures_util::StreamExt;
 use reqwest::{Client, Response};
 use serde::Serialize;
 use serde_json::Value;
@@ -139,18 +140,33 @@ impl Graph {
             .ok_or_else(|| GraphError::Upstream("download url missing from response".to_string()))
     }
 
-    /// Buffers the body, then rejects it when it exceeds `limit`; callers only ask for small files.
+    /// Reads the body, refusing anything over `limit` without ever holding it in memory.
+    ///
+    /// Two checks, because one is not enough: a declared `Content-Length` over the limit is rejected
+    /// from the header alone (no body is read at all), and a body of unknown length — chunked, or a
+    /// CDN that declines to say — is counted chunk by chunk and abandoned the moment it exceeds the
+    /// limit. Buffering first would make a huge "text" file fully resident before the refusal, on a
+    /// path an anonymous caller can reach on a passwordless instance.
     pub async fn fetch_content(&self, path: &str, limit: usize) -> Result<Vec<u8>, GraphError> {
         let url = format!("{}/content", self.drive_path(path));
         let response = self.get(&url).await?;
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| GraphError::Upstream(error.to_string()))?;
-        if body.len() > limit {
+        if response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
+        {
             return Err(GraphError::Upstream(TOO_LARGE.to_string()));
         }
-        Ok(body.to_vec())
+        let mut stream = response.bytes_stream();
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| GraphError::Upstream(error.to_string()))?;
+            // Checked before appending, so `body` never grows past `limit`.
+            if body.len() + chunk.len() > limit {
+                return Err(GraphError::Upstream(TOO_LARGE.to_string()));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     }
 
     pub async fn thumbnail_url(&self, path: &str) -> Result<Option<String>, GraphError> {

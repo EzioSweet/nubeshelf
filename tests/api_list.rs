@@ -390,6 +390,30 @@ async fn a_missing_refresh_token_is_a_502_upstream() {
 }
 
 #[actix_web::test]
+async fn a_rejected_refresh_token_asks_for_reauthorization_without_a_401() {
+    let f = Fixture::new().await;
+    f.authorized("").await;
+    // The token endpoint refuses the stored refresh token, so the drive is unreachable.
+    Mock::given(method("POST"))
+        .and(request_path(TOKEN_PATH))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})))
+        .with_priority(1)
+        .mount(&f.server)
+        .await;
+    f.forbid_children("/").await;
+
+    let res = f.get("/api/list?path=/").await;
+    // 401 would send the browser to the site-password screen, which cannot fix a dead token.
+    assert_ne!(res.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(res.error_code(), "internal");
+    assert!(res.json()["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("重新授权"));
+}
+
+#[actix_web::test]
 async fn an_unlocked_cookie_lifts_the_lock_on_that_directory() {
     let f = Fixture::new().await;
     f.authorized("").await;

@@ -380,13 +380,16 @@ pub async fn me(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResp
     }))
 }
 
-/// Maps a Graph failure onto the shared envelope. A missing authorization is an upstream problem
-/// from the caller's point of view — the instance simply cannot reach the drive — so it is a 502
-/// with code `upstream` rather than a 401 that would suggest the caller's own session is bad.
+/// Maps a Graph failure onto the shared envelope.
+///
+/// A rejected or missing OneDrive authorization is never the caller's fault and never a 401: the
+/// browser treats 401 as "the site session is gone" and bounces to the site-password screen, which
+/// cannot fix a dead refresh token. `NotConfigured` and `Upstream` are 502 `upstream`; a rejected
+/// credential is 500 `internal` with a re-authorize prompt, matching the spec's error mapping.
 fn graph_error(error: GraphError) -> ApiError {
     match error {
         GraphError::NotFound => ApiError::not_found("资源不存在"),
-        GraphError::Unauthorized => ApiError::unauthorized("OneDrive 授权已失效，请重新授权"),
+        GraphError::Unauthorized => ApiError::internal("OneDrive 授权已失效，请重新授权"),
         GraphError::NotConfigured => ApiError::upstream("OneDrive 尚未授权"),
         GraphError::Upstream(detail) => ApiError::upstream(format!("上游请求失败：{detail}")),
     }

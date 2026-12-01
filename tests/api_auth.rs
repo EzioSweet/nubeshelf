@@ -1,0 +1,788 @@
+use actix_web::cookie::{time, Cookie, SameSite};
+use actix_web::http::header::{self, HeaderMap};
+use actix_web::http::StatusCode;
+use actix_web::web::Data;
+use actix_web::{test, App};
+use one_go::store::{Settings, StreamMode};
+use one_go::{build_app_state_with, AppState};
+use serde_json::{json, Value};
+use url::Url;
+use wiremock::matchers::{body_string_contains, method, path as request_path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const TENANT: &str = "contoso-tenant";
+const CLIENT_ID: &str = "client-id-123";
+const CLIENT_SECRET: &str = "client-secret-456";
+const SITE_PASSWORD: &str = "site-pw";
+const TOKEN_PATH: &str = "/contoso-tenant/oauth2/v2.0/token";
+const REFRESH_TOKEN_KEY: &str = "meta:refresh_token";
+const SESSION_COOKIE: &str = "session";
+const STATE_COOKIE: &str = "oauth_state";
+const START: &str = "/api/auth/start";
+const CALLBACK: &str = "/api/auth/callback";
+/// A callback address registered in Azure, deliberately not the one the request would derive.
+const CONFIGURED_REDIRECT: &str = "https://drive.example/api/auth/callback";
+
+struct Fixture {
+    state: Data<AppState>,
+    server: MockServer,
+    _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = build_app_state_with(
+            dir.path(),
+            one_go::graph::OAuthEndpoints { base: server.uri() },
+            format!("{}/v1.0", server.uri()),
+            100,
+        )
+        .expect("build app state");
+        Self {
+            state: Data::new(state),
+            server,
+            _dir: dir,
+        }
+    }
+
+    /// Seeds a configured instance: Azure credentials, an optional site password and an optional
+    /// explicit `redirect_uri` (empty means "derive it from the request").
+    async fn configured(&self, site_password: &str, redirect_uri: &str) {
+        let settings = Settings {
+            site_title: "我的网盘".to_string(),
+            site_logo: "/logo.png".to_string(),
+            site_password: site_password.to_string(),
+            tenant: TENANT.to_string(),
+            client_id: CLIENT_ID.to_string(),
+            client_secret: CLIENT_SECRET.to_string(),
+            redirect_uri: redirect_uri.to_string(),
+            ..Settings::default()
+        };
+        settings.save(&self.state.store).expect("save settings");
+        *self.state.settings.write().await = settings.clone();
+        self.state.tokens.update_settings(&settings);
+    }
+
+    fn session(&self) -> String {
+        one_go::web::cookies::sign_session(&self.state.secret, one_go::web::api::unix_now() + 60)
+    }
+
+    fn seed_refresh_token(&self) {
+        self.state
+            .store
+            .set_str(REFRESH_TOKEN_KEY, "rt1")
+            .expect("seed refresh token");
+    }
+
+    fn stored_refresh_token(&self) -> Option<String> {
+        self.state
+            .store
+            .get_str(REFRESH_TOKEN_KEY)
+            .expect("read key")
+    }
+
+    fn stored_settings(&self) -> Settings {
+        Settings::load(&self.state.store).expect("reload settings")
+    }
+
+    async fn start(&self, req: test::TestRequest) -> Res {
+        send(&self.state, req).await
+    }
+
+    async fn callback(&self, state: &str, cookie: Option<&str>) -> Res {
+        self.callback_req(
+            state,
+            cookie,
+            test::TestRequest::get().uri(&format!("{CALLBACK}?code=the-code&state={state}")),
+        )
+        .await
+    }
+
+    /// Sends the callback through an already-built request, so it can carry the same host/proto
+    /// context `/api/auth/start` saw.
+    async fn callback_req(&self, state: &str, cookie: Option<&str>, req: test::TestRequest) -> Res {
+        let req = req.uri(&format!("{CALLBACK}?code=the-code&state={state}"));
+        let req = match cookie {
+            Some(cookie) => req.cookie(Cookie::new(STATE_COOKIE, cookie.to_string())),
+            None => req,
+        };
+        send(&self.state, req).await
+    }
+
+    async fn get_settings(&self, session: Option<&str>) -> Res {
+        send(
+            &self.state,
+            with_session(test::TestRequest::get().uri(SETTINGS), session),
+        )
+        .await
+    }
+
+    async fn put_settings(&self, session: Option<&str>, body: Value) -> Res {
+        let req = test::TestRequest::put().uri(SETTINGS).set_json(body);
+        send(&self.state, with_session(req, session)).await
+    }
+
+    async fn login(&self, password: &str) -> Res {
+        send(
+            &self.state,
+            test::TestRequest::post()
+                .uri("/api/login")
+                .set_json(json!({ "password": password })),
+        )
+        .await
+    }
+
+    /// Fails the test if the token endpoint is reached at all.
+    async fn forbid_token_endpoint(&self) {
+        Mock::given(method("POST"))
+            .and(request_path(TOKEN_PATH))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&self.server)
+            .await;
+    }
+}
+
+const SETTINGS: &str = "/api/settings";
+
+struct Res {
+    status: StatusCode,
+    headers: HeaderMap,
+    cookies: Vec<Cookie<'static>>,
+    body: Vec<u8>,
+}
+
+impl Res {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("json body")
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    fn error_code(&self) -> String {
+        self.json()["error"]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn cookie(&self, name: &str) -> Option<&Cookie<'static>> {
+        self.cookies.iter().find(|cookie| cookie.name() == name)
+    }
+
+    fn cookie_value(&self, name: &str) -> String {
+        self.cookie(name)
+            .expect("cookie present")
+            .value()
+            .to_string()
+    }
+
+    fn location(&self) -> String {
+        self.headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn authorize_url(&self) -> Url {
+        Url::parse(&self.location()).expect("Location is a URL")
+    }
+}
+
+fn query_param(url: &Url, key: &str) -> String {
+    url.query_pairs()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.into_owned())
+        .unwrap_or_default()
+}
+
+fn with_session(req: test::TestRequest, session: Option<&str>) -> test::TestRequest {
+    match session {
+        Some(session) => req.cookie(Cookie::new(SESSION_COOKIE, session.to_string())),
+        None => req,
+    }
+}
+
+async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
+    let state = state.clone();
+    let app = test::init_service(
+        App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+    )
+    .await;
+    let resp = test::call_service(&app, req.to_request()).await;
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let cookies = headers
+        .get_all(header::SET_COOKIE)
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|value| Cookie::parse(value.to_string()).ok())
+        .collect();
+    let body = test::read_body(resp).await.to_vec();
+    Res {
+        status,
+        headers,
+        cookies,
+        body,
+    }
+}
+
+/// The request context the callback must see for a derived redirect_uri to match `/api/auth/start`.
+fn behind_a_tls_proxy(req: test::TestRequest) -> test::TestRequest {
+    req.insert_header(("Host", "drive.example"))
+        .insert_header(("x-forwarded-proto", "https"))
+}
+
+#[actix_web::test]
+async fn start_requires_a_session_once_a_site_password_is_set() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, "").await;
+
+    let anonymous = f.start(test::TestRequest::get().uri(START)).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.error_code(), "unauthorized");
+    assert!(anonymous.location().is_empty());
+    assert!(anonymous.cookie(STATE_COOKIE).is_none());
+
+    let session = f.session();
+    let allowed = f
+        .start(with_session(
+            test::TestRequest::get().uri(START),
+            Some(&session),
+        ))
+        .await;
+    assert_eq!(allowed.status, StatusCode::FOUND);
+    assert_eq!(allowed.cookie_value(STATE_COOKIE).len(), 64);
+}
+
+#[actix_web::test]
+async fn start_is_open_on_a_passwordless_instance() {
+    let f = Fixture::new().await;
+    f.configured("", CONFIGURED_REDIRECT).await;
+
+    let res = f.start(test::TestRequest::get().uri(START)).await;
+    assert_eq!(res.status, StatusCode::FOUND);
+}
+
+#[actix_web::test]
+async fn start_redirects_to_the_authorize_page_with_a_matching_state_cookie() {
+    let f = Fixture::new().await;
+    f.configured("", CONFIGURED_REDIRECT).await;
+
+    let res = f.start(test::TestRequest::get().uri(START)).await;
+    assert_eq!(res.status, StatusCode::FOUND);
+
+    let url = res.authorize_url();
+    assert!(url.path().contains(TENANT), "authorize url: {url}");
+    assert_eq!(query_param(&url, "client_id"), CLIENT_ID);
+    assert_eq!(query_param(&url, "response_type"), "code");
+    assert_eq!(query_param(&url, "redirect_uri"), CONFIGURED_REDIRECT);
+    assert_eq!(query_param(&url, "scope"), "Files.Read offline_access");
+
+    let state = query_param(&url, "state");
+    assert_eq!(state.len(), 64, "state was {state:?}");
+    assert!(state.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(res.cookie_value(STATE_COOKIE), state);
+
+    let cookie = res.cookie(STATE_COOKIE).expect("oauth_state cookie");
+    assert_eq!(cookie.http_only(), Some(true));
+    assert_eq!(cookie.same_site(), Some(SameSite::Lax));
+    assert_eq!(cookie.path(), Some("/"));
+    assert_eq!(cookie.max_age(), Some(time::Duration::minutes(10)));
+}
+
+#[actix_web::test]
+async fn two_starts_issue_different_states() {
+    let f = Fixture::new().await;
+    f.configured("", CONFIGURED_REDIRECT).await;
+
+    let first = f.start(test::TestRequest::get().uri(START)).await;
+    let second = f.start(test::TestRequest::get().uri(START)).await;
+    assert_ne!(
+        query_param(&first.authorize_url(), "state"),
+        query_param(&second.authorize_url(), "state")
+    );
+}
+
+#[actix_web::test]
+async fn the_redirect_uri_is_derived_from_the_host_and_the_forwarded_proto() {
+    let f = Fixture::new().await;
+    f.configured("", "").await;
+
+    let https = f
+        .start(behind_a_tls_proxy(test::TestRequest::get().uri(START)))
+        .await;
+    assert_eq!(
+        query_param(&https.authorize_url(), "redirect_uri"),
+        "https://drive.example/api/auth/callback"
+    );
+
+    let plain = f
+        .start(
+            test::TestRequest::get()
+                .uri(START)
+                .insert_header(("Host", "localhost:8080")),
+        )
+        .await;
+    assert_eq!(
+        query_param(&plain.authorize_url(), "redirect_uri"),
+        "http://localhost:8080/api/auth/callback"
+    );
+
+    let hostless = f.start(test::TestRequest::get().uri(START)).await;
+    assert_eq!(
+        query_param(&hostless.authorize_url(), "redirect_uri"),
+        "http://localhost/api/auth/callback"
+    );
+}
+
+#[actix_web::test]
+async fn a_configured_redirect_uri_wins_over_the_request_origin() {
+    let f = Fixture::new().await;
+    f.configured("", CONFIGURED_REDIRECT).await;
+
+    let res = f
+        .start(
+            test::TestRequest::get()
+                .uri(START)
+                .insert_header(("Host", "other.example")),
+        )
+        .await;
+    assert_eq!(
+        query_param(&res.authorize_url(), "redirect_uri"),
+        CONFIGURED_REDIRECT
+    );
+}
+
+#[actix_web::test]
+async fn callback_without_a_state_cookie_is_400() {
+    let f = Fixture::new().await;
+    f.configured("", CONFIGURED_REDIRECT).await;
+    f.forbid_token_endpoint().await;
+
+    let res = f.callback("deadbeef", None).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert_eq!(res.error_code(), "bad_request");
+    assert!(f.stored_refresh_token().is_none());
+}
+
+#[actix_web::test]
+async fn callback_with_a_mismatched_state_is_400() {
+    let f = Fixture::new().await;
+    f.configured("", CONFIGURED_REDIRECT).await;
+    f.forbid_token_endpoint().await;
+
+    let res = f.callback("deadbeef", Some("feedface")).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert_eq!(res.error_code(), "bad_request");
+
+    // A state prefix of the cookie value must not pass either.
+    let start = f.start(test::TestRequest::get().uri(START)).await;
+    let state = query_param(&start.authorize_url(), "state");
+    let prefix = &state[..state.len() - 1];
+    let res = f.callback(prefix, Some(&state)).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+    // The empty cookie the browser sends after a cleared state must not satisfy an empty query.
+    let res = f.callback("", Some("")).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert!(f.stored_refresh_token().is_none());
+}
+
+#[actix_web::test]
+async fn callback_exchanges_the_code_and_clears_the_state_cookie() {
+    let f = Fixture::new().await;
+    f.configured("", "").await;
+
+    let start = f
+        .start(behind_a_tls_proxy(test::TestRequest::get().uri(START)))
+        .await;
+    let url = start.authorize_url();
+    let state = query_param(&url, "state");
+    let redirect_uri = query_param(&url, "redirect_uri");
+    assert_eq!(redirect_uri, "https://drive.example/api/auth/callback");
+
+    Mock::given(method("POST"))
+        .and(request_path(TOKEN_PATH))
+        .and(body_string_contains("grant_type=authorization_code"))
+        .and(body_string_contains("code=the-code"))
+        .and(body_string_contains(
+            "redirect_uri=https%3A%2F%2Fdrive.example%2Fapi%2Fauth%2Fcallback",
+        ))
+        .and(body_string_contains("client_id=client-id-123"))
+        .and(body_string_contains("client_secret=client-secret-456"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "at",
+            "refresh_token": "rt1",
+            "expires_in": 3600,
+        })))
+        .expect(1)
+        .mount(&f.server)
+        .await;
+
+    let res = f
+        .callback_req(
+            &state,
+            Some(&state),
+            behind_a_tls_proxy(test::TestRequest::get()),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::FOUND);
+    assert_eq!(res.location(), "/");
+    let cleared = res.cookie(STATE_COOKIE).expect("cleared state cookie");
+    assert_eq!(cleared.value(), "");
+    assert_eq!(cleared.max_age().map(|age| age.whole_seconds()), Some(0));
+    assert_eq!(f.stored_refresh_token().as_deref(), Some("rt1"));
+}
+
+#[actix_web::test]
+async fn a_callback_that_microsoft_rejects_is_502() {
+    let f = Fixture::new().await;
+    f.configured("", CONFIGURED_REDIRECT).await;
+
+    for status in [400, 500] {
+        Mock::given(method("POST"))
+            .and(request_path(TOKEN_PATH))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&f.server)
+            .await;
+
+        let res = f.callback("abc123", Some("abc123")).await;
+        assert_eq!(
+            res.status,
+            StatusCode::BAD_GATEWAY,
+            "token endpoint answered {status}"
+        );
+        assert_eq!(res.error_code(), "upstream");
+        assert!(f.stored_refresh_token().is_none());
+        f.server.reset().await;
+    }
+}
+
+#[actix_web::test]
+async fn a_callback_on_an_unconfigured_instance_is_502() {
+    let f = Fixture::new().await;
+    f.forbid_token_endpoint().await;
+
+    let res = f.callback("abc123", Some("abc123")).await;
+    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(res.error_code(), "upstream");
+    assert!(res.cookie(STATE_COOKIE).is_none());
+    assert!(f.stored_refresh_token().is_none());
+}
+
+#[actix_web::test]
+async fn settings_get_never_returns_the_client_secret() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+
+    let session = f.session();
+    let res = f.get_settings(Some(&session)).await;
+    assert_eq!(res.status, StatusCode::OK);
+
+    let body = res.text();
+    assert!(!body.contains(CLIENT_SECRET), "body: {body}");
+    assert!(!body.contains("clientSecret"), "body: {body}");
+    assert!(!body.contains(SITE_PASSWORD), "body: {body}");
+
+    let json = res.json();
+    assert_eq!(json["siteTitle"], "我的网盘");
+    assert_eq!(json["siteLogo"], "/logo.png");
+    assert_eq!(json["siteAuthRequired"], true);
+    assert_eq!(json["streamMode"], "redirect");
+    assert_eq!(json["tenant"], TENANT);
+    assert_eq!(json["clientId"], CLIENT_ID);
+    assert_eq!(json["hasClientSecret"], true);
+    assert_eq!(json["redirectUri"], CONFIGURED_REDIRECT);
+
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .expect("settings object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "clientId",
+            "hasClientSecret",
+            "redirectUri",
+            "siteAuthRequired",
+            "siteLogo",
+            "siteTitle",
+            "streamMode",
+            "tenant",
+        ]
+    );
+}
+
+#[actix_web::test]
+async fn settings_require_a_session_once_a_site_password_is_set() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+
+    let anonymous = f.get_settings(None).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.error_code(), "unauthorized");
+
+    let forbidden = f
+        .put_settings(None, json!({ "siteTitle": "hijacked" }))
+        .await;
+    assert_eq!(forbidden.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(forbidden.error_code(), "unauthorized");
+    assert_eq!(f.stored_settings().site_title, "我的网盘");
+}
+
+#[actix_web::test]
+async fn settings_put_with_an_empty_or_omitted_secret_keeps_the_stored_one() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.seed_refresh_token();
+
+    let session = f.session();
+    let res = f
+        .put_settings(
+            Some(&session),
+            json!({ "siteTitle": "新标题", "clientSecret": "", "sitePassword": "" }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert!(!res.text().contains(CLIENT_SECRET));
+    assert_eq!(res.json()["siteTitle"], "新标题");
+    assert_eq!(res.json()["hasClientSecret"], true);
+
+    let stored = f.stored_settings();
+    assert_eq!(stored.client_secret, CLIENT_SECRET);
+    assert_eq!(stored.site_password, SITE_PASSWORD);
+    assert_eq!(stored.site_title, "新标题");
+    assert_eq!(stored.client_id, CLIENT_ID);
+    assert_eq!(f.stored_refresh_token().as_deref(), Some("rt1"));
+
+    // Omitting the secret entirely is the same as sending an empty one.
+    let res = f
+        .put_settings(Some(&session), json!({ "siteLogo": "/new.png" }))
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(f.stored_settings().client_secret, CLIENT_SECRET);
+    assert_eq!(f.stored_settings().site_logo, "/new.png");
+    assert_eq!(f.stored_settings().site_title, "新标题");
+    assert_eq!(f.stored_refresh_token().as_deref(), Some("rt1"));
+
+    // The unchanged password still guards the site.
+    let anonymous = f.get_settings(None).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+}
+
+#[actix_web::test]
+async fn settings_put_keeps_every_omitted_field() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.seed_refresh_token();
+    let before = f.stored_settings();
+
+    let session = f.session();
+    let res = f
+        .put_settings(Some(&session), json!({ "siteTitle": "另一个标题" }))
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+
+    let after = f.stored_settings();
+    let expected = Settings {
+        site_title: "另一个标题".to_string(),
+        ..before.clone()
+    };
+    assert_eq!(after, expected);
+    assert_eq!(f.stored_refresh_token().as_deref(), Some("rt1"));
+    assert!(matches!(after.stream_mode, StreamMode::Redirect));
+}
+
+#[actix_web::test]
+async fn settings_put_with_a_new_secret_replaces_it_and_forces_reauthorization() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.seed_refresh_token();
+
+    let session = f.session();
+    let res = f
+        .put_settings(Some(&session), json!({ "clientSecret": "rotated-secret" }))
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert!(!res.text().contains("rotated-secret"));
+    assert_eq!(res.json()["hasClientSecret"], true);
+
+    assert_eq!(f.stored_settings().client_secret, "rotated-secret");
+    assert_eq!(
+        f.state
+            .store
+            .get_str("meta:azure_client_secret")
+            .unwrap()
+            .as_deref(),
+        Some("rotated-secret")
+    );
+    assert_eq!(f.stored_refresh_token(), None);
+}
+
+#[actix_web::test]
+async fn settings_put_changing_only_the_title_keeps_the_refresh_token() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.seed_refresh_token();
+
+    let session = f.session();
+    for body in [
+        json!({ "siteTitle": "我的新网盘" }),
+        json!({ "siteLogo": "/other.png" }),
+        json!({ "streamMode": "proxy" }),
+        json!({ "sitePassword": "another-pw" }),
+    ] {
+        let res = f.put_settings(Some(&session), body.clone()).await;
+        assert_eq!(res.status, StatusCode::OK, "body: {body}");
+        assert_eq!(
+            f.stored_refresh_token().as_deref(),
+            Some("rt1"),
+            "body: {body}"
+        );
+    }
+}
+
+#[actix_web::test]
+async fn settings_put_with_a_new_password_replaces_the_login_password() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    let session = f.session();
+
+    let res = f
+        .put_settings(Some(&session), json!({ "sitePassword": "new-pw" }))
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json()["siteAuthRequired"], true);
+    assert_eq!(f.stored_settings().site_password, "new-pw");
+
+    assert_eq!(
+        f.login(SITE_PASSWORD).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(f.login("new-pw").await.status, StatusCode::OK);
+}
+
+#[actix_web::test]
+async fn settings_put_with_an_invalid_stream_mode_is_400() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+
+    let session = f.session();
+    let res = f
+        .put_settings(
+            Some(&session),
+            json!({ "streamMode": "hls", "siteTitle": "不应写入" }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert_eq!(res.error_code(), "bad_request");
+
+    let stored = f.stored_settings();
+    assert!(matches!(stored.stream_mode, StreamMode::Redirect));
+    assert_eq!(stored.site_title, "我的网盘");
+}
+
+#[actix_web::test]
+async fn settings_put_with_an_empty_client_id_is_400() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+
+    let session = f.session();
+    let res = f
+        .put_settings(Some(&session), json!({ "clientId": "  " }))
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert_eq!(res.error_code(), "bad_request");
+    assert_eq!(f.stored_settings().client_id, CLIENT_ID);
+}
+
+#[actix_web::test]
+async fn settings_put_with_an_empty_tenant_keeps_the_current_one() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.seed_refresh_token();
+
+    let session = f.session();
+    let res = f
+        .put_settings(Some(&session), json!({ "tenant": "" }))
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json()["tenant"], TENANT);
+    assert_eq!(f.stored_settings().tenant, TENANT);
+    assert_eq!(f.stored_refresh_token().as_deref(), Some("rt1"));
+}
+
+#[actix_web::test]
+async fn settings_put_with_an_empty_redirect_uri_switches_back_to_the_derived_one() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+
+    let session = f.session();
+    let res = f
+        .put_settings(Some(&session), json!({ "redirectUri": "" }))
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json()["redirectUri"], "");
+    assert_eq!(f.stored_settings().redirect_uri, "");
+
+    // The next start derives the callback address from the request instead.
+    let start = f
+        .start(behind_a_tls_proxy(with_session(
+            test::TestRequest::get().uri(START),
+            Some(&session),
+        )))
+        .await;
+    assert_eq!(
+        query_param(&start.authorize_url(), "redirect_uri"),
+        "https://drive.example/api/auth/callback"
+    );
+}
+
+#[actix_web::test]
+async fn settings_put_is_reflected_by_the_next_get() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.seed_refresh_token();
+
+    let session = f.session();
+    let body = json!({
+        "siteTitle": "云端",
+        "siteLogo": "/cloud.png",
+        "streamMode": "proxy",
+        "tenant": "consumers",
+        "clientId": "client-id-456",
+        "redirectUri": "https://other.example/cb",
+    });
+    let put = f.put_settings(Some(&session), body.clone()).await;
+    assert_eq!(put.status, StatusCode::OK);
+
+    let get = f.get_settings(Some(&session)).await;
+    assert_eq!(get.status, StatusCode::OK);
+    let json = get.json();
+    for key in [
+        "siteTitle",
+        "siteLogo",
+        "streamMode",
+        "tenant",
+        "clientId",
+        "redirectUri",
+    ] {
+        assert_eq!(json[key], body[key], "field {key}");
+    }
+    assert_eq!(json["hasClientSecret"], true);
+    assert_eq!(json["siteAuthRequired"], true);
+
+    // The Azure credentials changed, so the stored authorization no longer applies.
+    assert_eq!(f.stored_refresh_token(), None);
+    assert_eq!(f.stored_settings().tenant, "consumers");
+    assert_eq!(f.stored_settings().client_id, "client-id-456");
+}

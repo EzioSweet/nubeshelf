@@ -1,10 +1,11 @@
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use actix_web::cookie::{time, Cookie, CookieBuilder, SameSite};
 use actix_web::http::header;
-use actix_web::{get, post, web, HttpRequest, HttpResponse, ResponseError};
+use actix_web::{get, post, put, web, HttpRequest, HttpResponse, ResponseError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLockReadGuard;
@@ -421,6 +422,286 @@ pub async fn logout(req: HttpRequest) -> Result<HttpResponse, ApiError> {
     Ok(HttpResponse::Ok()
         .cookie(cleared_session_cookie(&req))
         .json(json!({ "ok": true })))
+}
+
+/// The OAuth `state` echo cookie: short-lived, so an abandoned authorization cannot be replayed.
+const OAUTH_STATE_COOKIE: &str = "oauth_state";
+const OAUTH_STATE_TTL_SECS: i64 = 10 * 60;
+const STATE_BYTES: usize = 32;
+const CALLBACK_PATH: &str = "/api/auth/callback";
+const FALLBACK_HOST: &str = "localhost";
+
+/// A 32-byte random `state`, hex encoded (64 characters).
+fn random_state() -> String {
+    let bytes = rand::random::<[u8; STATE_BYTES]>();
+    let mut state = String::with_capacity(STATE_BYTES * 2);
+    for byte in bytes {
+        let _ = write!(state, "{byte:02x}");
+    }
+    state
+}
+
+/// The callback address, identical for `/api/auth/start` and `/api/auth/callback`.
+///
+/// An explicit `Settings.redirect_uri` wins, because it is what the user registered in Azure and it
+/// must not change with the host the browser happened to use. Otherwise it is derived from the
+/// request: the scheme from `X-Forwarded-Proto` or the connection, the host from `Host`. Start and
+/// callback must agree byte for byte — Microsoft rejects the code exchange otherwise — so both go
+/// through this one function.
+fn redirect_uri(req: &HttpRequest, settings: &Settings) -> String {
+    if !settings.redirect_uri.is_empty() {
+        return settings.redirect_uri.clone();
+    }
+    let scheme = if connection_is_https(req) {
+        "https"
+    } else {
+        "http"
+    };
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .unwrap_or(FALLBACK_HOST);
+    format!("{scheme}://{host}{CALLBACK_PATH}")
+}
+
+fn oauth_state_cookie(req: &HttpRequest, state: &str) -> Cookie<'static> {
+    CookieBuilder::new(OAUTH_STATE_COOKIE, state.to_string())
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(connection_is_https(req))
+        .max_age(time::Duration::seconds(OAUTH_STATE_TTL_SECS))
+        .finish()
+}
+
+fn cleared_oauth_state_cookie(req: &HttpRequest) -> Cookie<'static> {
+    CookieBuilder::new(OAUTH_STATE_COOKIE, "")
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(connection_is_https(req))
+        .max_age(time::Duration::seconds(0))
+        .finish()
+}
+
+/// `GET /api/auth/start`: mints the `state`, remembers it in a cookie and points at Microsoft.
+#[get("/api/auth/start")]
+pub async fn auth_start(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, ApiError> {
+    if !session_ok(&req, &state) {
+        return Err(ApiError::unauthorized("请先登录"));
+    }
+    let settings = settings_snapshot(&state).await;
+    // `authorize_url` is synchronous and falls back to its own snapshot when the lock is busy; seed
+    // that snapshot from the settings just read so the URL cannot be built from defaults mid-write.
+    state.tokens.update_settings(&settings);
+    let state_value = random_state();
+    let location = state
+        .tokens
+        .authorize_url(&redirect_uri(&req, &settings), &state_value);
+    let location = header::HeaderValue::from_str(&location)
+        .map_err(|error| ApiError::internal(format!("授权地址无效：{error}")))?;
+    Ok(HttpResponse::Found()
+        .cookie(oauth_state_cookie(&req, &state_value))
+        .insert_header((header::LOCATION, location))
+        .finish())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CallbackQuery {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    state: String,
+}
+
+/// `GET /api/auth/callback`: verifies the echoed `state`, trades the code for a refresh token.
+#[get("/api/auth/callback")]
+pub async fn auth_callback(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    query: web::Query<CallbackQuery>,
+) -> Result<HttpResponse, ApiError> {
+    let expected = req
+        .cookie(OAUTH_STATE_COOKIE)
+        .map(|cookie| cookie.value().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("缺少 OAuth state"))?;
+    if query.state.is_empty() || !constant_time_eq(&state.secret, &query.state, &expected) {
+        return Err(ApiError::bad_request("OAuth state 不匹配"));
+    }
+    if query.code.is_empty() {
+        return Err(ApiError::bad_request("缺少授权码"));
+    }
+    let settings = settings_snapshot(&state).await;
+    state
+        .tokens
+        .exchange_code(&query.code, &redirect_uri(&req, &settings))
+        .await
+        .map_err(|error| ApiError::upstream(format!("换取访问令牌失败：{error}")))?;
+    Ok(HttpResponse::Found()
+        .cookie(cleared_oauth_state_cookie(&req))
+        .insert_header((header::LOCATION, "/"))
+        .finish())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsView {
+    site_title: String,
+    site_logo: String,
+    site_auth_required: bool,
+    stream_mode: &'static str,
+    tenant: String,
+    client_id: String,
+    /// The secret itself is never serialized; this is the only trace of it on the wire.
+    has_client_secret: bool,
+    redirect_uri: String,
+}
+
+impl SettingsView {
+    fn new(settings: &Settings) -> Self {
+        Self {
+            site_title: settings.site_title.clone(),
+            site_logo: settings.site_logo.clone(),
+            site_auth_required: !settings.site_password.is_empty(),
+            stream_mode: settings.stream_mode.as_str(),
+            tenant: settings.tenant.clone(),
+            client_id: settings.client_id.clone(),
+            has_client_secret: !settings.client_secret.is_empty(),
+            redirect_uri: settings.redirect_uri.clone(),
+        }
+    }
+}
+
+#[get("/api/settings")]
+pub async fn get_settings(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, ApiError> {
+    if !session_ok(&req, &state) {
+        return Err(ApiError::unauthorized("请先登录"));
+    }
+    let settings = settings_snapshot(&state).await;
+    Ok(HttpResponse::Ok().json(SettingsView::new(&settings)))
+}
+
+/// Every field is optional so a partial update never erases what it did not mention.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsBody {
+    #[serde(default)]
+    site_title: Option<String>,
+    #[serde(default)]
+    site_logo: Option<String>,
+    #[serde(default)]
+    site_password: Option<String>,
+    #[serde(default)]
+    stream_mode: Option<String>,
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+}
+
+impl SettingsBody {
+    /// The value to write, or `None` to keep the current one.
+    ///
+    /// Empty means "keep" for the two secrets: the settings panel renders both as blank inputs and
+    /// must not wipe a stored credential by submitting the form untouched.
+    fn keep_if_empty(value: Option<String>) -> Option<String> {
+        value.filter(|value| !value.is_empty())
+    }
+}
+
+#[put("/api/settings")]
+pub async fn put_settings(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<SettingsBody>,
+) -> Result<HttpResponse, ApiError> {
+    if !session_ok(&req, &state) {
+        return Err(ApiError::unauthorized("请先登录"));
+    }
+    let body = body.into_inner();
+    // Only the two secrets treat an empty value as "keep"; every other field is taken literally, so
+    // an unrecognised or missing mode is the caller's mistake rather than a silent no-op.
+    let stream_mode = match body.stream_mode.as_deref() {
+        Some(mode) => Some(
+            StreamMode::parse(mode)
+                .ok_or_else(|| ApiError::bad_request("streamMode 只能是 redirect 或 proxy"))?,
+        ),
+        None => None,
+    };
+    if body
+        .client_id
+        .as_deref()
+        .is_some_and(|client_id| client_id.trim().is_empty())
+    {
+        return Err(ApiError::bad_request("Client ID 不能为空"));
+    }
+
+    let current = settings_snapshot(&state).await;
+    let mut settings = current.clone();
+    if let Some(value) = body.site_title {
+        settings.site_title = value;
+    }
+    if let Some(value) = body.site_logo {
+        settings.site_logo = value;
+    }
+    if let Some(value) = SettingsBody::keep_if_empty(body.site_password) {
+        settings.site_password = value;
+    }
+    if let Some(mode) = stream_mode {
+        settings.stream_mode = mode;
+    }
+    if let Some(value) = SettingsBody::keep_if_empty(body.tenant) {
+        // An empty tenant would make the authorize endpoint `{base}//oauth2/v2.0/authorize`, which no
+        // tenant addresses, so an empty value keeps the current one — exactly as setup defaults it.
+        settings.tenant = value;
+    }
+    if let Some(value) = body.client_id {
+        settings.client_id = value;
+    }
+    if let Some(value) = SettingsBody::keep_if_empty(body.client_secret) {
+        settings.client_secret = value;
+    }
+    if let Some(value) = body.redirect_uri {
+        // An empty value is meaningful here: it means "derive the callback address from the request"
+        // (`redirect_uri`), the same way setup's prefill treats it.
+        settings.redirect_uri = value;
+    }
+
+    // The stored refresh token belongs to the Azure registration it was granted under; changing any
+    // of these four fields makes it unusable, so it is dropped and the user is sent through
+    // authorization again rather than being left with a token Microsoft will reject.
+    let credentials_changed = settings.tenant != current.tenant
+        || settings.client_id != current.client_id
+        || settings.client_secret != current.client_secret
+        || settings.redirect_uri != current.redirect_uri;
+
+    settings
+        .save(&state.store)
+        .map_err(|error| ApiError::internal(format!("保存设置失败：{error}")))?;
+    if credentials_changed {
+        state
+            .store
+            .del(REFRESH_TOKEN_KEY)
+            .map_err(|error| ApiError::internal(format!("清除授权状态失败：{error}")))?;
+    }
+    *state.settings.write().await = settings.clone();
+    state.tokens.update_settings(&settings);
+
+    Ok(HttpResponse::Ok().json(SettingsView::new(&settings)))
 }
 
 /// A `.password` file longer than this is treated as an upstream failure, not as a password.

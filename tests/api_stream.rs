@@ -17,8 +17,11 @@ const SITE_PASSWORD: &str = "site-pw";
 /// Where the presigned download URL points, inside the mock server.
 const CDN: &str = "/cdn/file";
 const FULL_BODY: &[u8] = b"0123456789";
-/// The CSP a previewed file must carry, so its bytes can never run as a same-origin document.
+/// The CSP a downgraded (scriptable) preview must carry, so its bytes can never run.
 const PREVIEW_CSP: &str = "default-src 'none'; sandbox";
+/// The CSP every other preview carries: script and subresources still forbidden, but no `sandbox`,
+/// which browsers implement by disallowing plugin content (i.e. Chrome's PDF viewer).
+const PREVIEW_CSP_UNSANDBOXED: &str = "default-src 'none'";
 
 struct Fixture {
     state: Data<AppState>,
@@ -569,7 +572,7 @@ async fn preview_downgrades_every_scriptable_type_to_plain_text() {
 }
 
 #[actix_web::test]
-async fn preview_keeps_the_pdf_type_and_still_carries_the_sandbox() {
+async fn preview_keeps_the_pdf_type_and_does_not_sandbox_away_the_viewer() {
     let f = Fixture::new().await;
     f.authorized("", StreamMode::Proxy).await;
     f.mount_download_url("/docs/report.pdf", 1).await;
@@ -583,7 +586,11 @@ async fn preview_keeps_the_pdf_type_and_still_carries_the_sandbox() {
 
     // A PDF is not scriptable, so it keeps its type and remains renderable inline.
     assert_eq!(res.header("content-type"), "application/pdf");
-    assert_eq!(res.header("content-security-policy"), PREVIEW_CSP);
+    let csp = res.header("content-security-policy");
+    // `sandbox` makes browsers disallow plugin content, which is how Chrome renders a PDF: a
+    // sandboxed PDF can fail to display at all. Everything else is still forbidden.
+    assert!(!csp.contains("sandbox"), "{csp}");
+    assert_eq!(csp, PREVIEW_CSP_UNSANDBOXED);
     assert_eq!(res.header("x-content-type-options"), "nosniff");
 }
 
@@ -618,6 +625,78 @@ async fn download_of_a_scriptable_file_is_untouched_by_the_preview_downgrade() {
             "{name}"
         );
     }
+}
+
+#[actix_web::test]
+async fn proxy_mode_streaming_a_scriptable_file_is_downgraded_to_plain_text() {
+    // Playback is inline too, so `/api/stream` needs the same neutralisation `/api/preview` has:
+    // otherwise a `.html` file in the drive renders as attacker markup at the app origin.
+    let f = Fixture::new().await;
+    f.authorized("", StreamMode::Proxy).await;
+    f.mount_download_url("/docs/x.html", 1).await;
+    f.mount_cdn(
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/html")
+            .set_body_bytes(b"<script>alert(1)</script>".to_vec()),
+        1,
+    )
+    .await;
+
+    let res = f.get("/api/stream?path=/docs/x.html").await;
+
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.header("content-type"), "text/plain; charset=utf-8");
+    assert_eq!(res.header("content-security-policy"), PREVIEW_CSP);
+    assert_eq!(res.header("x-content-type-options"), "nosniff");
+    // The bytes still arrive, just as source rather than as a document.
+    assert_eq!(res.body, b"<script>alert(1)</script>");
+}
+
+#[actix_web::test]
+async fn an_upstream_scriptable_type_is_downgraded_even_for_a_harmless_extension() {
+    // The extension says "not a document"; the CDN says `text/html`. Either one being scriptable is
+    // enough, so a mislabelled or extensionless file cannot be rendered as markup.
+    let f = Fixture::new().await;
+    f.authorized("", StreamMode::Proxy).await;
+    f.mount_download_url("/docs/no-extension", 1).await;
+    f.mount_cdn(
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "application/xhtml+xml")
+            .set_body_bytes(b"<script>alert(1)</script>".to_vec()),
+        1,
+    )
+    .await;
+
+    let res = f.get("/api/stream?path=/docs/no-extension").await;
+
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.header("content-type"), "text/plain; charset=utf-8");
+    assert_eq!(res.header("content-security-policy"), PREVIEW_CSP);
+}
+
+#[actix_web::test]
+async fn proxy_mode_streaming_a_video_keeps_its_type_and_carries_no_csp() {
+    // A player needs the real type and must not inherit a policy meant for documents.
+    let f = Fixture::new().await;
+    f.authorized("", StreamMode::Proxy).await;
+    f.mount_download_url("/clip.mp4", 1).await;
+    f.mount_cdn(
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "video/mp4")
+            .set_body_bytes(FULL_BODY.to_vec()),
+        1,
+    )
+    .await;
+
+    let res = f.get("/api/stream?path=/clip.mp4").await;
+
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.header("content-type"), "video/mp4");
+    assert!(
+        res.headers.get("content-security-policy").is_none(),
+        "{}",
+        res.header("content-security-policy")
+    );
 }
 
 #[actix_web::test]

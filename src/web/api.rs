@@ -18,7 +18,7 @@ use crate::web::cookies::{
 };
 use crate::web::guard::filter_hidden;
 use crate::web::stream::{
-    content_disposition, download_name, fetch, preview_mime, proxy, PREVIEW_CSP,
+    content_disposition, download_name, fetch, inline_view, preview_csp, preview_mime, proxy,
 };
 use crate::AppState;
 
@@ -741,6 +741,10 @@ fn wants_download(query: &StreamQuery) -> bool {
 }
 
 /// `GET /api/stream`: playback via redirect or proxy, or a forced download.
+///
+/// The proxied, non-download case is inline at the app's own origin, so it is hardened exactly like
+/// a preview: a scriptable type (by extension or by the CDN's own declaration) is downgraded to
+/// `text/plain` and sandboxed. A download is an attachment and stays untouched.
 #[get("/api/stream")]
 pub async fn stream_file(
     req: HttpRequest,
@@ -757,11 +761,22 @@ pub async fn stream_file(
 
     let range = request_range(&req);
     let upstream = fetch(&state.stream_http, &url, range.as_deref()).await?;
-    // The saved name comes from the raw query path: `path` is normalized (lowercased), so using it
-    // here would rename `MyVideo.MP4` to `myvideo.mp4`.
-    let disposition =
-        download.then(|| content_disposition("attachment", download_name(&query.path, &path)));
-    Ok(proxy(upstream, disposition.as_deref(), None, None))
+    if download {
+        // The saved name comes from the raw query path: `path` is normalized (lowercased), so using
+        // it here would rename `MyVideo.MP4` to `myvideo.mp4`. An attachment is never rendered, so
+        // the CDN's own type is left alone and no policy is attached.
+        let disposition = content_disposition("attachment", download_name(&query.path, &path));
+        return Ok(proxy(upstream, Some(&disposition), None, None));
+    }
+    // Playback is inline from the app's own origin just like a preview, so a scriptable type would
+    // render attacker markup at our origin. The same classifier as `preview_mime` decides.
+    let view = inline_view(&path, &upstream);
+    Ok(proxy(
+        upstream,
+        None,
+        view.content_type.as_deref(),
+        view.csp,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -770,14 +785,14 @@ pub struct PathQuery {
     path: String,
 }
 
-/// `GET /api/preview`: inline rendering, always proxied, typed by extension and sandboxed.
+/// `GET /api/preview`: inline rendering, always proxied, typed by extension and locked down.
 ///
 /// Redirect mode is not an option here: Microsoft decides the headers of a redirect, and a browser
 /// shown `application/octet-stream` cannot render a PDF inline.
 ///
 /// Because the bytes are served inline from the app's own origin, the type is the *preview* type —
-/// markup and script are downgraded to `text/plain` — and every response carries a sandboxing CSP,
-/// so a hostile `.html`/`.svg`/`.xml` file cannot run same-origin script with the viewer's session.
+/// markup and script are downgraded to `text/plain` — and every response carries a CSP, so a hostile
+/// `.html`/`.svg`/`.xml` file cannot run same-origin script with the viewer's session.
 #[get("/api/preview")]
 pub async fn preview_file(
     req: HttpRequest,
@@ -795,7 +810,9 @@ pub async fn preview_file(
         upstream,
         Some(&disposition),
         Some(&content_type),
-        Some(PREVIEW_CSP),
+        // Only a downgraded document gets `sandbox`; a PDF keeps the policy without it, since
+        // browsers implement the sandbox by disallowing plugin content and would stop rendering.
+        Some(preview_csp(&path)),
     ))
 }
 

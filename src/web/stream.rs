@@ -46,33 +46,102 @@ pub fn mime_for(path: &str) -> String {
         .to_string()
 }
 
+/// The type every scriptable document is downgraded to.
+pub const PLAIN_TEXT: &str = "text/plain; charset=utf-8";
+
+/// Whether a declared type could execute script if a browser were allowed to render it.
+///
+/// The single classifier behind both `preview_mime` and the inline streaming path, so there is one
+/// list to keep correct. `+xml` covers `application/xhtml+xml` and `image/svg+xml` as well as any
+/// future XML dialect, all of which can carry script.
+///
+/// The parameter list is dropped and the type lowercased first: a real CDN sends
+/// `text/html; charset=utf-8`, and `Text/HTML` is the same type as `text/html`.
+fn is_scriptable(mime: &str) -> bool {
+    let essence = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        essence.as_str(),
+        "text/html" | "text/xml" | "application/xml" | "text/javascript" | "application/javascript"
+    ) || essence.ends_with("+xml")
+}
+
 /// The type a **preview** may declare, which is never one a browser would execute.
 ///
 /// Previews are served inline from the app's own origin, so a scriptable type would run attacker
 /// script with the viewer's session cookie attached (and could then enumerate the drive, exfiltrate
 /// any file body and rewrite the credentials through `POST /api/setup`). The spec scopes preview to
 /// PDF and text, so markup and script are downgraded to `text/plain`: the user still sees the
-/// source, nothing executes. `+xml` covers `application/xhtml+xml` and `image/svg+xml` as well as
-/// any future XML dialect, all of which can carry script.
+/// source, nothing executes.
 pub fn preview_mime(path: &str) -> String {
     let mime = mime_for(path);
-    let scriptable = matches!(
-        mime.as_str(),
-        "text/html" | "text/xml" | "application/xml" | "text/javascript" | "application/javascript"
-    ) || mime.ends_with("+xml");
-    if scriptable {
-        "text/plain; charset=utf-8".to_string()
+    if is_scriptable(&mime) {
+        PLAIN_TEXT.to_string()
     } else {
         mime
     }
 }
 
-/// `Content-Security-Policy` for every preview response: nothing may load and nothing may run.
+/// `Content-Security-Policy` for an inline response that could execute script: nothing may load,
+/// nothing may run, and `sandbox` additionally strips same-origin privileges from the document.
+pub const SANDBOX_CSP: &str = "default-src 'none'; sandbox";
+
+/// `Content-Security-Policy` for an inline response that cannot execute script but may be a plugin
+/// document (PDF): all script and subresource loads are still forbidden.
 ///
-/// `sandbox` alone already denies same-origin privileges to the document; `default-src 'none'`
-/// additionally stops subresource loads. It is defence in depth behind `preview_mime`, so a preview
-/// stays inert even if a downgrade is ever missed.
-pub const PREVIEW_CSP: &str = "default-src 'none'; sandbox";
+/// Deliberately **without** `sandbox`: browsers implement the sandbox by disallowing plugin content,
+/// and Chrome renders PDFs through its viewer, so a sandboxed `application/pdf` can fail to display
+/// at all. `default-src 'none'` alone already denies every load.
+pub const INERT_CSP: &str = "default-src 'none'";
+
+/// The CSP a **preview** of `path` carries. Only the downgraded (scriptable) types are sandboxed.
+pub fn preview_csp(path: &str) -> &'static str {
+    if is_scriptable(&mime_for(path)) {
+        SANDBOX_CSP
+    } else {
+        INERT_CSP
+    }
+}
+
+/// The upstream's own `Content-Type`, when it is present and printable.
+fn upstream_type(upstream: &reqwest::Response) -> Option<&str> {
+    upstream
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+}
+
+/// What an **inline, non-download** response must override, given the file's name and the CDN's
+/// declared type.
+///
+/// `/api/stream` relays the CDN's type, so without this a `.html` file would be rendered as markup
+/// at the app's own origin — the same bug `/api/preview` had. Either half being scriptable is
+/// enough to downgrade: a correct extension with a lying CDN, and a careless extension with an
+/// honest CDN, are both a way in.
+#[derive(Debug, Default)]
+pub struct InlineView {
+    /// `Some` only when the response must be forced to a safe type; `None` relays the upstream's.
+    pub content_type: Option<String>,
+    /// `Some` only when the response must carry a policy; media and plain playback stay untouched.
+    pub csp: Option<&'static str>,
+}
+
+pub fn inline_view(path: &str, upstream: &reqwest::Response) -> InlineView {
+    let scriptable =
+        upstream_type(upstream).is_some_and(is_scriptable) || is_scriptable(&mime_for(path));
+    if scriptable {
+        InlineView {
+            content_type: Some(PLAIN_TEXT.to_string()),
+            csp: Some(SANDBOX_CSP),
+        }
+    } else {
+        InlineView::default()
+    }
+}
 
 /// Builds `Content-Disposition` with an RFC 5987 encoded filename.
 ///
@@ -245,7 +314,7 @@ mod tests {
             upstream(200, &[("content-type", "application/octet-stream")]),
             Some("attachment; filename*=UTF-8''a.mp4"),
             Some("application/pdf"),
-            Some(PREVIEW_CSP),
+            Some(SANDBOX_CSP),
         );
 
         assert_eq!(header(&response, "content-type"), "application/pdf");
@@ -274,9 +343,9 @@ mod tests {
             upstream(200, &[("content-type", "application/pdf")]),
             None,
             None,
-            Some(PREVIEW_CSP),
+            Some(INERT_CSP),
         );
-        assert_eq!(header(&preview, "content-security-policy"), PREVIEW_CSP);
+        assert_eq!(header(&preview, "content-security-policy"), INERT_CSP);
 
         // Downloads and playback must not inherit a policy that would break a PDF viewer or a player.
         let download = proxy(
@@ -330,6 +399,107 @@ mod tests {
         assert_eq!(preview_mime("/a/photo.png"), "image/png");
         assert_eq!(preview_mime("/a/clip.mp4"), "video/mp4");
         assert_eq!(preview_mime("/a/unknown.zzz"), "application/octet-stream");
+    }
+
+    #[test]
+    fn preview_csp_sandboxes_only_the_downgraded_types() {
+        // A downgraded document is script no matter what, so it is confined as well as disarmed.
+        for name in [
+            "/docs/x.html",
+            "/docs/x.xhtml",
+            "/docs/x.svg",
+            "/docs/x.xml",
+        ] {
+            assert_eq!(preview_csp(name), SANDBOX_CSP, "{name}");
+        }
+        // Everything renderable keeps `default-src 'none'` but must not be sandboxed: browsers
+        // implement `sandbox` by disallowing plugin content, which is how a PDF is displayed.
+        for name in [
+            "/docs/report.pdf",
+            "/notes.txt",
+            "/a/photo.png",
+            "/a/clip.mp4",
+            "/a/unknown.zzz",
+        ] {
+            assert_eq!(preview_csp(name), INERT_CSP, "{name}");
+            assert!(!preview_csp(name).contains("sandbox"), "{name}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn inline_view_downgrades_a_scriptable_upstream_type() {
+        // Playback is inline from the app origin too, so the CDN's own type is classified, not just
+        // the extension: an `.html` (or a mislabelled file) must not render as a document.
+        for declared in [
+            "text/html",
+            "text/xml",
+            "application/xml",
+            "text/javascript",
+            "application/javascript",
+            "application/xhtml+xml",
+            "image/svg+xml",
+        ] {
+            let view = inline_view("/media/clip", &upstream(200, &[("content-type", declared)]));
+
+            assert_eq!(view.content_type.as_deref(), Some(PLAIN_TEXT), "{declared}");
+            assert_eq!(view.csp, Some(SANDBOX_CSP), "{declared}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn inline_view_downgrades_a_parameterized_or_uppercase_upstream_type() {
+        // A real CDN sends the charset parameter, and type matching is case-insensitive, so the
+        // classifier must not depend on the exact string.
+        for declared in [
+            "text/html; charset=utf-8",
+            "TEXT/HTML",
+            " Image/SVG+XML ; charset=utf-8",
+        ] {
+            let view = inline_view("/media/clip", &upstream(200, &[("content-type", declared)]));
+
+            assert_eq!(view.content_type.as_deref(), Some(PLAIN_TEXT), "{declared}");
+            assert_eq!(view.csp, Some(SANDBOX_CSP), "{declared}");
+        }
+
+        // The same normalisation must not turn a harmless parameterised type into a downgrade.
+        let view = inline_view(
+            "/clip.mp4",
+            &upstream(200, &[("content-type", "VIDEO/MP4; codecs=avc1")]),
+        );
+        assert_eq!(view.content_type, None);
+        assert_eq!(view.csp, None);
+    }
+
+    #[actix_web::test]
+    async fn inline_view_downgrades_a_renderable_type_with_a_scriptable_extension() {
+        // The CDN calls it binary; the name says markup. Either half being scriptable is enough.
+        let view = inline_view(
+            "/docs/x.html",
+            &upstream(200, &[("content-type", "application/octet-stream")]),
+        );
+
+        assert_eq!(view.content_type.as_deref(), Some(PLAIN_TEXT));
+        assert_eq!(view.csp, Some(SANDBOX_CSP));
+    }
+
+    #[actix_web::test]
+    async fn inline_view_relays_a_renderable_type_without_a_policy() {
+        // A player needs the real type, and a policy on a media response would govern nothing.
+        for (path, declared) in [
+            ("/clip.mp4", "video/mp4"),
+            ("/docs/report.pdf", "application/pdf"),
+            ("/a/photo.png", "image/png"),
+        ] {
+            let view = inline_view(path, &upstream(200, &[("content-type", declared)]));
+
+            assert_eq!(view.content_type, None, "{path}");
+            assert_eq!(view.csp, None, "{path}");
+        }
+
+        // No upstream type at all: nothing is forced for a harmless extension either.
+        let view = inline_view("/clip.mp4", &upstream(200, &[]));
+        assert_eq!(view.content_type, None);
+        assert_eq!(view.csp, None);
     }
 
     #[test]

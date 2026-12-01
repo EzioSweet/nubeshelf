@@ -4,7 +4,7 @@ pub mod guard;
 
 use actix_web::web::ServiceConfig;
 
-use crate::web::api::{config, list, login, logout, me, setup};
+use crate::web::api::{config, list, login, logout, me, setup, unlock};
 
 pub fn configure_routes(cfg: &mut ServiceConfig) {
     cfg.service(config)
@@ -12,5 +12,6 @@ pub fn configure_routes(cfg: &mut ServiceConfig) {
         .service(login)
         .service(logout)
         .service(me)
-        .service(list);
+        .service(list)
+        .service(unlock);
 }

@@ -12,8 +12,8 @@ use crate::graph::{GraphError, ItemKind, ListResult, REFRESH_TOKEN_KEY};
 use crate::store::{Settings, StreamMode};
 use crate::util::normalize_path;
 use crate::web::cookies::{
-    hmac_sha256, sign_session, verify_session, verify_unlock, COOKIE_TTL_SECS, SESSION_COOKIE,
-    UNLOCK_COOKIE,
+    hmac_sha256, sign_session, sign_unlock, verify_session, verify_unlock, COOKIE_TTL_SECS,
+    SESSION_COOKIE, UNLOCK_COOKIE,
 };
 use crate::web::guard::filter_hidden;
 use crate::AppState;
@@ -165,6 +165,24 @@ fn cleared_session_cookie(req: &HttpRequest) -> Cookie<'static> {
         .secure(connection_is_https(req))
         .max_age(time::Duration::seconds(0))
         .finish()
+}
+
+/// The signed `unlocked` cookie for `paths`, sharing the session cookie's lifetime and flags.
+fn unlock_cookie(state: &AppState, req: &HttpRequest, paths: &[String]) -> Cookie<'static> {
+    CookieBuilder::new(
+        UNLOCK_COOKIE,
+        sign_unlock(
+            &state.secret,
+            unix_now().saturating_add(COOKIE_TTL_SECS),
+            paths,
+        ),
+    )
+    .path("/")
+    .http_only(true)
+    .same_site(SameSite::Lax)
+    .secure(connection_is_https(req))
+    .max_age(time::Duration::seconds(COOKIE_TTL_SECS))
+    .finish()
 }
 
 /// A valid, unexpired `session` cookie signed with the current session secret.
@@ -375,6 +393,75 @@ pub async fn logout(req: HttpRequest) -> Result<HttpResponse, ApiError> {
     Ok(HttpResponse::Ok()
         .cookie(cleared_session_cookie(&req))
         .json(json!({ "ok": true })))
+}
+
+/// A `.password` file longer than this is treated as an upstream failure, not as a password.
+const PASSWORD_FILE_LIMIT: usize = 4096;
+
+#[derive(Debug, Deserialize)]
+pub struct UnlockBody {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+/// The `unlocked` cookie path list, extended by `path`, deduplicated and sorted for a stable token.
+fn merged_unlocks(existing: Vec<String>, path: &str) -> Vec<String> {
+    let mut paths = existing;
+    paths.push(path.to_string());
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// `POST /api/unlock`: verifies the `.password` of the nearest locked ancestor of `path`.
+///
+/// The target directory is always resolved server-side (`nearest_lock`), so a caller cannot unlock
+/// a directory that carries no password, and unlocking a child never opens a locked parent.
+#[post("/api/unlock")]
+pub async fn unlock(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<UnlockBody>,
+) -> Result<HttpResponse, ApiError> {
+    if !session_ok(&req, &state) {
+        return Err(ApiError::unauthorized("请先登录"));
+    }
+    let path = normalize_path(&body.path)
+        .map_err(|error| ApiError::bad_request(format!("路径无效：{error}")))?;
+
+    let Some(locked) = state.guard.nearest_lock(&path).await.map_err(graph_error)? else {
+        return Err(ApiError::not_found("该目录没有设置密码"));
+    };
+
+    let password_file = if locked == "/" {
+        "/.password".to_string()
+    } else {
+        format!("{locked}/.password")
+    };
+    let content = state
+        .graph
+        .fetch_content(&password_file, PASSWORD_FILE_LIMIT)
+        .await
+        .map_err(graph_error)?;
+    // A submitted password is always valid UTF-8, so a `.password` file that is not can never match
+    // it; `from_utf8_lossy` would fold invalid bytes into U+FFFD and let such a password through.
+    let Ok(expected) = std::str::from_utf8(&content) else {
+        return Err(ApiError::forbidden("密码错误"));
+    };
+    if !constant_time_eq(
+        &state.secret,
+        &body.password,
+        expected.trim_end_matches(['\r', '\n']),
+    ) {
+        return Err(ApiError::forbidden("密码错误"));
+    }
+
+    let paths = merged_unlocks(unlocked_paths(&req, &state), &locked);
+    Ok(HttpResponse::Ok()
+        .cookie(unlock_cookie(&state, &req, &paths))
+        .json(json!({ "path": locked })))
 }
 
 #[derive(Debug, Serialize)]

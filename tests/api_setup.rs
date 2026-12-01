@@ -65,6 +65,7 @@ impl Fixture {
 
 struct Res {
     status: StatusCode,
+    content_type: String,
     cookies: Vec<Cookie<'static>>,
     body: Vec<u8>,
 }
@@ -72,6 +73,10 @@ struct Res {
 impl Res {
     fn json(&self) -> Value {
         serde_json::from_slice(&self.body).expect("json body")
+    }
+
+    fn content_type(&self) -> &str {
+        &self.content_type
     }
 
     fn text(&self) -> String {
@@ -105,6 +110,12 @@ async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
     .await;
     let resp = test::call_service(&app, req.to_request()).await;
     let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
     let cookies = resp
         .headers()
         .get_all(header::SET_COOKIE)
@@ -114,6 +125,7 @@ async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
     let body = test::read_body(resp).await.to_vec();
     Res {
         status,
+        content_type,
         cookies,
         body,
     }
@@ -250,7 +262,7 @@ async fn setup_without_client_id_is_rejected() {
 
     let res = f.setup(body).await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
-    assert_eq!(res.error_code(), "internal");
+    assert_eq!(res.error_code(), "bad_request");
     assert!(!res.json()["error"]["message"]
         .as_str()
         .unwrap_or_default()
@@ -307,6 +319,154 @@ async fn setup_is_forbidden_without_a_session_once_a_password_exists() {
         Settings::load(&f.state.store).unwrap().site_password,
         SITE_PASSWORD
     );
+}
+
+#[actix_web::test]
+async fn setup_stays_closed_on_a_passwordless_instance_once_configured() {
+    let f = Fixture::new().await;
+    // A non-empty clientId with an empty sitePassword: the site is configured but has no owner
+    // password, so setup must not be reopened to anonymous callers — otherwise anyone could
+    // replace the Azure credentials.
+    let first = f.setup(setup_body()).await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(Settings::load(&f.state.store).unwrap().site_password, "");
+
+    let mut hijack = setup_body();
+    hijack["clientId"] = json!("attacker-client-id");
+    hijack["clientSecret"] = json!("attacker-secret");
+    let res = f.setup(hijack).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.error_code(), "unauthorized");
+    let stored = Settings::load(&f.state.store).unwrap();
+    assert_eq!(stored.client_id, CLIENT_ID);
+    assert_eq!(stored.client_secret, CLIENT_SECRET);
+}
+
+#[actix_web::test]
+async fn malformed_json_is_reported_as_a_json_envelope() {
+    let f = Fixture::new().await;
+    let res = send(
+        &f.state,
+        test::TestRequest::post()
+            .uri("/api/setup")
+            .insert_header((header::CONTENT_TYPE, "application/json"))
+            .set_payload("{\"clientId\": "),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert!(
+        res.content_type().starts_with("application/json"),
+        "content type was {:?}",
+        res.content_type()
+    );
+    assert_eq!(res.error_code(), "bad_request");
+    assert!(!res.json()["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .is_empty());
+}
+
+#[actix_web::test]
+async fn wrong_content_type_is_reported_as_a_json_envelope() {
+    let f = Fixture::new().await;
+    let res = send(
+        &f.state,
+        test::TestRequest::post()
+            .uri("/api/setup")
+            .insert_header((header::CONTENT_TYPE, "text/plain"))
+            .set_payload(setup_body().to_string()),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert!(
+        res.content_type().starts_with("application/json"),
+        "content type was {:?}",
+        res.content_type()
+    );
+    assert_eq!(res.error_code(), "bad_request");
+}
+
+#[actix_web::test]
+async fn unknown_route_is_reported_as_a_json_envelope() {
+    let f = Fixture::new().await;
+    let res = send(&f.state, test::TestRequest::get().uri("/api/nope")).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    assert!(
+        res.content_type().starts_with("application/json"),
+        "content type was {:?}",
+        res.content_type()
+    );
+    assert_eq!(res.error_code(), "not_found");
+}
+
+#[actix_web::test]
+async fn oversized_body_is_reported_as_a_json_envelope() {
+    let f = Fixture::new().await;
+    let padding = "x".repeat(2 * 1024 * 1024);
+    let payload = json!({ "clientId": CLIENT_ID, "siteTitle": padding }).to_string();
+    let res = send(
+        &f.state,
+        test::TestRequest::post()
+            .uri("/api/setup")
+            .insert_header((header::CONTENT_TYPE, "application/json"))
+            .set_payload(payload),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(
+        res.content_type().starts_with("application/json"),
+        "content type was {:?}",
+        res.content_type()
+    );
+    assert_eq!(res.error_code(), "too_large");
+}
+
+#[actix_web::test]
+async fn method_mismatch_is_reported_as_a_json_envelope() {
+    let f = Fixture::new().await;
+    let res = send(&f.state, test::TestRequest::delete().uri("/api/setup")).await;
+    // actix routes a known path with an unknown method into the default service, so this is the
+    // same 404 envelope as an unknown path — the key point is that it is JSON, not an empty body.
+    assert!(
+        res.status.is_client_error(),
+        "unexpected status {}",
+        res.status
+    );
+    assert!(
+        res.content_type().starts_with("application/json"),
+        "content type was {:?}",
+        res.content_type()
+    );
+    assert!(!res.error_code().is_empty());
+}
+
+#[actix_web::test]
+async fn missing_body_fields_default_instead_of_failing_the_extractor() {
+    let f = Fixture::new().await;
+    let res = f.setup(json!({ "clientId": CLIENT_ID })).await;
+    assert_eq!(res.status, StatusCode::OK);
+
+    let stored = Settings::load(&f.state.store).unwrap();
+    assert_eq!(stored.client_id, CLIENT_ID);
+    assert_eq!(stored.client_secret, "");
+    assert_eq!(stored.redirect_uri, "");
+    assert_eq!(stored.tenant, "organizations");
+}
+
+#[actix_web::test]
+async fn login_stays_closed_without_a_password_body() {
+    let f = Fixture::new().await;
+    f.configure(SITE_PASSWORD).await;
+
+    let res = send(
+        &f.state,
+        test::TestRequest::post()
+            .uri("/api/login")
+            .set_json(json!({})),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(res.error_code(), "unauthorized");
 }
 
 #[actix_web::test]
@@ -441,7 +601,7 @@ async fn login_without_a_site_password_is_rejected() {
     let f = Fixture::new().await;
     let res = f.login(SITE_PASSWORD).await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
-    assert_eq!(res.error_code(), "internal");
+    assert_eq!(res.error_code(), "bad_request");
     assert_eq!(res.json()["error"]["message"], "站点未设置口令");
     assert!(res.cookie(SESSION_COOKIE).is_none());
 }

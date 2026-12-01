@@ -22,22 +22,31 @@ pub struct UnlockPayload {
     pub paths: Vec<String>,
 }
 
-fn mac(secret: &[u8], payload_b64: &str) -> Hmac<Sha256> {
+fn mac(secret: &[u8], message: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("hmac accepts any key length");
-    mac.update(payload_b64.as_bytes());
+    mac.update(message);
     mac
+}
+
+/// The HMAC-SHA256 tag of `message` under `key`, as a fixed-width 32-byte array.
+///
+/// Shared with the site-password comparison so both modules agree on one primitive.
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    mac(key, message).finalize().into_bytes().into()
 }
 
 pub fn sign(secret: &[u8], payload: &str) -> String {
     let payload_b64 = URL_SAFE_NO_PAD.encode(payload.as_bytes());
-    let tag = mac(secret, &payload_b64).finalize().into_bytes();
+    let tag = hmac_sha256(secret, payload_b64.as_bytes());
     format!("{payload_b64}.{}", URL_SAFE_NO_PAD.encode(tag))
 }
 
 pub fn verify(secret: &[u8], token: &str) -> Option<String> {
     let (payload_b64, tag_b64) = token.split_once('.')?;
     let tag = URL_SAFE_NO_PAD.decode(tag_b64).ok()?;
-    mac(secret, payload_b64).verify_slice(&tag).ok()?;
+    mac(secret, payload_b64.as_bytes())
+        .verify_slice(&tag)
+        .ok()?;
     let payload = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
     String::from_utf8(payload).ok()
 }

@@ -9,13 +9,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use actix_web::{get, HttpResponse, Responder};
+use actix_web::{get, HttpResponse, Responder, ResponseError};
 use anyhow::{Context, Result};
 use tokio::sync::RwLock;
 
 use crate::cache::Caches;
 use crate::graph::{Graph, OAuthEndpoints, TokenManager, DEFAULT_MAX_ITEMS, GRAPH_BASE};
 use crate::store::{Settings, Store};
+use crate::web::api::ApiError;
 use crate::web::guard::Guard;
 
 /// Everything the HTTP handlers share: local state, the OAuth client and the in-process caches.
@@ -32,11 +33,42 @@ pub struct AppState {
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The largest JSON request body any handler accepts. Every payload here is a handful of short
+/// strings, so 1 MiB is generous and keeps a hostile caller from buffering arbitrarily much.
+const JSON_BODY_LIMIT: usize = 1024 * 1024;
+
 #[get("/api/health")]
 async fn health() -> impl Responder {
     HttpResponse::Ok()
         .content_type("application/json")
         .body(r#"{"ok":true}"#)
+}
+
+/// Fallback for any route or method the router did not match, so a wrong URL still answers in the
+/// shared `{"error":{…}}` envelope instead of actix's empty-body default.
+async fn not_found_fallback(req: actix_web::HttpRequest) -> actix_web::HttpResponse {
+    ApiError::not_found(format!("未找到接口：{} {}", req.method(), req.path())).error_response()
+}
+
+/// Turns every `Json` extractor rejection (malformed syntax, wrong `Content-Type`, oversized body)
+/// into the shared error envelope, with the status actix itself would have used.
+fn json_error_handler(
+    error: actix_web::error::JsonPayloadError,
+    _req: &actix_web::HttpRequest,
+) -> actix_web::Error {
+    use actix_web::error::JsonPayloadError;
+
+    let detail = error.to_string();
+    let api_error = match error {
+        JsonPayloadError::OverflowKnownLength { .. } | JsonPayloadError::Overflow { .. } => {
+            ApiError::too_large(format!("请求体过大：{detail}"))
+        }
+        JsonPayloadError::Serialize(_) => ApiError::internal(format!("响应体序列化失败：{detail}")),
+        // Deserialize, ContentType and Payload are all the caller's mistake; anything actix adds
+        // later is treated as one too, since a `Json` rejection is never a server fault.
+        _ => ApiError::bad_request(format!("请求体无效：{detail}")),
+    };
+    api_error.into()
 }
 
 pub fn build_app_state(data_dir: &Path) -> Result<AppState> {
@@ -92,6 +124,13 @@ pub fn configure_app(
     state: actix_web::web::Data<AppState>,
 ) {
     cfg.app_data(state);
+    cfg.app_data(
+        actix_web::web::JsonConfig::default()
+            .limit(JSON_BODY_LIMIT)
+            .error_handler(json_error_handler),
+    );
     cfg.service(health);
     web::configure_routes(cfg);
+    // Registered last so the router gets first refusal on every real route.
+    cfg.default_service(actix_web::web::to(not_found_fallback));
 }

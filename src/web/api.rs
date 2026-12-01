@@ -9,7 +9,9 @@ use tokio::sync::RwLockReadGuard;
 
 use crate::graph::REFRESH_TOKEN_KEY;
 use crate::store::{Settings, StreamMode};
-use crate::web::cookies::{sign_session, verify_session, COOKIE_TTL_SECS, SESSION_COOKIE};
+use crate::web::cookies::{
+    hmac_sha256, sign_session, verify_session, COOKIE_TTL_SECS, SESSION_COOKIE,
+};
 use crate::AppState;
 
 const DEFAULT_TENANT: &str = "organizations";
@@ -51,11 +53,11 @@ impl ApiError {
         )
     }
 
-    /// 400 has no dedicated code in the shared vocabulary, so it reports as `internal`.
+    /// A malformed or incomplete request: the caller's fault, never a server fault.
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::new(
             actix_web::http::StatusCode::BAD_REQUEST,
-            "internal",
+            "bad_request",
             message,
         )
     }
@@ -148,6 +150,13 @@ fn cleared_session_cookie(req: &HttpRequest) -> Cookie<'static> {
         .finish()
 }
 
+/// A valid, unexpired `session` cookie signed with the current session secret.
+fn session_cookie_valid(req: &HttpRequest, state: &AppState) -> bool {
+    req.cookie(SESSION_COOKIE)
+        .and_then(|cookie| verify_session(&state.secret, cookie.value(), unix_now()).map(|_| ()))
+        .is_some()
+}
+
 /// An empty site password opens the site; otherwise the signed `session` cookie must be valid.
 pub fn session_ok(req: &HttpRequest, state: &AppState) -> bool {
     let settings: RwLockReadGuard<'_, Settings> = match state.settings.try_read() {
@@ -155,23 +164,44 @@ pub fn session_ok(req: &HttpRequest, state: &AppState) -> bool {
         // A write is in flight: fail closed rather than read a half-applied password.
         Err(_) => return false,
     };
-    if settings.site_password.is_empty() {
-        return true;
-    }
-    req.cookie(SESSION_COOKIE)
-        .and_then(|cookie| verify_session(&state.secret, cookie.value(), unix_now()).map(|_| ()))
-        .is_some()
+    settings.site_password.is_empty() || session_cookie_valid(req, state)
 }
 
-/// Length-independent comparison so a wrong site password cannot be narrowed down by timing.
-fn constant_time_eq(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    let mut diff = left.len() ^ right.len();
-    for index in 0..left.len().max(right.len()) {
-        let a = left.get(index).copied().unwrap_or_default();
-        let b = right.get(index).copied().unwrap_or_default();
-        diff |= usize::from(a ^ b);
+/// True only while the in-memory settings still carry no `clientId`, i.e. the install is virgin.
+///
+/// Fails closed: if a settings write is in flight we report "configured", so setup demands a
+/// session rather than briefly reopening itself.
+fn client_id_is_empty(state: &AppState) -> bool {
+    match state.settings.try_read() {
+        Ok(settings) => settings.client_id.trim().is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// Setup is open while the instance is unconfigured (no `clientId` yet), and beyond that only to a
+/// caller holding a valid session cookie.
+///
+/// `session_ok` cannot be reused directly here: it reports `true` for a passwordless site, which
+/// would leave setup — and therefore the Azure credentials — open forever to anonymous callers. The
+/// credential half is the right predicate once a `clientId` exists, so a configured-but-passwordless
+/// instance is still closed to everyone until its owner sets a site password.
+fn setup_is_open(req: &HttpRequest, state: &AppState) -> bool {
+    client_id_is_empty(state) || session_cookie_valid(req, state)
+}
+
+/// Compares two secrets through fixed-width HMACs, so the comparison itself is constant-time.
+///
+/// Both sides are first reduced to a 32-byte HMAC-SHA256 tag under the process session secret;
+/// the loop below therefore always runs over exactly 32 bytes and its duration is independent of
+/// *both* inputs' lengths (the only length-dependent work left is the HMAC itself, which hashes
+/// each input without early exit). Equal tags mean equal messages up to HMAC collision resistance,
+/// which is what makes this safe to use for password equality.
+fn constant_time_eq(secret: &[u8], left: &str, right: &str) -> bool {
+    let left = hmac_sha256(secret, left.as_bytes());
+    let right = hmac_sha256(secret, right.as_bytes());
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
     }
     diff == 0
 }
@@ -236,10 +266,15 @@ pub async fn config(state: web::Data<AppState>) -> Result<HttpResponse, ApiError
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupBody {
+    #[serde(default)]
     pub tenant: String,
+    #[serde(default)]
     pub client_id: String,
+    #[serde(default)]
     pub client_secret: String,
+    #[serde(default)]
     pub redirect_uri: String,
+    #[serde(default)]
     pub site_title: String,
     #[serde(default)]
     pub site_password: String,
@@ -256,10 +291,10 @@ pub async fn setup(
     body: web::Json<SetupBody>,
 ) -> Result<HttpResponse, ApiError> {
     let body = body.into_inner();
-    // `session_ok` is already true whenever no site password is configured, so this single check
-    // both keeps a fresh install open and refuses to let anyone but the logged-in site owner
-    // replace a password that is already set while the site is still unauthorized.
-    if !session_ok(&req, &state) {
+    // Setup stays open only while the instance has never been configured (no stored `clientId`);
+    // once one exists the caller must hold a valid session cookie, or a passwordless instance would
+    // let anyone rewrite the Azure credentials.
+    if !setup_is_open(&req, &state) {
         return Err(ApiError::forbidden("请先登录后再修改初始化设置"));
     }
     if body.client_id.trim().is_empty() {
@@ -310,7 +345,7 @@ pub async fn login(
     if settings.site_password.is_empty() {
         return Err(ApiError::bad_request("站点未设置口令"));
     }
-    if !constant_time_eq(&body.password, &settings.site_password) {
+    if !constant_time_eq(&state.secret, &body.password, &settings.site_password) {
         return Err(ApiError::unauthorized("口令错误"));
     }
     Ok(HttpResponse::Ok()
@@ -339,4 +374,43 @@ pub async fn me(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResp
         authenticated: session_ok(&req, &state),
         site_auth_required: !settings.site_password.is_empty(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant_time_eq;
+
+    const SECRET: &[u8] = b"session-secret";
+
+    #[test]
+    fn constant_time_eq_matches_only_equal_secrets() {
+        assert!(constant_time_eq(SECRET, "pw", "pw"));
+        assert!(constant_time_eq(SECRET, "", ""));
+        assert!(!constant_time_eq(SECRET, "pw", "pW"));
+        assert!(!constant_time_eq(SECRET, "pw", "pwd"));
+        assert!(!constant_time_eq(SECRET, "pwd", "pw"));
+        assert!(!constant_time_eq(SECRET, "pw", ""));
+        assert!(!constant_time_eq(SECRET, "", "pw"));
+    }
+
+    #[test]
+    fn constant_time_eq_length_does_not_shortcut() {
+        // A very long candidate must still only match the identical long string, never its prefix.
+        let long = "x".repeat(100_000);
+        assert!(constant_time_eq(SECRET, &long, &long));
+        assert!(!constant_time_eq(SECRET, &long, &long[1..]));
+        assert!(!constant_time_eq(SECRET, &long, "x"));
+    }
+
+    #[test]
+    fn constant_time_eq_depends_on_the_secret() {
+        // The tags are keyed, so the same pair compares equal under any secret but the tags differ;
+        // this pins that the secret is actually mixed in rather than compared raw.
+        assert!(constant_time_eq(b"other-secret", "pw", "pw"));
+        assert!(!constant_time_eq(b"other-secret", "pw", "pw "));
+        assert_ne!(
+            crate::web::cookies::hmac_sha256(SECRET, b"pw"),
+            crate::web::cookies::hmac_sha256(b"other-secret", b"pw")
+        );
+    }
 }

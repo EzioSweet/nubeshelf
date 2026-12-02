@@ -6,8 +6,9 @@ pub mod stream;
 use actix_web::web::ServiceConfig;
 
 use crate::web::api::{
-    auth_callback, auth_start, config, get_settings, list, login, logout, me, preview_file,
-    put_settings, raw_text, setup, stream_file, thumb_url, unlock,
+    add_favorite, add_recent, auth_callback, auth_start, config, get_progress, get_settings, list,
+    list_favorites, list_recent, login, logout, me, preview_file, put_progress, put_settings,
+    raw_text, remove_favorite, setup, stream_file, thumb_url, unlock,
 };
 
 pub fn configure_routes(cfg: &mut ServiceConfig) {
@@ -25,5 +26,12 @@ pub fn configure_routes(cfg: &mut ServiceConfig) {
         .service(stream_file)
         .service(preview_file)
         .service(raw_text)
-        .service(thumb_url);
+        .service(thumb_url)
+        .service(get_progress)
+        .service(put_progress)
+        .service(list_favorites)
+        .service(add_favorite)
+        .service(remove_favorite)
+        .service(list_recent)
+        .service(add_recent);
 }

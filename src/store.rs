@@ -1,13 +1,20 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use base64::Engine;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sled::Db;
 
 const SESSION_SECRET_KEY: &str = "meta:session_secret";
 /// Length of the HMAC session key; anything else stored under `meta:session_secret` is corrupt.
 const SESSION_SECRET_LEN: usize = 32;
+
+const PROGRESS_PREFIX: &str = "progress:";
+const FAVORITE_PREFIX: &str = "fav:";
+const RECENT_PREFIX: &str = "recent:";
+/// Newest visited files kept; older ones are evicted on write.
+const RECENT_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -106,6 +113,34 @@ impl Settings {
     }
 }
 
+/// Where a media file was left off. Stored under `progress:{item id}`; the camelCase wire shape
+/// belongs to the API layer, not here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    pub position_ms: u64,
+    pub duration_ms: u64,
+}
+
+/// A snapshot of a favorited item, so the favorites panel can render without touching Graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Favorite {
+    pub item_id: String,
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    pub added_at: i64,
+}
+
+/// A snapshot of a recently opened item; only the newest [`RECENT_LIMIT`] are kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recent {
+    pub item_id: String,
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    pub opened_at: i64,
+}
+
 pub struct Store {
     db: Db,
 }
@@ -164,6 +199,139 @@ impl Store {
             &base64::engine::general_purpose::STANDARD.encode(secret),
         )?;
         Ok(secret.to_vec())
+    }
+
+    /// One JSON value per key, so a decode failure names the key that carries it.
+    fn get_json<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        match self.db.get(key)? {
+            Some(value) => Ok(Some(
+                serde_json::from_slice(&value).with_context(|| format!("decode {key}"))?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    fn set_json<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        let encoded = serde_json::to_vec(value).with_context(|| format!("encode {key}"))?;
+        self.db.insert(key, encoded)?;
+        Ok(())
+    }
+
+    /// Decodes every value under `prefix`; a corrupt entry is skipped rather than failing the
+    /// whole listing, so one bad record cannot make the favorites panel unreadable.
+    fn list_json<T: DeserializeOwned>(&self, prefix: &str) -> Result<Vec<T>> {
+        let mut values = Vec::new();
+        for entry in self.db.scan_prefix(prefix) {
+            let (_, value) = entry?;
+            if let Ok(decoded) = serde_json::from_slice(&value) {
+                values.push(decoded);
+            }
+        }
+        Ok(values)
+    }
+
+    pub fn set_progress(&self, item_id: &str, position_ms: u64, duration_ms: u64) -> Result<()> {
+        self.set_json(
+            &format!("{PROGRESS_PREFIX}{item_id}"),
+            &Progress {
+                position_ms,
+                duration_ms,
+            },
+        )
+    }
+
+    pub fn get_progress(&self, item_id: &str) -> Result<Option<Progress>> {
+        self.get_json(&format!("{PROGRESS_PREFIX}{item_id}"))
+    }
+
+    pub fn del_progress(&self, item_id: &str) -> Result<()> {
+        self.db.remove(format!("{PROGRESS_PREFIX}{item_id}"))?;
+        Ok(())
+    }
+
+    /// Progress for the given page of items, keyed by item id.
+    ///
+    /// Point lookups only: the caller passes the ids actually shown, so this costs one read per
+    /// media item on the page and never scans the whole progress keyspace.
+    pub fn list_progress(&self, ids: &[String]) -> Result<HashMap<String, Progress>> {
+        let mut found = HashMap::new();
+        for item_id in ids {
+            if let Some(progress) = self.get_progress(item_id)? {
+                found.insert(item_id.clone(), progress);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Idempotent upsert on `fav:{id}`: re-adding an existing favorite updates the snapshot but
+    /// keeps the original `added_at`, so the list does not reorder under the user.
+    pub fn add_favorite(&self, favorite: Favorite) -> Result<()> {
+        let key = format!("{FAVORITE_PREFIX}{}", favorite.item_id);
+        let favorite = match self.get_json::<Favorite>(&key)? {
+            Some(existing) => Favorite {
+                added_at: existing.added_at,
+                ..favorite
+            },
+            None => favorite,
+        };
+        self.set_json(&key, &favorite)
+    }
+
+    pub fn remove_favorite(&self, item_id: &str) -> Result<()> {
+        self.db.remove(format!("{FAVORITE_PREFIX}{item_id}"))?;
+        Ok(())
+    }
+
+    pub fn list_favorites(&self) -> Result<Vec<Favorite>> {
+        let mut favorites = self.list_json::<Favorite>(FAVORITE_PREFIX)?;
+        favorites.sort_by(|left, right| {
+            right
+                .added_at
+                .cmp(&left.added_at)
+                .then_with(|| right.item_id.cmp(&left.item_id))
+        });
+        Ok(favorites)
+    }
+
+    /// Records a visit and evicts the oldest records beyond [`RECENT_LIMIT`].
+    ///
+    /// The trim scans `recent:` rather than the whole database, and that prefix is itself capped at
+    /// the limit by this function, so the scan stays at `RECENT_LIMIT + 1` entries on every write.
+    pub fn touch_recent(&self, recent: Recent) -> Result<()> {
+        let key = format!("{RECENT_PREFIX}{}", recent.item_id);
+        let just_written = recent.item_id.clone();
+        self.set_json(&key, &recent)?;
+
+        let mut recents = self.list_json::<Recent>(RECENT_PREFIX)?;
+        if recents.len() <= RECENT_LIMIT {
+            return Ok(());
+        }
+        // Newest first. The record just written wins a timestamp tie outright (it *is* the newest
+        // visit), and the remaining ties are broken by id so eviction is deterministic rather than
+        // dependent on sled's key order.
+        recents.sort_by(|left, right| {
+            right
+                .opened_at
+                .cmp(&left.opened_at)
+                .then_with(|| (right.item_id == just_written).cmp(&(left.item_id == just_written)))
+                .then_with(|| right.item_id.cmp(&left.item_id))
+        });
+        for stale in recents.into_iter().skip(RECENT_LIMIT) {
+            self.db
+                .remove(format!("{RECENT_PREFIX}{}", stale.item_id))?;
+        }
+        Ok(())
+    }
+
+    pub fn list_recent(&self) -> Result<Vec<Recent>> {
+        let mut recents = self.list_json::<Recent>(RECENT_PREFIX)?;
+        recents.sort_by(|left, right| {
+            right
+                .opened_at
+                .cmp(&left.opened_at)
+                .then_with(|| right.item_id.cmp(&left.item_id))
+        });
+        Ok(recents)
     }
 }
 
@@ -347,6 +515,173 @@ mod tests {
         let nested = d.path().join("nested/data");
         let _s = store(&nested);
         assert!(nested.join("app.db").is_dir());
+    }
+
+    fn favorite(item_id: &str, added_at: i64) -> Favorite {
+        Favorite {
+            item_id: item_id.to_string(),
+            name: format!("name-{item_id}"),
+            path: format!("/{item_id}"),
+            kind: "video".to_string(),
+            added_at,
+        }
+    }
+
+    fn recent(item_id: &str, opened_at: i64) -> Recent {
+        Recent {
+            item_id: item_id.to_string(),
+            name: format!("name-{item_id}"),
+            path: format!("/{item_id}"),
+            kind: "video".to_string(),
+            opened_at,
+        }
+    }
+
+    #[test]
+    fn progress_roundtrip_and_delete() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        assert_eq!(s.get_progress("v1").unwrap(), None);
+
+        s.set_progress("v1", 1_000, 5_000).unwrap();
+        assert_eq!(
+            s.get_progress("v1").unwrap(),
+            Some(Progress {
+                position_ms: 1_000,
+                duration_ms: 5_000,
+            })
+        );
+
+        s.set_progress("v1", 2_000, 5_000).unwrap();
+        assert_eq!(s.get_progress("v1").unwrap().unwrap().position_ms, 2_000);
+
+        s.del_progress("v1").unwrap();
+        assert_eq!(s.get_progress("v1").unwrap(), None);
+        s.del_progress("v1").unwrap();
+    }
+
+    #[test]
+    fn progress_is_stored_as_json_under_the_documented_key() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.set_progress("v1", 1_000, 5_000).unwrap();
+        assert_eq!(
+            s.get_str("progress:v1").unwrap().as_deref(),
+            Some(r#"{"position_ms":1000,"duration_ms":5000}"#)
+        );
+    }
+
+    #[test]
+    fn list_progress_returns_only_the_known_ids() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.set_progress("a", 10, 100).unwrap();
+        s.set_progress("b", 20, 200).unwrap();
+
+        let ids = ["a".to_string(), "b".to_string(), "c".to_string()];
+        let found = s.list_progress(&ids).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found["a"].position_ms, 10);
+        assert_eq!(found["b"].duration_ms, 200);
+        assert!(!found.contains_key("c"));
+        assert!(s.list_progress(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn favorites_are_idempotent_and_keep_the_original_added_at() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.add_favorite(favorite("1", 100)).unwrap();
+        s.add_favorite(favorite("1", 200)).unwrap();
+
+        let favorites = s.list_favorites().unwrap();
+        assert_eq!(favorites.len(), 1);
+        assert_eq!(favorites[0].added_at, 100);
+        assert_eq!(favorites[0].path, "/1");
+
+        s.remove_favorite("1").unwrap();
+        assert!(s.list_favorites().unwrap().is_empty());
+        s.remove_favorite("1").unwrap();
+    }
+
+    #[test]
+    fn favorites_are_listed_newest_first() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        for (item_id, added_at) in [("a", 100), ("b", 300), ("c", 200)] {
+            s.add_favorite(favorite(item_id, added_at)).unwrap();
+        }
+        let favorites = s.list_favorites().unwrap();
+        let ids: Vec<String> = favorites.iter().map(|fav| fav.item_id.clone()).collect();
+        assert_eq!(ids, ["b", "c", "a"]);
+    }
+
+    #[test]
+    fn recent_upserts_one_entry_per_item_and_moves_it_to_the_front() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.touch_recent(recent("a", 100)).unwrap();
+        s.touch_recent(recent("b", 200)).unwrap();
+        s.touch_recent(recent("a", 300)).unwrap();
+
+        let recents = s.list_recent().unwrap();
+        assert_eq!(recents.len(), 2);
+        assert_eq!(recents[0].item_id, "a");
+        assert_eq!(recents[0].opened_at, 300);
+        assert_eq!(recents[1].item_id, "b");
+    }
+
+    #[test]
+    fn recent_trims_to_the_two_hundred_newest_and_deletes_the_oldest() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        for i in 0..205 {
+            s.touch_recent(recent(&format!("id{i:03}"), 1_000 + i))
+                .unwrap();
+        }
+
+        let recents = s.list_recent().unwrap();
+        assert_eq!(recents.len(), 200);
+        assert_eq!(recents[0].item_id, "id204");
+        assert_eq!(recents[199].item_id, "id005");
+        assert_eq!(s.scan_prefix("recent:").unwrap().len(), 200);
+        assert_eq!(s.get_str("recent:id004").unwrap(), None);
+        assert!(s.get_str("recent:id005").unwrap().is_some());
+    }
+
+    #[test]
+    fn recent_trim_keeps_the_record_it_just_wrote_on_a_tie() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        for i in 0..200 {
+            s.touch_recent(recent(&format!("id{i:03}"), 1_000)).unwrap();
+        }
+        assert_eq!(s.scan_prefix("recent:").unwrap().len(), 200);
+
+        s.touch_recent(recent("new", 1_000)).unwrap();
+
+        assert_eq!(s.scan_prefix("recent:").unwrap().len(), 200);
+        // The record just written wins the tie, so a write can never evict itself.
+        assert!(s.get_str("recent:new").unwrap().is_some());
+        // Everything else ties as well, so the highest item id goes — deterministically, instead of
+        // depending on which key sled happens to iterate last.
+        assert_eq!(s.get_str("recent:id000").unwrap(), None);
+        assert!(s.get_str("recent:id001").unwrap().is_some());
+    }
+
+    #[test]
+    fn recent_trim_evicts_a_record_written_with_an_old_timestamp() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        for i in 0..200 {
+            s.touch_recent(recent(&format!("id{i:03}"), 10_000 + i))
+                .unwrap();
+        }
+
+        s.touch_recent(recent("stale", 1)).unwrap();
+
+        assert_eq!(s.scan_prefix("recent:").unwrap().len(), 200);
+        assert_eq!(s.get_str("recent:stale").unwrap(), None);
     }
 
     #[test]

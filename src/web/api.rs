@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -5,13 +6,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use actix_web::cookie::{time, Cookie, CookieBuilder, SameSite};
 use actix_web::http::header;
-use actix_web::{get, post, put, web, HttpRequest, HttpResponse, ResponseError};
+use actix_web::{delete, get, post, put, web, HttpRequest, HttpResponse, ResponseError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLockReadGuard;
 
-use crate::graph::{GraphError, ItemKind, ListResult, REFRESH_TOKEN_KEY, TOO_LARGE};
-use crate::store::{Settings, StreamMode};
+use crate::graph::{GraphError, Item, ItemKind, ListResult, REFRESH_TOKEN_KEY, TOO_LARGE};
+use crate::store::{Favorite, Progress, Recent, Settings, StreamMode};
 use crate::util::normalize_path;
 use crate::web::cookies::{
     hmac_sha256, sign_session, sign_unlock, verify_session, verify_unlock, COOKIE_TTL_SECS,
@@ -873,6 +874,23 @@ pub(crate) fn graph_error(error: GraphError) -> ApiError {
     }
 }
 
+/// The `progress` field of a media item: how far into the file playback had reached.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgressDto {
+    position_ms: u64,
+    duration_ms: u64,
+}
+
+impl From<Progress> for ProgressDto {
+    fn from(progress: Progress) -> Self {
+        Self {
+            position_ms: progress.position_ms,
+            duration_ms: progress.duration_ms,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ListItem {
@@ -881,8 +899,8 @@ struct ListItem {
     kind: ItemKind,
     size: Option<u64>,
     modified: Option<String>,
-    /// Always `null` until progress tracking lands; the field is part of the wire contract.
-    progress: Option<serde_json::Value>,
+    /// Only ever set for image/video/audio: a folder or an ordinary file has no playback position.
+    progress: Option<ProgressDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -906,25 +924,66 @@ impl ListResponse {
         }
     }
 
-    fn listed(path: String, result: &ListResult) -> Self {
-        Self {
+    /// Builds the wire view of one page, resolving the playback progress of its media items in a
+    /// single store call.
+    fn listed(
+        path: String,
+        result: &ListResult,
+        store: &crate::store::Store,
+    ) -> Result<Self, ApiError> {
+        let items = filter_hidden(result.items.clone());
+        let progress = page_progress(store, &items)?;
+        Ok(Self {
             path,
             locked: false,
             locked_at: None,
             truncated: result.truncated,
-            items: filter_hidden(result.items.clone())
+            items: items
                 .into_iter()
-                .map(|item| ListItem {
-                    id: item.id,
-                    name: item.name,
-                    kind: item.kind,
-                    size: item.size,
-                    modified: item.modified,
-                    progress: None,
+                .map(|item| {
+                    let item_progress = if is_media(item.kind) {
+                        progress.get(&item.id).copied().map(ProgressDto::from)
+                    } else {
+                        None
+                    };
+                    ListItem {
+                        id: item.id,
+                        name: item.name,
+                        kind: item.kind,
+                        size: item.size,
+                        modified: item.modified,
+                        progress: item_progress,
+                    }
                 })
                 .collect(),
-        }
+        })
     }
+}
+
+/// The kinds that can carry a playback position; the rest always report `progress: null`.
+fn is_media(kind: ItemKind) -> bool {
+    matches!(kind, ItemKind::Image | ItemKind::Video | ItemKind::Audio)
+}
+
+/// The progress rows for one page of items, read only for the media entries actually shown.
+///
+/// Folders and plain files are filtered out *before* the lookup, so a directory of 500 documents
+/// costs zero sled reads and a page of media costs one point read per item — never a scan.
+fn page_progress(
+    store: &crate::store::Store,
+    items: &[Item],
+) -> Result<HashMap<String, Progress>, ApiError> {
+    let ids: Vec<String> = items
+        .iter()
+        .filter(|item| is_media(item.kind))
+        .map(|item| item.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    store
+        .list_progress(&ids)
+        .map_err(|error| ApiError::internal(format!("读取播放进度失败：{error}")))
 }
 
 #[derive(Debug, Deserialize)]
@@ -970,22 +1029,24 @@ pub async fn list(
         return Ok(HttpResponse::Ok().json(ListResponse::locked(path, locked_at)));
     }
 
-    if let Some(cached) = state.caches.lists.get(&path).await {
-        return Ok(HttpResponse::Ok().json(ListResponse::listed(path, &cached)));
-    }
-
-    let result = state
-        .graph
-        .list_children(&path)
-        .await
-        .map_err(graph_error)?;
-    let result = Arc::new(result);
-    state
-        .caches
-        .lists
-        .insert(path.clone(), Arc::clone(&result))
-        .await;
-    Ok(HttpResponse::Ok().json(ListResponse::listed(path, &result)))
+    let result = match state.caches.lists.get(&path).await {
+        Some(cached) => cached,
+        None => {
+            let fetched = state
+                .graph
+                .list_children(&path)
+                .await
+                .map_err(graph_error)?;
+            let fetched = Arc::new(fetched);
+            state
+                .caches
+                .lists
+                .insert(path.clone(), Arc::clone(&fetched))
+                .await;
+            fetched
+        }
+    };
+    Ok(HttpResponse::Ok().json(ListResponse::listed(path, &result, &state.store)?))
 }
 
 /// The path of a single file, resolved for every content endpoint.
@@ -1201,6 +1262,256 @@ pub async fn thumb_url(
         Some(url) => redirect_to(&url),
         None => Err(ApiError::not_found("该文件没有缩略图")),
     }
+}
+
+/// Milliseconds since the epoch, for the state records that are ordered by write time.
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressQuery {
+    #[serde(default)]
+    item_id: String,
+}
+
+/// A non-empty item id, or the shared 400 envelope: every state endpoint is keyed by it.
+fn required_item_id(item_id: &str) -> Result<&str, ApiError> {
+    if item_id.is_empty() {
+        return Err(ApiError::bad_request("itemId 不能为空"));
+    }
+    Ok(item_id)
+}
+
+#[get("/api/progress")]
+pub async fn get_progress(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    query: web::Query<ProgressQuery>,
+) -> Result<HttpResponse, ApiError> {
+    if !session_ok(&req, &state) {
+        return Err(ApiError::unauthorized("请先登录"));
+    }
+    let item_id = required_item_id(&query.item_id)?;
+    let progress = state
+        .store
+        .get_progress(item_id)
+        .map_err(|error| ApiError::internal(format!("读取播放进度失败：{error}")))?
+        .ok_or_else(|| ApiError::not_found("该文件没有播放进度"))?;
+    Ok(HttpResponse::Ok().json(ProgressDto::from(progress)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressBody {
+    #[serde(default)]
+    item_id: String,
+    #[serde(default)]
+    position_ms: u64,
+    #[serde(default)]
+    duration_ms: u64,
+}
+
+/// `PUT /api/progress`: a position at or past the end means the file was watched to completion, so
+/// the record is dropped rather than stored. A zero duration carries no such signal (a live stream)
+/// and must not erase a position.
+#[put("/api/progress")]
+pub async fn put_progress(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<ProgressBody>,
+) -> Result<HttpResponse, ApiError> {
+    if !session_ok(&req, &state) {
+        return Err(ApiError::unauthorized("请先登录"));
+    }
+    let body = body.into_inner();
+    let item_id = required_item_id(&body.item_id)?;
+    if body.duration_ms > 0 && body.position_ms >= body.duration_ms {
+        state
+            .store
+            .del_progress(item_id)
+            .map_err(|error| ApiError::internal(format!("清除播放进度失败：{error}")))?;
+    } else {
+        state
+            .store
+            .set_progress(item_id, body.position_ms, body.duration_ms)
+            .map_err(|error| ApiError::internal(format!("保存播放进度失败：{error}")))?;
+    }
+    Ok(HttpResponse::Ok().json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FavoriteDto {
+    item_id: String,
+    name: String,
+    path: String,
+    kind: String,
+    added_at: i64,
+}
+
+impl From<Favorite> for FavoriteDto {
+    fn from(favorite: Favorite) -> Self {
+        Self {
+            item_id: favorite.item_id,
+            name: favorite.name,
+            path: favorite.path,
+            kind: favorite.kind,
+            added_at: favorite.added_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecentDto {
+    item_id: String,
+    name: String,
+    path: String,
+    kind: String,
+    opened_at: i64,
+}
+
+impl From<Recent> for RecentDto {
+    fn from(recent: Recent) -> Self {
+        Self {
+            item_id: recent.item_id,
+            name: recent.name,
+            path: recent.path,
+            kind: recent.kind,
+            opened_at: recent.opened_at,
+        }
+    }
+}
+
+/// The body both `POST /api/favorites` and `POST /api/recent` accept.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemBody {
+    #[serde(default)]
+    item_id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemQuery {
+    #[serde(default)]
+    item_id: String,
+}
+
+#[get("/api/favorites")]
+pub async fn list_favorites(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, ApiError> {
+    if !session_ok(&req, &state) {
+        return Err(ApiError::unauthorized("请先登录"));
+    }
+    let favorites = state
+        .store
+        .list_favorites()
+        .map_err(|error| ApiError::internal(format!("读取收藏失败：{error}")))?;
+    Ok(HttpResponse::Ok().json(
+        favorites
+            .into_iter()
+            .map(FavoriteDto::from)
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// Idempotent: re-adding an existing favorite only refreshes the snapshot, and the store keeps the
+/// original `addedAt` so the panel does not reorder.
+#[post("/api/favorites")]
+pub async fn add_favorite(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<ItemBody>,
+) -> Result<HttpResponse, ApiError> {
+    if !session_ok(&req, &state) {
+        return Err(ApiError::unauthorized("请先登录"));
+    }
+    let body = body.into_inner();
+    let item_id = required_item_id(&body.item_id)?;
+    state
+        .store
+        .add_favorite(Favorite {
+            item_id: item_id.to_string(),
+            name: body.name,
+            path: body.path,
+            kind: body.kind,
+            added_at: now_millis(),
+        })
+        .map_err(|error| ApiError::internal(format!("保存收藏失败：{error}")))?;
+    Ok(HttpResponse::Ok().json(json!({ "ok": true })))
+}
+
+#[delete("/api/favorites")]
+pub async fn remove_favorite(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    query: web::Query<ItemQuery>,
+) -> Result<HttpResponse, ApiError> {
+    if !session_ok(&req, &state) {
+        return Err(ApiError::unauthorized("请先登录"));
+    }
+    let item_id = required_item_id(&query.item_id)?;
+    state
+        .store
+        .remove_favorite(item_id)
+        .map_err(|error| ApiError::internal(format!("删除收藏失败：{error}")))?;
+    Ok(HttpResponse::Ok().json(json!({ "ok": true })))
+}
+
+#[get("/api/recent")]
+pub async fn list_recent(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, ApiError> {
+    if !session_ok(&req, &state) {
+        return Err(ApiError::unauthorized("请先登录"));
+    }
+    let recents = state
+        .store
+        .list_recent()
+        .map_err(|error| ApiError::internal(format!("读取最近访问失败：{error}")))?;
+    Ok(HttpResponse::Ok().json(recents.into_iter().map(RecentDto::from).collect::<Vec<_>>()))
+}
+
+/// Upserts on the item id, so revisiting a file moves its single entry to the top instead of
+/// growing the list; the store trims to the 200 newest.
+#[post("/api/recent")]
+pub async fn add_recent(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<ItemBody>,
+) -> Result<HttpResponse, ApiError> {
+    if !session_ok(&req, &state) {
+        return Err(ApiError::unauthorized("请先登录"));
+    }
+    let body = body.into_inner();
+    let item_id = required_item_id(&body.item_id)?;
+    let recent = Recent {
+        item_id: item_id.to_string(),
+        name: body.name,
+        path: body.path,
+        kind: body.kind,
+        opened_at: now_millis(),
+    };
+    state
+        .store
+        .touch_recent(recent.clone())
+        .map_err(|error| ApiError::internal(format!("保存最近访问失败：{error}")))?;
+    Ok(HttpResponse::Ok().json(RecentDto::from(recent)))
 }
 
 #[cfg(test)]

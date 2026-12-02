@@ -32,17 +32,37 @@ export function apiUrl(path: string, params?: Record<string, QueryValue>): strin
 }
 
 /**
+ * The closed set of `code` values the backend emits — see the `ApiError::new` call sites in
+ * `src/web/api.rs`. Tasks 17–20 branch on these literals, so the union is what makes a typo like
+ * `"reathorize"` a compile error instead of a silent fallthrough to a generic message.
+ */
+export type ApiErrorCode =
+  | "unauthorized"
+  | "locked"
+  | "not_found"
+  | "upstream"
+  | "internal"
+  | "too_large"
+  | "bad_request"
+  | "reauthorize";
+
+/**
  * An API failure, carrying what the UI needs to react: the backend's `code`, its human-readable
  * `message`, and the HTTP `status`.
  *
  * `code` is the stable field — a 401 and a 403 both mean "not allowed" and share the code
  * `unauthorized`, while a locked directory is a 403 whose code is `locked`. Branch on `code`.
+ *
+ * `ApiErrorCode | (string & {})` narrows the known codes for autocomplete and exhaustiveness while
+ * still accepting anything the server actually sent: the `string & {}` arm keeps an unlisted code as
+ * a plain string rather than collapsing it, so a code added on the backend side of a version skew
+ * still reaches the UI verbatim instead of being rewritten.
  */
 export class ApiError extends Error {
-  readonly code: string;
+  readonly code: ApiErrorCode | (string & {});
   readonly status: number;
 
-  constructor(code: string, message: string, status: number) {
+  constructor(code: ApiErrorCode | (string & {}), message: string, status: number) {
     super(message);
     this.name = "ApiError";
     this.code = code;
@@ -51,7 +71,7 @@ export class ApiError extends Error {
 }
 
 /** The codes the backend can emit, and the fallback for a status it never sends itself. */
-const CODE_BY_STATUS: Record<number, string> = {
+const CODE_BY_STATUS: Record<number, ApiErrorCode> = {
   400: "bad_request",
   401: "unauthorized",
   403: "unauthorized",
@@ -62,7 +82,7 @@ const CODE_BY_STATUS: Record<number, string> = {
   503: "upstream",
 };
 
-function codeForStatus(status: number): string {
+function codeForStatus(status: number): ApiErrorCode {
   const known = CODE_BY_STATUS[status];
   if (known) {
     return known;
@@ -83,7 +103,7 @@ function describe(cause: unknown): string {
  */
 async function toApiError(response: Response): Promise<ApiError> {
   const status = response.status;
-  let code = codeForStatus(status);
+  let code: ApiErrorCode | (string & {}) = codeForStatus(status);
   let message = `请求失败（${status}）`;
   try {
     const body: unknown = await response.json();

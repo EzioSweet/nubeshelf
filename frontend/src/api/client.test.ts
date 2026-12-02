@@ -1,6 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError, apiUrl, getConfig, request } from "./client";
+import { ApiError, apiUrl, getConfig, request, type ApiErrorCode } from "./client";
+
+/** Every suite in this file drives `fetch` through a stub. */
+function stubFetch() {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn());
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+}
+
+/** Queue one canned response on the stubbed `fetch`. */
+function respondWith(init: { status: number; body?: string | null; contentType?: string }) {
+  const { status, body = "", contentType = "application/json" } = init;
+  // A 204 may not carry a body at all, so the null has to reach the Response constructor.
+  vi.mocked(fetch).mockResolvedValue(
+    new Response(status === 204 ? null : body, {
+      status,
+      headers: { "content-type": contentType },
+    }),
+  );
+}
 
 describe("apiUrl", () => {
   it("is a same-origin path when there are no params", () => {
@@ -55,25 +77,82 @@ describe("ApiError", () => {
   });
 });
 
+describe("ApiErrorCode", () => {
+  stubFetch();
+
+  it("narrows every code the backend can emit", () => {
+    // Compile-time proof that `ApiErrorCode` is the *closed* set from `src/web/api.rs`: an
+    // exhaustive switch needs no `default` branch to return `string`. A wider type (`string`) or a
+    // drifted member makes `tsc --noEmit` fail here, which is the point — Tasks 17–20 branch on
+    // these literals and a typo must not type-check.
+    const action = (code: ApiErrorCode): string => {
+      switch (code) {
+        case "unauthorized":
+          return "login";
+        case "locked":
+          return "unlock";
+        case "not_found":
+          return "not-found";
+        case "upstream":
+          return "retry";
+        case "internal":
+          return "internal";
+        case "too_large":
+          return "too-large";
+        case "bad_request":
+          return "bad-request";
+        case "reauthorize":
+          return "reauthorize";
+      }
+    };
+
+    const codes: ApiErrorCode[] = [
+      "unauthorized",
+      "locked",
+      "not_found",
+      "upstream",
+      "internal",
+      "too_large",
+      "bad_request",
+      "reauthorize",
+    ];
+    expect(codes.map(action)).toEqual([
+      "login",
+      "unlock",
+      "not-found",
+      "retry",
+      "internal",
+      "too-large",
+      "bad-request",
+      "reauthorize",
+    ]);
+  });
+
+  it("accepts a known code read back from a response without a cast", async () => {
+    respondWith({
+      status: 403,
+      body: JSON.stringify({ error: { code: "locked", message: "该目录已加锁" } }),
+    });
+    const error = (await request("/api/list").catch((reason: unknown) => reason)) as ApiError;
+    const known: ApiErrorCode = "locked";
+    expect(error.code).toBe(known);
+  });
+
+  it("still carries a code the backend has not invented yet, verbatim", async () => {
+    // The `| (string & {})` arm keeps the passthrough behaviour: an unlisted code must survive
+    // untouched rather than collapse to the status-derived fallback.
+    respondWith({
+      status: 500,
+      body: JSON.stringify({ error: { code: "drive_scope_revoked", message: "授权范围已撤销" } }),
+    });
+    const error = (await request("/api/list").catch((reason: unknown) => reason)) as ApiError;
+    expect(error.code).toBe("drive_scope_revoked");
+    expect(error.code).not.toBe("internal");
+  });
+});
+
 describe("request", () => {
-  beforeEach(() => {
-    vi.stubGlobal("fetch", vi.fn());
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  function respondWith(init: { status: number; body?: string | null; contentType?: string }) {
-    const { status, body = "", contentType = "application/json" } = init;
-    // A 204 may not carry a body at all, so the null has to reach the Response constructor.
-    vi.mocked(fetch).mockResolvedValue(
-      new Response(status === 204 ? null : body, {
-        status,
-        headers: { "content-type": contentType },
-      }),
-    );
-  }
+  stubFetch();
 
   it("parses a successful JSON body", async () => {
     respondWith({ status: 200, body: JSON.stringify({ ok: true }) });
@@ -171,13 +250,7 @@ describe("request", () => {
 });
 
 describe("getConfig", () => {
-  beforeEach(() => {
-    vi.stubGlobal("fetch", vi.fn());
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
+  stubFetch();
 
   it("reads the wire shape of GET /api/config", async () => {
     const payload = {

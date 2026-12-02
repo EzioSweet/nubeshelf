@@ -12,7 +12,7 @@ use serde_json::json;
 use tokio::sync::RwLockReadGuard;
 
 use crate::graph::{GraphError, Item, ItemKind, ListResult, REFRESH_TOKEN_KEY, TOO_LARGE};
-use crate::store::{Favorite, Progress, Recent, Settings, StreamMode};
+use crate::store::{now_millis, Favorite, Progress, Recent, Settings, StreamMode};
 use crate::util::normalize_path;
 use crate::web::cookies::{
     hmac_sha256, sign_session, sign_unlock, verify_session, verify_unlock, COOKIE_TTL_SECS,
@@ -1262,14 +1262,6 @@ pub async fn thumb_url(
         Some(url) => redirect_to(&url),
         None => Err(ApiError::not_found("该文件没有缩略图")),
     }
-}
-
-/// Milliseconds since the epoch, for the state records that are ordered by write time.
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as i64)
-        .unwrap_or_default()
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -15,6 +16,14 @@ const FAVORITE_PREFIX: &str = "fav:";
 const RECENT_PREFIX: &str = "recent:";
 /// Newest visited files kept; older ones are evicted on write.
 const RECENT_LIMIT: usize = 200;
+
+/// Milliseconds since the epoch, for the records stamped with their write time.
+pub(crate) fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -115,10 +124,19 @@ impl Settings {
 
 /// Where a media file was left off. Stored under `progress:{item id}`; the camelCase wire shape
 /// belongs to the API layer, not here.
+///
+/// `updated_at` is the write time in milliseconds, as pinned by §6.8. It is persisted but not sent
+/// on the wire: `GET /api/progress` and the list item's `progress` carry only position and
+/// duration, which is the shape the frontend is written against.
+///
+/// `updated_at` defaults so records written before the field existed still decode; without it the
+/// lenient progress reads below would silently drop every pre-existing row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Progress {
     pub position_ms: u64,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 /// A snapshot of a favorited item, so the favorites panel can render without touching Graph.
@@ -202,11 +220,38 @@ impl Store {
     }
 
     /// One JSON value per key, so a decode failure names the key that carries it.
+    ///
+    /// # Corruption policy
+    ///
+    /// This read is the **strict** half of a deliberate fork with [`Store::list_json`], which is
+    /// **lenient** and skips undecodable entries. The two disagree on purpose:
+    ///
+    /// - A prefix listing feeds a whole panel at once, so one bad row must not hide every other
+    ///   row; skipping it is the only way the panel stays usable.
+    /// - This read serves a caller that either has exactly one answer to give or is about to merge
+    ///   what it read into a write (see [`Store::add_favorite`]). There, failing loudly is better
+    ///   than overwriting a row we could not read; the caller can still delete the key by id.
+    ///
+    /// Keyspaces §6.8 declares non-critical use [`Store::get_json_or_absent`] instead, and
+    /// [`Store::get_progress`] is the example.
     fn get_json<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         match self.db.get(key)? {
             Some(value) => Ok(Some(
                 serde_json::from_slice(&value).with_context(|| format!("decode {key}"))?,
             )),
+            None => Ok(None),
+        }
+    }
+
+    /// The lenient single-key read: an undecodable value is reported as absent rather than as an error.
+    ///
+    /// Used for the `progress:` keyspace, which §6.8 classes as discardable ("丢弃进度/收藏/最近访问
+    /// 不影响核心功能"). Progress is the most frequently written state in the app — every player tick
+    /// can hit it — so a single torn row must degrade to "no progress" for that item instead of
+    /// failing the request that reads it, which for the listing path would mean a 500 on `/api/list`.
+    fn get_json_or_absent<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        match self.db.get(key)? {
+            Some(value) => Ok(serde_json::from_slice(&value).ok()),
             None => Ok(None),
         }
     }
@@ -230,18 +275,22 @@ impl Store {
         Ok(values)
     }
 
+    /// Stores a playback position, stamped with the write time in `updated_at`.
     pub fn set_progress(&self, item_id: &str, position_ms: u64, duration_ms: u64) -> Result<()> {
         self.set_json(
             &format!("{PROGRESS_PREFIX}{item_id}"),
             &Progress {
                 position_ms,
                 duration_ms,
+                updated_at: now_millis(),
             },
         )
     }
 
+    /// The stored position for one item. A row that fails to decode is reported as absent, matching
+    /// [`Store::list_progress`] so both read paths degrade a corrupt record the same way.
     pub fn get_progress(&self, item_id: &str) -> Result<Option<Progress>> {
-        self.get_json(&format!("{PROGRESS_PREFIX}{item_id}"))
+        self.get_json_or_absent(&format!("{PROGRESS_PREFIX}{item_id}"))
     }
 
     pub fn del_progress(&self, item_id: &str) -> Result<()> {
@@ -253,6 +302,10 @@ impl Store {
     ///
     /// Point lookups only: the caller passes the ids actually shown, so this costs one read per
     /// media item on the page and never scans the whole progress keyspace.
+    ///
+    /// A row that fails to decode is skipped, mirroring the private `list_json`: this feeds `progress`
+    /// for `/api/list`, and a corrupt row must leave that item at `progress: null` rather than turn
+    /// the core directory listing into a 500.
     pub fn list_progress(&self, ids: &[String]) -> Result<HashMap<String, Progress>> {
         let mut found = HashMap::new();
         for item_id in ids {
@@ -543,14 +596,12 @@ mod tests {
         let s = store(d.path());
         assert_eq!(s.get_progress("v1").unwrap(), None);
 
+        let before = now_millis();
         s.set_progress("v1", 1_000, 5_000).unwrap();
-        assert_eq!(
-            s.get_progress("v1").unwrap(),
-            Some(Progress {
-                position_ms: 1_000,
-                duration_ms: 5_000,
-            })
-        );
+        let stored = s.get_progress("v1").unwrap().expect("progress stored");
+        assert_eq!(stored.position_ms, 1_000);
+        assert_eq!(stored.duration_ms, 5_000);
+        assert!((before..=now_millis()).contains(&stored.updated_at));
 
         s.set_progress("v1", 2_000, 5_000).unwrap();
         assert_eq!(s.get_progress("v1").unwrap().unwrap().position_ms, 2_000);
@@ -564,11 +615,38 @@ mod tests {
     fn progress_is_stored_as_json_under_the_documented_key() {
         let d = tempfile::tempdir().unwrap();
         let s = store(d.path());
+        let before = now_millis();
         s.set_progress("v1", 1_000, 5_000).unwrap();
-        assert_eq!(
-            s.get_str("progress:v1").unwrap().as_deref(),
-            Some(r#"{"position_ms":1000,"duration_ms":5000}"#)
-        );
+        let after = now_millis();
+
+        let stored = s
+            .get_str("progress:v1")
+            .unwrap()
+            .expect("progress:v1 written");
+        let value: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(value["position_ms"], 1_000);
+        assert_eq!(value["duration_ms"], 5_000);
+        // §6.8 pins `updatedAt` in the persisted record, stamped with the write time. It stays out
+        // of the wire shape (see ProgressDto), so it is asserted here rather than in an API test.
+        let updated_at = value["updated_at"].as_i64().expect("updated_at persisted");
+        assert!((before..=after).contains(&updated_at));
+    }
+
+    /// A row written before `updated_at` existed must still decode, or the lenient reads below would
+    /// drop every pre-existing position on upgrade.
+    #[test]
+    fn progress_written_without_updated_at_still_decodes() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.set_str("progress:legacy", r#"{"position_ms":42,"duration_ms":99}"#)
+            .unwrap();
+        let stored = s
+            .get_progress("legacy")
+            .unwrap()
+            .expect("legacy row decodes");
+        assert_eq!(stored.position_ms, 42);
+        assert_eq!(stored.duration_ms, 99);
+        assert_eq!(stored.updated_at, 0);
     }
 
     #[test]
@@ -585,6 +663,38 @@ mod tests {
         assert_eq!(found["b"].duration_ms, 200);
         assert!(!found.contains_key("c"));
         assert!(s.list_progress(&[]).unwrap().is_empty());
+    }
+
+    /// A row under `progress:` that does not decode must not take the listing down with it: §6.8
+    /// classes progress as non-critical state, so it degrades to "no progress" for that item.
+    #[test]
+    fn list_progress_skips_a_corrupt_row_and_keeps_the_good_rows() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.set_progress("good", 10, 100).unwrap();
+        s.set_str("progress:corrupt", "not json at all").unwrap();
+        s.set_progress("good2", 20, 200).unwrap();
+
+        let ids = [
+            "good".to_string(),
+            "corrupt".to_string(),
+            "good2".to_string(),
+        ];
+        let found = s.list_progress(&ids).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found["good"].position_ms, 10);
+        assert_eq!(found["good2"].duration_ms, 200);
+        assert!(!found.contains_key("corrupt"));
+    }
+
+    /// The single-item read applies the same rule as [`Store::list_progress`]: a corrupt row is
+    /// "no progress", not an error.
+    #[test]
+    fn get_progress_treats_a_corrupt_row_as_absent() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.set_str("progress:corrupt", "{\"position_ms\":").unwrap();
+        assert_eq!(s.get_progress("corrupt").unwrap(), None);
     }
 
     #[test]

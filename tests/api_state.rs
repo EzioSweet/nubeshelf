@@ -153,8 +153,7 @@ fn children_path(dir: &str) -> String {
 }
 
 fn media(id: &str, name: &str, facet: &str) -> Value {
-    let mut value =
-        json!({"id": id, "name": name, "file": {"mimeType": "video/mp4"}, "size": 10});
+    let mut value = json!({"id": id, "name": name, "file": {"mimeType": "video/mp4"}, "size": 10});
     value[facet] = json!({"height": 1});
     value
 }
@@ -196,13 +195,16 @@ async fn progress_is_written_and_read_back() {
         json!({"positionMs": 1_000, "durationMs": 5_000})
     );
 
-    assert_eq!(
-        f.state.store.get_progress("v1").unwrap(),
-        Some(one_go::store::Progress {
-            position_ms: 1_000,
-            duration_ms: 5_000,
-        })
-    );
+    // The persisted record carries `updatedAt` (§6.8); the wire shape above deliberately does not.
+    let stored = f
+        .state
+        .store
+        .get_progress("v1")
+        .unwrap()
+        .expect("progress stored");
+    assert_eq!(stored.position_ms, 1_000);
+    assert_eq!(stored.duration_ms, 5_000);
+    assert!(stored.updated_at > 0, "stamped with the write time");
 }
 
 #[actix_web::test]
@@ -234,13 +236,15 @@ async fn a_zero_length_media_keeps_its_progress_instead_of_being_treated_as_fini
         .put_progress(json!({"itemId": "live", "positionMs": 7, "durationMs": 0}))
         .await;
     assert_eq!(res.status, StatusCode::OK);
-    assert_eq!(
-        f.state.store.get_progress("live").unwrap(),
-        Some(one_go::store::Progress {
-            position_ms: 7,
-            duration_ms: 0,
-        })
-    );
+    let stored = f
+        .state
+        .store
+        .get_progress("live")
+        .unwrap()
+        .expect("progress stored");
+    assert_eq!(stored.position_ms, 7);
+    assert_eq!(stored.duration_ms, 0);
+    assert!(stored.updated_at > 0, "stamped with the write time");
 }
 
 #[actix_web::test]
@@ -461,6 +465,55 @@ async fn a_cached_listing_still_reports_fresh_progress() {
     f.put_progress(json!({"itemId": "vid", "positionMs": 1_000, "durationMs": 1_000}))
         .await;
     assert!(f.get("/api/list?path=/").await.json()["items"][0]["progress"].is_null());
+}
+
+/// §6.8 classes progress as discardable state, so a torn row may not take `/api/list` down: the
+/// affected item reports `progress: null` while the rest of the page still renders.
+#[actix_web::test]
+async fn a_corrupt_progress_row_degrades_the_listing_instead_of_failing_it() {
+    let f = Fixture::new().await;
+    f.authorized("").await;
+    f.mount_children(
+        "/",
+        json!({"value": [media("bad", "broken.mp4", "video"), media("vid", "v.mp4", "video")]}),
+    )
+    .await;
+    f.put_progress(json!({"itemId": "vid", "positionMs": 500, "durationMs": 1_000}))
+        .await;
+    // A row the store cannot decode, written directly as sled would hold it after a torn write.
+    f.state
+        .store
+        .set_str("progress:bad", "{\"position_ms\":")
+        .expect("seed corrupt row");
+
+    let res = f.get("/api/list?path=/").await;
+    assert_eq!(res.status, StatusCode::OK);
+    let body = res.json();
+    assert!(
+        body["items"][0]["progress"].is_null(),
+        "corrupt row reads as no progress"
+    );
+    assert_eq!(
+        body["items"][1]["progress"],
+        json!({"positionMs": 500, "durationMs": 1_000}),
+        "the good row on the same page survives"
+    );
+}
+
+/// The same rule on the single-item read, so both progress paths degrade alike: a corrupt row is
+/// "no progress" (404), never a 500.
+#[actix_web::test]
+async fn a_corrupt_progress_row_is_reported_as_no_progress_by_the_single_item_read() {
+    let f = Fixture::new().await;
+    f.authorized("").await;
+    f.state
+        .store
+        .set_str("progress:v1", "not json at all")
+        .expect("seed corrupt row");
+
+    let res = f.get("/api/progress?itemId=v1").await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    assert_eq!(res.error_code(), "not_found");
 }
 
 #[actix_web::test]

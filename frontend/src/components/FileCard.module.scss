@@ -1,0 +1,102 @@
+/* One directory entry, in both layouts. Tokens only — see styles/theme.scss.
+ *
+ * The two layouts share the button reset and the icon; everything else is separate, because a tile
+ * stacks and a row aligns columns. */
+
+.tile,
+.row {
+  appearance: none;
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tile:hover,
+.row:hover {
+  border-color: var(--border);
+  background: var(--surface-hover);
+}
+
+.tile:focus-visible,
+.row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* --- grid tile --- */
+
+.tile {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border-radius: var(--radius);
+}
+
+.tileBody {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 0.9rem;
+  line-height: 1.35;
+  /* Two lines, then an ellipsis: a long file name must not push the meta line out of the tile. */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-all;
+}
+
+.tileMeta {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.75rem;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* --- list row ---
+ * The column template is repeated by FileList's header so the labels line up with the values. */
+
+.row {
+  display: grid;
+  grid-template-columns: 1.5rem minmax(0, 1fr) 4rem 6rem 10rem;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+}
+
+.rowName {
+  overflow: hidden;
+  font-size: 0.9rem;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.rowKind,
+.rowSize,
+.rowDate {
+  color: var(--muted);
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
+.rowSize,
+.rowDate {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- shared --- */
+
+.icon {
+  font-size: 1.4rem;
+  line-height: 1;
+  text-align: center;
+}
+
+.tile .icon {
+  font-size: 2rem;
+}

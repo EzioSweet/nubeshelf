@@ -12,20 +12,31 @@
 }
 
 .topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
   padding: var(--space-3) var(--space-4);
   border-bottom: 1px solid var(--hairline);
   background: var(--surface);
   font-weight: 600;
 }
 
-.placeholder {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: var(--space-2);
+.brand {
+  display: inline-flex;
   align-items: center;
-  justify-content: center;
-  padding: var(--space-6);
+  gap: var(--space-2);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* The logo is free text from settings — an emoji, or a URL nobody should see spelled out in full. */
+.logo {
+  max-width: 8rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* The one-line status the root shows while `/api/config` is in flight, or when it failed. */
@@ -34,19 +45,4 @@
   padding: var(--space-5);
   color: var(--muted);
   text-align: center;
-}
-
-.route {
-  margin: 0;
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface-raised);
-  box-shadow: var(--shadow);
-  font-family: var(--font-mono);
-}
-
-.hint {
-  margin: 0;
-  color: var(--muted);
 }

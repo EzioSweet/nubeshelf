@@ -1,0 +1,254 @@
+import { createEffect, createSignal, For, on, Show, type JSX } from "solid-js";
+import { A, useNavigate, type RouteSectionProps } from "@solidjs/router";
+
+import { AUTH_START_PATH } from "../api/setup";
+import { Breadcrumb } from "../components/Breadcrumb";
+import { FileList } from "../components/FileList";
+import { LockModal } from "../components/LockModal";
+import { createBrowserStore } from "../stores/browser";
+import { canonicalSplat, childPath, decodeSplatParam, encodeApiPath, parentPath } from "../lib/path";
+import { readViewMode, writeViewMode, type ViewMode } from "../lib/viewMode";
+import type { SortBy, SortDir } from "../lib/sort";
+import type { Item } from "../types";
+import styles from "./BrowserView.module.scss";
+
+/** The sort dropdown. `modified` is labelled 修改时间 because that is what a visitor reads from it. */
+const SORT_OPTIONS: Array<{ value: SortBy; label: string }> = [
+  { value: "name", label: "名称" },
+  { value: "size", label: "大小" },
+  { value: "modified", label: "修改时间" },
+];
+
+/**
+ * 文件浏览器 — the catch-all `/*path`, where the URL path *is* the drive path.
+ *
+ * The whole view is driven by one reactive read: the router's splat param. An effect on it calls
+ * `store.load`, so a folder click, a browser back, a refresh and a pasted deep link all take the same
+ * route into the same store — which is also the only place that decides what a `locked` answer means.
+ *
+ * The splat arrives percent-encoded, so `decodeSplatParam` runs before anything asks the API; skipping
+ * it would request a directory literally named `%E7%9B%B8%E5%86%8C`.
+ */
+export function BrowserView(props: RouteSectionProps): JSX.Element {
+  const navigate = useNavigate();
+  const store = createBrowserStore();
+  const [mode, setMode] = createSignal<ViewMode>(readViewMode(localStorage));
+  const [sort, setSort] = createSignal<{ by: SortBy; dir: SortDir }>({ by: "name", dir: "asc" });
+
+  createEffect(
+    on(
+      () => props.params.path,
+      (raw) => {
+        // A hand-typed address can carry a bare `%`, which the router itself cannot read (see
+        // `canonicalSplat`): fix the URL first, and let the navigation that follows list the directory.
+        const canonical = canonicalSplat(raw);
+        if (canonical !== "") {
+          navigate(`/${canonical}`, { replace: true });
+          return;
+        }
+        void store.load(decodeSplatParam(raw));
+      },
+    ),
+  );
+
+  function chooseMode(next: ViewMode): void {
+    setMode(next);
+    writeViewMode(next, localStorage);
+  }
+
+  /**
+   * One dropdown for two choices, so the direction is never a control the visitor has to find
+   * separately: picking a key also applies the direction that key is usually wanted in (A→Z for a
+   * name, largest first for a size, newest first for a date). The arrow next to it reverses it.
+   */
+  function chooseSort(by: SortBy): void {
+    const dir: SortDir = by === "name" ? "asc" : "desc";
+    setSort({ by, dir });
+    store.setSort(by, dir);
+  }
+
+  function toggleDir(): void {
+    const { by, dir } = sort();
+    const next: SortDir = dir === "asc" ? "desc" : "asc";
+    setSort({ by, dir: next });
+    store.setSort(by, next);
+  }
+
+  /**
+   * A folder is a URL; a file is not, yet.
+   *
+   * The folder's name is encoded on the way in, which is what makes the address bar, the breadcrumb
+   * and `decodeSplatParam` agree on a name carrying `#`, `?`, `%` or a space.
+   *
+   * A file logs and returns: Task 18 replaces this line with the preview overlay, and nothing else
+   * about the listing has to change when it does.
+   */
+  function open(item: Item): void {
+    if (item.kind === "folder") {
+      navigate(encodeApiPath(childPath(store.state.path, item.name)));
+      return;
+    }
+    console.log("[preview] 预览由 Task 18 接线", { path: childPath(store.state.path, item.name), item });
+  }
+
+  /**
+   * Leaving a locked subtree: up out of the directory that carries the password.
+   *
+   * `undefined` when the lock sits on the drive root itself — there is no ancestor to fall back to,
+   * so the modal gets no exit button rather than one that goes nowhere.
+   */
+  function lockEscape(): (() => void) | undefined {
+    const lockedAt = store.state.lockedAt;
+    if (lockedAt === null) {
+      return undefined;
+    }
+    const up = parentPath(lockedAt);
+    return up === lockedAt ? undefined : () => navigate(up);
+  }
+
+  async function submitUnlock(password: string): Promise<void> {
+    const lockedAt = store.state.lockedAt;
+    if (lockedAt === null) {
+      return;
+    }
+    // Rejects with the backend's ApiError; LockModal shows its message and stays open.
+    await store.unlock(lockedAt, password);
+  }
+
+  /**
+   * What the main area shows, in priority order.
+   *
+   * A function rather than nested `Show`s because the five states are mutually exclusive and their
+   * order is a decision: a failure outranks a lock (a 401 explains a locked-looking page better than
+   * a password box that would also be refused), and a lock outranks the listing (there is none).
+   * The stale-listing case is the one exception that is not exclusive — see `stale`.
+   */
+  function body(): JSX.Element {
+    const state = store.state;
+    if (state.failure === "login") {
+      return (
+        <div class={styles.state}>
+          <p class={styles.stateTitle}>{state.error || "请先登录"}</p>
+          <p class={styles.stateBody}>站点登录已过期，重新输入口令即可继续。</p>
+          <A class={styles.action} href="/login">
+            前往登录
+          </A>
+        </div>
+      );
+    }
+    if (state.failure === "reauthorize") {
+      return (
+        <div class={styles.state}>
+          <p class={styles.stateTitle}>{state.error || "OneDrive 授权已失效"}</p>
+          <p class={styles.stateBody}>微软那边的授权不再可用，只有你本人能重新授权；这不是站点故障。</p>
+          <button class={styles.action} type="button" onClick={() => (location.href = AUTH_START_PATH)}>
+            重新授权
+          </button>
+        </div>
+      );
+    }
+    if (state.failure === "generic") {
+      return (
+        <div class={styles.state}>
+          <p class={styles.stateTitle}>{state.error || "读取失败"}</p>
+          <p class={styles.stateBody}>这个目录没有读出来。可以重试，或回到上一层。</p>
+          <div class={styles.actions}>
+            <button class={styles.action} type="button" onClick={() => void store.reload()}>
+              重试
+            </button>
+            <A class={styles.action} href={encodeApiPath(parentPath(state.path))}>
+              上一层
+            </A>
+          </div>
+        </div>
+      );
+    }
+    if (state.lockedAt !== null) {
+      // The modal covers this; the line behind it says why the page is otherwise blank.
+      return <p class={styles.stateText}>此目录已加锁，请在浮层中输入口令。</p>;
+    }
+    if (state.loading && state.items.length === 0) {
+      return <p class={styles.stateText}>加载中…</p>;
+    }
+    return <FileList items={state.items} mode={mode()} onOpen={open} />;
+  }
+
+  return (
+    <main class={styles.page}>
+      <div class={styles.crumbs}>
+        <Breadcrumb path={store.state.path} />
+      </div>
+
+      <div class={styles.toolbar}>
+        <div class={styles.modes}>
+          <button
+            type="button"
+            class={mode() === "grid" ? styles.modeActive : styles.mode}
+            aria-pressed={mode() === "grid"}
+            onClick={() => chooseMode("grid")}
+          >
+            网格
+          </button>
+          <button
+            type="button"
+            class={mode() === "list" ? styles.modeActive : styles.mode}
+            aria-pressed={mode() === "list"}
+            onClick={() => chooseMode("list")}
+          >
+            列表
+          </button>
+        </div>
+
+        <div class={styles.sort}>
+          <label class={styles.sortLabel} for="sortBy">
+            排序
+          </label>
+          <select
+            id="sortBy"
+            class={styles.sortSelect}
+            value={sort().by}
+            onChange={(event) => chooseSort(event.currentTarget.value as SortBy)}
+          >
+            <For each={SORT_OPTIONS}>
+              {(option) => <option value={option.value}>{option.label}</option>}
+            </For>
+          </select>
+          <button
+            type="button"
+            class={styles.dir}
+            title={sort().dir === "asc" ? "当前升序，点击改为降序" : "当前降序，点击改为升序"}
+            onClick={toggleDir}
+          >
+            {sort().dir === "asc" ? "↑" : "↓"}
+          </button>
+        </div>
+      </div>
+
+      <Show when={store.state.truncated}>
+        <p class={styles.banner} role="status">
+          仅显示前 2000 项
+        </p>
+      </Show>
+
+      {/*
+       * The previous listing stays visible while a new one is in flight, dimmed: navigating back to a
+       * folder you were just in should not blank the screen for a round trip. The store keeps the old
+       * items for exactly this, and `body()` only shows the spinner when there is nothing to keep.
+       */}
+      <div classList={{ [styles.stale]: store.state.loading && store.state.items.length > 0 }}>
+        {body()}
+      </div>
+
+      <Show when={store.state.lockedAt} keyed>
+        {(lockedAt) => (
+          <LockModal
+            lockedAt={lockedAt}
+            target={store.state.path}
+            onUnlock={submitUnlock}
+            onClose={lockEscape()}
+          />
+        )}
+      </Show>
+    </main>
+  );
+}

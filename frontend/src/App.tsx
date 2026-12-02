@@ -4,8 +4,10 @@ import { Route, Router, useLocation, useNavigate, type RouteSectionProps } from 
 import { ApiError, getConfig, getMe } from "./api/client";
 import { landingRedirect, resolveLanding } from "./router";
 import { AuthorizeView } from "./views/AuthorizeView";
+import { BrowserView } from "./views/BrowserView";
 import { LoginView } from "./views/LoginView";
 import { SetupView } from "./views/SetupView";
+import { ThemeToggle } from "./components/ThemeToggle";
 import type { Config } from "./types";
 import styles from "./App.module.scss";
 
@@ -77,23 +79,22 @@ function Shell(props: ShellProps) {
 
   return (
     <div class={styles.shell}>
-      <header class={styles.topbar}>{state.config()?.siteTitle || "one-go"}</header>
+      <header class={styles.topbar}>
+        <span class={styles.brand}>
+          <Show when={state.config()?.siteLogo}>
+            {/* A logo is free text: an emoji or a URL, whatever the owner typed in settings. */}
+            <span class={styles.logo}>{state.config()?.siteLogo}</span>
+          </Show>
+          <span>{state.config()?.siteTitle || "one-go"}</span>
+        </span>
+        <ThemeToggle />
+      </header>
       <Show when={state.loadError() === ""} fallback={<p class={styles.notice}>{state.loadError()}</p>}>
         <Show when={state.config() !== null && redirect() === null} fallback={<p class={styles.notice}>加载中…</p>}>
           {props.children}
         </Show>
       </Show>
     </div>
-  );
-}
-
-/** Placeholder for the file browser, which Task 17 builds. */
-function BrowserPlaceholder(props: RouteSectionProps) {
-  return (
-    <main class={styles.placeholder}>
-      <p class={styles.route}>/*path → /{props.params.path ?? ""}</p>
-      <p class={styles.hint}>文件浏览器由 Task 17 实现。</p>
-    </main>
   );
 }
 
@@ -136,12 +137,12 @@ export function App() {
       <Route path="/login" component={() => <LoginView siteTitle={loaded().siteTitle} refreshConfig={refreshConfig} />} />
       <Route path="/authorize" component={() => <AuthorizeView siteTitle={loaded().siteTitle} />} />
       {/*
-       * The catch-all. Task 17 turns it into the file browser, whose URL path *is* the drive path, so
-       * it keeps the named splat: `params.path` is the directory to list (empty for the drive root).
-       * A named splat also matches the bare `/`, which is why the guard in `Shell` — not the route
-       * table — decides who gets the browser; see `landingRedirect` in `router.ts`.
+       * The catch-all: the file browser, whose URL path *is* the drive path, so it keeps the named
+       * splat — `params.path` is the directory to list (empty for the drive root). A named splat also
+       * matches the bare `/`, which is why the guard in `Shell` — not the route table — decides who
+       * gets the browser; see `landingRedirect` in `router.ts`.
        */}
-      <Route path="/*path" component={BrowserPlaceholder} />
+      <Route path="/*path" component={BrowserView} />
     </Router>
   );
 }

@@ -1,6 +1,7 @@
 pub mod api;
 pub mod cookies;
 pub mod guard;
+pub mod r#static;
 pub mod stream;
 
 use actix_web::web::ServiceConfig;

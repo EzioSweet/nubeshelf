@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use actix_web::{get, HttpResponse, Responder, ResponseError};
+use actix_web::{get, HttpResponse, Responder};
 use anyhow::{Context, Result};
 use tokio::sync::RwLock;
 
@@ -54,12 +54,6 @@ async fn health() -> impl Responder {
     HttpResponse::Ok()
         .content_type("application/json")
         .body(r#"{"ok":true}"#)
-}
-
-/// Fallback for any route or method the router did not match, so a wrong URL still answers in the
-/// shared `{"error":{…}}` envelope instead of actix's empty-body default.
-async fn not_found_fallback(req: actix_web::HttpRequest) -> actix_web::HttpResponse {
-    ApiError::not_found(format!("未找到接口：{} {}", req.method(), req.path())).error_response()
 }
 
 /// Turns every `Json` extractor rejection (malformed syntax, wrong `Content-Type`, oversized body)
@@ -149,6 +143,8 @@ pub fn configure_app(
     );
     cfg.service(health);
     web::configure_routes(cfg);
-    // Registered last so the router gets first refusal on every real route.
-    cfg.default_service(actix_web::web::to(not_found_fallback));
+    // Registered last so the router gets first refusal on every real route; whatever it does not
+    // match is a bundle file, a client-side route, or an unknown API path, and `web::r#static`
+    // answers all three (the API still gets the shared JSON `not_found` envelope).
+    web::r#static::configure(cfg);
 }

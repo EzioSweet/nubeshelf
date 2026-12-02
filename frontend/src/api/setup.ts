@@ -112,6 +112,34 @@ export function setupFormFromPrefill(prefill: Prefill, origin: string): SetupFor
   };
 }
 
+/**
+ * Why a submit must not go out as it stands, or `null` when it may.
+ *
+ * `clearsClientSecret` is the one destructive default the wizard has: `POST /api/setup` writes
+ * `client_secret` exactly as submitted, so a blank field overwrites the stored secret with nothing.
+ * That is *not* the rule `PUT /api/settings` follows — that endpoint keeps a stored secret when the
+ * submitted one is empty — and the difference is invisible to the user, because the secret is never
+ * echoed back and the field therefore always starts empty. An owner who edits only the site title and
+ * saves would lose the Azure secret and get an opaque Microsoft failure afterwards.
+ *
+ * So the blank field is allowed, but never silently: the view asks for an explicit confirmation when
+ * this returns a reason. The site password clears the same way (`site_password` is written verbatim
+ * too), but `/api/config` exposes no `hasSitePassword` flag, so the form cannot detect that case and
+ * the copy states it instead.
+ *
+ * Only a truly empty field counts: the secret is submitted untrimmed, so whitespace is stored and
+ * does not clear anything.
+ */
+export type SetupSubmitBlocker = "clearsClientSecret";
+
+/** The blocker for this form/prefill pair, or `null` when submitting loses nothing. */
+export function setupSubmitBlocker(form: SetupForm, prefill: Prefill): SetupSubmitBlocker | null {
+  if (prefill.hasClientSecret && form.clientSecret === "") {
+    return "clearsClientSecret";
+  }
+  return null;
+}
+
 /** Turns the form into the full payload. See `SetupPayload` for why nothing may be left out. */
 export function setupPayloadFromForm(form: SetupForm): SetupPayload {
   return {

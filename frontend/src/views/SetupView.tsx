@@ -1,9 +1,11 @@
-import { createSignal, For, Show, type JSX } from "solid-js";
+import { createMemo, createSignal, For, Show, type JSX } from "solid-js";
+import { A } from "@solidjs/router";
 
 import {
   AUTH_START_PATH,
   setupFormFromPrefill,
   setupPayloadFromForm,
+  setupSubmitBlocker,
   postSetup,
   type SetupForm,
   type TenantChoice,
@@ -54,10 +56,29 @@ export function SetupView(props: SetupViewProps): JSX.Element {
   const [saving, setSaving] = createSignal(false);
   const [error, setError] = createSignal("");
   const [saved, setSaved] = createSignal(false);
+  /** The explicit tick that lets a submit which would clear the stored secret through. */
+  const [confirmClear, setConfirmClear] = createSignal(false);
+
+  /**
+   * True when saving right now would overwrite the stored `client_secret` with nothing.
+   *
+   * `POST /api/setup` writes the secret verbatim (unlike `PUT /api/settings`, which keeps a stored
+   * secret when the submitted one is empty), and the field is always blank on load because the secret
+   * is never echoed back. So the harmless-looking "edit the title, save" path is the destructive one,
+   * and it needs a tick rather than the user's guess. The decision itself is `setupSubmitBlocker`.
+   */
+  const clearsSecret = createMemo(
+    () => setupSubmitBlocker(form(), props.config.prefill) === "clearsClientSecret",
+  );
 
   /** Patch one field; the form is small enough that a spread beats a per-field setter. */
   function patch<K extends keyof SetupForm>(key: K, value: SetupForm[K]): void {
     setForm((current) => ({ ...current, [key]: value }));
+    // Editing the secret changes what a submit would do, so the confirmation given for the previous
+    // state must not authorise the next one — including clearing the field back to blank.
+    if (key === "clientSecret") {
+      setConfirmClear(false);
+    }
   }
 
   function patchTenant<K extends keyof SetupForm["tenant"]>(key: K, value: SetupForm["tenant"][K]): void {
@@ -74,6 +95,12 @@ export function SetupView(props: SetupViewProps): JSX.Element {
     // backend's own Chinese copy — a native validation tooltip comes out in the browser's language.
     if (form().clientId.trim() === "") {
       setError("Client ID 不能为空");
+      return;
+    }
+    // The one destructive default, refused until it is confirmed. Not a `window.confirm`: the message
+    // belongs in the same box as the backend's own copy, and the decision stays a tested function.
+    if (clearsSecret() && !confirmClear()) {
+      setError("留空保存会清除已保存的 client_secret：请勾选密钥下方的确认框，或先填入新密钥。");
       return;
     }
     setSaving(true);
@@ -194,10 +221,23 @@ export function SetupView(props: SetupViewProps): JSX.Element {
               value={form().clientSecret}
               onInput={(event) => patch("clientSecret", event.currentTarget.value)}
               autocomplete="off"
-              placeholder={props.config.prefill.hasClientSecret ? "已保存，留空则保持不变" : ""}
+              placeholder={props.config.prefill.hasClientSecret ? "留空将清除已保存的密钥" : ""}
             />
-            <Show when={props.config.prefill.hasClientSecret}>
-              <p class={styles.hint}>密钥不会回显；留空表示沿用已保存的那个。</p>
+            <Show
+              when={props.config.prefill.hasClientSecret}
+              fallback={<p class={styles.hint}>密钥不会回显，保存后只会显示“已保存”。</p>}
+            >
+              <p class={styles.hint}>密钥不会回显；留空将清除已保存的那个，填入新值则替换。</p>
+              <Show when={clearsSecret()}>
+                <label class={styles.confirm}>
+                  <input
+                    type="checkbox"
+                    checked={confirmClear()}
+                    onChange={(event) => setConfirmClear(event.currentTarget.checked)}
+                  />
+                  <span>我确认：本次保存将清除已保存的 client_secret</span>
+                </label>
+              </Show>
             </Show>
           </div>
 
@@ -243,10 +283,10 @@ export function SetupView(props: SetupViewProps): JSX.Element {
               value={form().sitePassword}
               onInput={(event) => patch("sitePassword", event.currentTarget.value)}
               autocomplete="new-password"
-              placeholder="留空则不设口令"
+              placeholder="留空将清除已保存的口令"
             />
             <p class={styles.hint}>
-              设了口令，访问网盘任何页面都要先登录；公网部署强烈建议设置。留空则不设口令，本向导在初始化完成后即关闭，但站点任何人都可访问。
+              口令不会回显；留空将清除已保存的口令，即任何人都能访问本站点，填入新值则替换。公网部署强烈建议设置。
             </p>
           </div>
 
@@ -254,6 +294,22 @@ export function SetupView(props: SetupViewProps): JSX.Element {
             <div class={styles.error} role="alert">
               {error()}
             </div>
+          </Show>
+
+          {/*
+           * The door the guard's own escape hatch opens onto. A configured, password-protected and
+           * not-yet-authorised instance is parked here (`setupRequired` outranks the site password)
+           * while `/api/setup` answers 403 to anyone without a session — so without this link the only
+           * way to log in would be typing `/login` by hand. The wording states the rule rather than
+           * this browser's session state, which the wizard is not given, so it stays true after a login.
+           */}
+          <Show when={props.config.siteAuthRequired && !props.config.authorized}>
+            <p class={styles.notice}>
+              站点已设置口令，未登录时保存会被拒绝。
+              <A class={styles.link} href="/login">
+                前往登录
+              </A>
+            </p>
           </Show>
 
           <div class={styles.actions}>

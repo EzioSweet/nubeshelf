@@ -7,7 +7,9 @@ import {
   postSetup,
   setupFormFromPrefill,
   setupPayloadFromForm,
+  setupSubmitBlocker,
   splitTenant,
+  type SetupForm,
 } from "./setup";
 import type { Prefill } from "../types";
 
@@ -210,6 +212,64 @@ describe("setupPayloadFromForm", () => {
     // The secret and the password are secrets: trimming them would silently change what is stored.
     expect(payload.clientSecret).toBe(" s3cret ");
     expect(payload.sitePassword).toBe("pw");
+  });
+});
+
+describe("setupSubmitBlocker", () => {
+  /** A form as `setupFormFromPrefill` builds it: the secret field always starts empty. */
+  function form(overrides: Partial<SetupForm> = {}): SetupForm {
+    return {
+      tenant: { choice: "organizations", custom: "" },
+      clientId: "cid",
+      clientSecret: "",
+      redirectUri: "https://x/api/auth/callback",
+      siteTitle: "我的网盘",
+      sitePassword: "",
+      siteLogo: "",
+      streamMode: "redirect",
+      ...overrides,
+    };
+  }
+
+  function prefill(overrides: Partial<Prefill> = {}): Prefill {
+    return {
+      tenant: "organizations",
+      clientId: "cid",
+      redirectUri: "",
+      hasClientSecret: false,
+      siteTitle: "我的网盘",
+      siteLogo: "",
+      streamMode: "redirect",
+      ...overrides,
+    };
+  }
+
+  it("says nothing on a virgin instance, where a blank secret has nothing to clear", () => {
+    expect(setupSubmitBlocker(form(), prefill())).toBeNull();
+  });
+
+  it("blocks a blank secret when one is stored, because POST /api/setup writes it verbatim", () => {
+    // `POST /api/setup` stores `client_secret` as sent — unlike `PUT /api/settings`, it has no
+    // keep-if-empty rule — so submitting the untouched (blank) field clears the stored secret.
+    expect(setupSubmitBlocker(form(), prefill({ hasClientSecret: true }))).toBe("clearsClientSecret");
+  });
+
+  it("lets a typed secret through", () => {
+    expect(
+      setupSubmitBlocker(form({ clientSecret: "s3cret" }), prefill({ hasClientSecret: true })),
+    ).toBeNull();
+  });
+
+  it("treats only a truly empty field as a clear, since the secret is submitted untrimmed", () => {
+    // The backend compares emptiness on what it receives; a whitespace secret is stored as-is and so
+    // does not clear anything. The blocker must not promise a wipe that will not happen.
+    expect(setupSubmitBlocker(form({ clientSecret: "  " }), prefill({ hasClientSecret: true }))).toBeNull();
+  });
+
+  it("agrees with the payload: what it calls a clear really sends an empty secret", () => {
+    const blocked = form();
+    expect(setupSubmitBlocker(blocked, prefill({ hasClientSecret: true }))).toBe("clearsClientSecret");
+    expect(setupPayloadFromForm(blocked).clientSecret).toBe("");
   });
 });
 

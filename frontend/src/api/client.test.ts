@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError, apiUrl, getConfig, request, type ApiErrorCode } from "./client";
+import { ApiError, apiUrl, getConfig, getMe, request, type ApiErrorCode } from "./client";
 
 /** Every suite in this file drives `fetch` through a stub. */
 function stubFetch() {
@@ -246,6 +246,24 @@ describe("request", () => {
     expect(error).toBeInstanceOf(ApiError);
     expect((error as ApiError).code).toBe("upstream");
     expect((error as ApiError).status).toBe(0);
+  });
+});
+
+describe("getMe", () => {
+  stubFetch();
+
+  it("reads the wire shape of GET /api/me", async () => {
+    // Public like /api/config: an anonymous visitor gets 200 with authenticated false, never a 401,
+    // which is what lets the landing guard call it before anyone has credentials.
+    vi.mocked(fetch).mockResolvedValue(
+      new Response(JSON.stringify({ authenticated: false, siteAuthRequired: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const me = await getMe();
+    expect(me).toEqual({ authenticated: false, siteAuthRequired: true });
+    expect(fetch).toHaveBeenCalledWith("/api/me", expect.anything());
   });
 });
 

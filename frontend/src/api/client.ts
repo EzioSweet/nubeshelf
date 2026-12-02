@@ -5,7 +5,7 @@
  * there is no base URL to configure and no CORS. The dev server proxies `/api` to the backend.
  */
 
-import type { Config } from "../types";
+import type { Config, MeResponse } from "../types";
 
 /** A query value; `undefined`, `null` and `""` mean "leave the parameter out". */
 export type QueryValue = string | number | boolean | null | undefined;
@@ -171,4 +171,14 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
 /** `GET /api/config`: the site's public shape, and the input to the landing decision. */
 export function getConfig(): Promise<Config> {
   return request<Config>("/api/config");
+}
+
+/**
+ * `GET /api/me`: whether this browser holds a valid session, and whether one is needed.
+ *
+ * Public like `/api/config` — it answers 200 with `authenticated: false` rather than 401, so the
+ * landing guard can call it before anyone has credentials. The other half of the guard's input.
+ */
+export function getMe(): Promise<MeResponse> {
+  return request<MeResponse>("/api/me");
 }

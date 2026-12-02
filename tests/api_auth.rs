@@ -786,3 +786,154 @@ async fn settings_put_is_reflected_by_the_next_get() {
     assert_eq!(f.stored_settings().tenant, "consumers");
     assert_eq!(f.stored_settings().client_id, "client-id-456");
 }
+
+#[actix_web::test]
+async fn a_credential_change_leaves_no_stale_refresh_token_beside_the_new_credentials() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.seed_refresh_token();
+
+    let session = f.session();
+    let res = f
+        .put_settings(
+            Some(&session),
+            json!({ "clientId": "client-id-456", "redirectUri": "https://other.example/cb" }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+
+    // Whatever order the two writes happen in, the caller must never be left with one half applied:
+    // sled, the in-memory RwLock and the refresh token all have to agree afterwards.
+    let stored = f.stored_settings();
+    let memory = f.state.settings.read().await.clone();
+    assert_eq!(memory, stored);
+    assert_eq!(stored.client_id, "client-id-456");
+    assert_eq!(stored.redirect_uri, "https://other.example/cb");
+    assert_eq!(f.stored_refresh_token(), None);
+
+    // The token manager was told too, so the next authorization uses the new registration.
+    let start = f
+        .start(with_session(
+            behind_a_tls_proxy(test::TestRequest::get().uri(START)),
+            Some(&session),
+        ))
+        .await;
+    let url = start.authorize_url();
+    assert_eq!(query_param(&url, "client_id"), "client-id-456");
+    assert_eq!(
+        query_param(&url, "redirect_uri"),
+        "https://other.example/cb"
+    );
+
+    // A second credential change deletes an already-absent token; that is harmless and the instance
+    // still ends up consistent.
+    let res = f
+        .put_settings(Some(&session), json!({ "clientId": "client-id-789" }))
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(f.stored_settings().client_id, "client-id-789");
+    assert_eq!(f.state.settings.read().await.client_id, "client-id-789");
+    assert_eq!(f.stored_refresh_token(), None);
+}
+
+#[actix_web::test]
+async fn settings_put_with_an_unusable_redirect_uri_is_400() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    let before = f.stored_settings();
+
+    let session = f.session();
+    // Only an absolute https URL can ever come back from Microsoft's consent page; a relative path,
+    // a non-URL or a plain-http address would first break `/api/auth/start` and then the callback.
+    for bad in [
+        "not a url",
+        "/api/auth/callback",
+        "drive.example/cb",
+        "http://drive.example/cb",
+        "ftp://drive.example/cb",
+    ] {
+        let res = f
+            .put_settings(
+                Some(&session),
+                json!({ "redirectUri": bad, "siteTitle": "不应写入" }),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "redirectUri: {bad}");
+        assert_eq!(res.error_code(), "bad_request", "redirectUri: {bad}");
+        assert!(
+            res.json()["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("redirectUri"),
+            "message should name the field: {}",
+            res.text()
+        );
+        assert_eq!(f.stored_settings(), before, "redirectUri: {bad}");
+    }
+}
+
+#[actix_web::test]
+async fn settings_put_with_a_valid_https_redirect_uri_persists_it() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+
+    let session = f.session();
+    let res = f
+        .put_settings(
+            Some(&session),
+            json!({ "redirectUri": "https://contoso.example/cb?x=1" }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json()["redirectUri"], "https://contoso.example/cb?x=1");
+    assert_eq!(
+        f.stored_settings().redirect_uri,
+        "https://contoso.example/cb?x=1"
+    );
+}
+
+#[actix_web::test]
+async fn an_anonymous_put_is_accepted_only_before_the_first_client_id() {
+    let f = Fixture::new().await;
+
+    // Virgin install: no `clientId` yet, so the owner must be able to configure it without a session.
+    let first = f
+        .put_settings(
+            None,
+            json!({ "clientId": "first-id", "siteTitle": "初始站点" }),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK);
+    let stored = f.stored_settings();
+    assert_eq!(stored.client_id, "first-id");
+    assert_eq!(stored.site_title, "初始站点");
+
+    // Configured but passwordless: `session_ok` is true for everyone, so the setup gate is the only
+    // thing standing between an anonymous visitor and the Azure credentials *plus* a new password.
+    let second = f
+        .put_settings(
+            None,
+            json!({ "clientId": "hijacked", "sitePassword": "hijack-pw" }),
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::FORBIDDEN);
+    assert_eq!(second.error_code(), "unauthorized");
+
+    let stored = f.stored_settings();
+    assert_eq!(stored.client_id, "first-id");
+    assert_eq!(stored.site_password, "");
+    assert_eq!(f.state.settings.read().await.client_id, "first-id");
+}
+
+#[actix_web::test]
+async fn settings_put_succeeds_with_a_session_on_a_password_protected_instance() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+
+    let session = f.session();
+    let res = f
+        .put_settings(Some(&session), json!({ "siteTitle": "已登录" }))
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(f.stored_settings().site_title, "已登录");
+}

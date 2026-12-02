@@ -591,6 +591,27 @@ pub async fn get_settings(
     Ok(HttpResponse::Ok().json(SettingsView::new(&settings)))
 }
 
+/// An explicit callback address must be something Microsoft can actually send an authorization code
+/// back to: an absolute `https` URL with a host.
+///
+/// Without this an unusable `redirectUri` is stored verbatim and only surfaces much later — as a 500
+/// from `/api/auth/start` (when the address cannot become a `Location`), or as Microsoft rejecting
+/// the code exchange at the callback. An empty value is left to the caller: it means "derive the
+/// address from the request", which `redirect_uri` handles.
+fn validate_redirect_uri(value: &str) -> Result<(), ApiError> {
+    let parsed = url::Url::parse(value)
+        .map_err(|error| ApiError::bad_request(format!("redirectUri 不是合法地址：{error}")))?;
+    if parsed.scheme() != "https" {
+        return Err(ApiError::bad_request("redirectUri 必须是 https 地址"));
+    }
+    // Checked explicitly rather than trusting `url`'s normalization: a parsed URL with no host cannot
+    // become a callback Microsoft would accept.
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(ApiError::bad_request("redirectUri 缺少主机名"));
+    }
+    Ok(())
+}
+
 /// Every field is optional so a partial update never erases what it did not mention.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -629,8 +650,16 @@ pub async fn put_settings(
     state: web::Data<AppState>,
     body: web::Json<SettingsBody>,
 ) -> Result<HttpResponse, ApiError> {
+    // Two gates, because they catch different callers. `session_ok` answers 401 for an anonymous
+    // caller on a password-protected instance (the UI reacts to 401 with the password screen).
+    // On a *passwordless* instance it is true for everyone, so it cannot be the only gate: any
+    // visitor could rewrite the Azure credentials *and* set `sitePassword`, locking the owner out.
+    // The setup predicate closes exactly that: a virgin install, or a valid session cookie.
     if !session_ok(&req, &state) {
         return Err(ApiError::unauthorized("请先登录"));
+    }
+    if !setup_is_open(&req, &state) {
+        return Err(ApiError::forbidden("请先登录后再修改设置"));
     }
     let body = body.into_inner();
     // Only the two secrets treat an empty value as "keep"; every other field is taken literally, so
@@ -648,6 +677,14 @@ pub async fn put_settings(
         .is_some_and(|client_id| client_id.trim().is_empty())
     {
         return Err(ApiError::bad_request("Client ID 不能为空"));
+    }
+    // Validated here, before anything is written, so a rejected body leaves the store untouched.
+    if let Some(value) = body
+        .redirect_uri
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        validate_redirect_uri(value)?;
     }
 
     let current = settings_snapshot(&state).await;
@@ -689,15 +726,24 @@ pub async fn put_settings(
         || settings.client_secret != current.client_secret
         || settings.redirect_uri != current.redirect_uri;
 
-    settings
-        .save(&state.store)
-        .map_err(|error| ApiError::internal(format!("保存设置失败：{error}")))?;
+    // Ordering is the whole consistency story here, because sled offers no transaction across these
+    // keys. The refresh token is dropped *first*: deleting a token twice is harmless, and an orphaned
+    // delete with unchanged settings is benign (the user merely authorizes again). If that delete
+    // fails, nothing else has been written, so the store still matches `state.settings`. A failure of
+    // `save` after it leaves the token gone but the settings unchanged — also consistent, since the
+    // in-memory state and the token are both still the old ones' counterpart. What can never happen
+    // is the reverse order's outcome: new credentials stored while the old registration's token
+    // survives.
     if credentials_changed {
         state
             .store
             .del(REFRESH_TOKEN_KEY)
             .map_err(|error| ApiError::internal(format!("清除授权状态失败：{error}")))?;
     }
+    settings
+        .save(&state.store)
+        .map_err(|error| ApiError::internal(format!("保存设置失败：{error}")))?;
+    // Reached only when sled accepted the new settings, so the two views are updated together.
     *state.settings.write().await = settings.clone();
     state.tokens.update_settings(&settings);
 
@@ -1146,9 +1192,36 @@ pub async fn thumb_url(
 
 #[cfg(test)]
 mod tests {
-    use super::constant_time_eq;
+    use super::{constant_time_eq, validate_redirect_uri};
 
     const SECRET: &[u8] = b"session-secret";
+
+    #[test]
+    fn redirect_uri_validation_accepts_only_absolute_https_urls() {
+        for good in [
+            "https://drive.example/api/auth/callback",
+            "https://drive.example:8443/cb?x=1#frag",
+        ] {
+            assert!(validate_redirect_uri(good).is_ok(), "should accept {good}");
+        }
+        // Every case below would otherwise be stored and only break at `/api/auth/start` or at the
+        // callback, after the user has already been sent to Microsoft.
+        //
+        // Note the deliberately absent cases: `https:drive.example/cb` and `https:///cb` are *not*
+        // rejected, because `url` normalizes them to a real `https://host/…` address, which works.
+        for bad in [
+            "",
+            "not a url",
+            "/api/auth/callback",
+            "drive.example/cb",
+            "http://drive.example/cb",
+            "ftp://drive.example/cb",
+            "javascript:alert(1)",
+            "https://drive example/cb",
+        ] {
+            assert!(validate_redirect_uri(bad).is_err(), "should reject {bad:?}");
+        }
+    }
 
     #[test]
     fn constant_time_eq_matches_only_equal_secrets() {

@@ -1,6 +1,7 @@
-import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Match, Show, Switch, type JSX } from "solid-js";
 
 import { AudioBar } from "./AudioBar";
+import { LOADING, isFailed, isLoading, loadChunk, readyValue, type Chunk } from "./chunk";
 import { ImageLightbox } from "./ImageLightbox";
 import { PdfPreview } from "./PdfPreview";
 import { TextPreview } from "./TextPreview";
@@ -10,6 +11,9 @@ import { displayName } from "../../lib/path";
 import type { Item } from "../../types";
 import type { VideoPlayerProps } from "./VideoPlayer";
 import styles from "./ViewerOverlay.module.scss";
+
+/** The component the deferred module exports — the only thing this shell needs from it. */
+type VideoPlayerComponent = (props: VideoPlayerProps) => JSX.Element;
 
 /**
  * The video player, fetched only when a video is actually opened.
@@ -23,20 +27,39 @@ import styles from "./ViewerOverlay.module.scss";
  * component in when the read happens inside a transition, and an overlay opened by a click is not one,
  * so the stock form rendered an empty stage in a real browser. A signal is the same idea with nothing
  * implicit about it — the module arrives, the signal changes, the player mounts.
+ *
+ * The signal holds a `Chunk`, i.e. all three of an import's outcomes, because *failed* is a state the
+ * stage has to be able to show. A dynamic import rejects for ordinary reasons — a redeploy changes the
+ * hashed filenames, so a tab opened before it 404s on the chunk it was told to fetch; a connection
+ * drops; a CDN is blocked. A `void import(…).then(set)` would swallow that as an unhandled rejection
+ * and leave 播放器加载中… on screen with no way out but a reload, which reads as a hung app rather than a
+ * missing file. `loadChunk` turns the rejection into `FAILED`, and the copy below says what happened.
  */
 function DeferredVideoPlayer(props: VideoPlayerProps): JSX.Element {
-  const [player, setPlayer] = createSignal<((props: VideoPlayerProps) => JSX.Element) | null>(null);
+  const [chunk, setChunk] = createSignal<Chunk<VideoPlayerComponent>>(LOADING);
 
   onMount(() => {
-    void import("./VideoPlayer").then((module) => {
-      setPlayer(() => module.VideoPlayer);
-    });
+    // The literal `import()` stays here — that is what the bundler looks for to split a chunk; the
+    // helper only decides what its outcome means. It cannot reject, so nothing needs a `.catch`.
+    void loadChunk(async () => (await import("./VideoPlayer")).VideoPlayer).then(setChunk);
   });
 
+  // A `Switch`, because the three states are exclusive: a spinner and a failure notice must never both
+  // be on screen, and `FAILED` must not read as "still waiting".
   return (
-    <Show when={player()} keyed fallback={<p class={styles.note}>播放器加载中…</p>}>
-      {(Player) => <Player path={props.path} />}
-    </Show>
+    <Switch>
+      <Match when={readyValue(chunk())} keyed>
+        {(Player) => <Player path={props.path} />}
+      </Match>
+      <Match when={isFailed(chunk())}>
+        <p class={styles.error} role="alert">
+          视频无法播放。播放器组件加载失败，请刷新页面重试。
+        </p>
+      </Match>
+      <Match when={isLoading(chunk())}>
+        <p class={styles.note}>播放器加载中…</p>
+      </Match>
+    </Switch>
   );
 }
 

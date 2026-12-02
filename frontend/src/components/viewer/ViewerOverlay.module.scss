@@ -73,6 +73,21 @@
   font-size: 0.9rem;
 }
 
+/*
+ * The line the stage shows when the video player's chunk never arrived. Same shape as the other
+ * viewers' `.error` (each module owns its own, so the async player styles stay in the player's chunk):
+ * a refusal, in the danger tokens, not a spinner that lies.
+ */
+.error {
+  margin: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 0.9rem;
+}
+
 .close {
   flex: none;
   margin-left: auto;

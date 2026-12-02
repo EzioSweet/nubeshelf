@@ -15,6 +15,11 @@
  * - it can only ever reach a player this app mounted, never some other xgplayer on the page, and never
  *   a rule the library needs for its own structure.
  *
+ * The one thing the anchor does *not* buy: a class the library puts on a **descendant** must still be
+ * named as a descendant. `.player:global(.xgplayer-error)` asks the container itself to be the error
+ * panel, which it never is — see the error block below, and the progress block for the rules that have
+ * to name an intermediate element to beat the library's own dark-mode block on specificity.
+ *
  * Three colours cannot be set from CSS at all: xgplayer writes the progress bar's track, played and
  * cached colours as **inline** styles from the `commonStyle` option (see `VideoPlayer.tsx`), and an
  * inline style beats any selector. Those three are token values passed there; everything else is here.
@@ -102,38 +107,64 @@
 /*
  * The scrub handle. The library paints it red with a red glow, which is the loudest thing on screen;
  * `:before` is the white dot inside it.
+ *
+ * The `.xgplayer-progress` segment is not decoration — it is what makes these two rules win. xgplayer
+ * ships its own `@media (prefers-color-scheme: dark)` block containing
+ * `.xgplayer .xgplayer-progress .xgplayer-progress-btn` (and its `:before`), which is specificity
+ * (0,3,0)/(0,3,1) and sits *after* this stylesheet. Anchored only on `.xgplayer`, our rule ties it and
+ * loses on order, so on any machine whose OS prefers dark — or whose OS prefers dark while the visitor
+ * picked this site's light theme — the handle reverted to stock red with a white dot. Naming the
+ * progress element the handle really is a child of (`<xg-progress class="xgplayer-progress"><xg-outer
+ * class="xgplayer-progress-outer"><xg-progress-btn class="xgplayer-progress-btn">`) takes these to
+ * (0,4,0)/(0,4,1) and the tie is gone.
  */
-.player:global(.xgplayer .xgplayer-progress-btn) {
+.player:global(.xgplayer .xgplayer-progress .xgplayer-progress-btn) {
   border: 0;
   background: var(--accent);
   box-shadow: none;
 }
 
-.player:global(.xgplayer .xgplayer-progress-btn.active) {
+.player:global(.xgplayer .xgplayer-progress .xgplayer-progress-btn.active) {
   border: 0;
   box-shadow: 0 0 0 4px var(--accent-soft);
 }
 
-.player:global(.xgplayer .xgplayer-progress-btn:before) {
+.player:global(.xgplayer .xgplayer-progress .xgplayer-progress-btn:before) {
   background: var(--accent-contrast);
 }
 
-/* The buffered band and the unfilled track, from the tokens rather than the library's white-on-alpha. */
-.player:global(.xgplayer .xgplayer-progress-cache) {
+/*
+ * The buffered band and the unfilled track, from the tokens rather than the library's white-on-alpha.
+ * Same story as the handle: the library's dark-mode block restates both as
+ * `.xgplayer .xgplayer-progress .xgplayer-progress-{inner,cache}`, so the segment is required here too
+ * or the tie goes to the sheet that came later. (Both elements also carry an inline colour from
+ * `commonStyle`, which is what actually paints them; these rules are the fallback for whatever the
+ * inline styles do not cover, and they must not silently lose to a dark OS.)
+ */
+.player:global(.xgplayer .xgplayer-progress .xgplayer-progress-cache) {
   background: var(--surface-hover);
 }
 
-.player:global(.xgplayer .xgplayer-progress-inner) {
+.player:global(.xgplayer .xgplayer-progress .xgplayer-progress-inner) {
   background: var(--track);
 }
 
-/* The error panel the library shows for an undecodable file. */
-.player:global(.xgplayer-error) {
+/*
+ * The error panel the library shows for an undecodable file.
+ *
+ * Anchored one level *down* from the container, not on it: xgplayer renders the panel as
+ * `<xg-error class="xgplayer-error">`, a **child** of the root, and shows it with its own
+ * `.xgplayer-is-error .xgplayer-error` — the descendant form. Written as `.player:global(.xgplayer-error)`
+ * this compiles to the compound `.player-HASH.xgplayer-error`, which asks one element to carry both the
+ * hashed container class and `.xgplayer-error`. Nothing ever does, so the rule matched no element at all
+ * and the panel kept the library's stock `background: #000; color: #fff` and its `#fa1f41` refresh link.
+ */
+.player:global(.xgplayer .xgplayer-error) {
   background: var(--surface);
   color: var(--text);
 }
 
-.player:global(.xgplayer-error .xgplayer-error-refresh) {
+.player:global(.xgplayer .xgplayer-error .xgplayer-error-refresh) {
   color: var(--accent);
 }
 

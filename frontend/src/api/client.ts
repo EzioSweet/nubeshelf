@@ -132,6 +132,33 @@ function isErrorEnvelope(body: unknown): body is { error: { code?: unknown; mess
 }
 
 /**
+ * The transport half of every call: fetch it, and turn *any* failure into an `ApiError`.
+ *
+ * This is the single place a request is issued, on purpose. A cookie policy, a timeout, a global
+ * header, a retry — the things a transport grows over time — have exactly one home, so no endpoint can
+ * be left behind with different behaviour. Both `request` (JSON) and `requestText` (a body that is not
+ * JSON) read their answer through here, and a caller therefore never has to learn a second failure
+ * shape: a transport failure is `upstream` with the same Chinese message, and a non-2xx answer is the
+ * backend's own envelope whatever the body's final form turns out to be.
+ *
+ * The response returned here is `ok`; reading its body is the caller's business, because that is the
+ * one part where the endpoints genuinely differ.
+ */
+async function send(path: string, init?: RequestInit): Promise<Response> {
+  let response: Response;
+  try {
+    response = await fetch(path, { credentials: "same-origin", ...init });
+  } catch (cause) {
+    throw new ApiError("upstream", `网络请求失败：${describe(cause)}`, 0);
+  }
+
+  if (!response.ok) {
+    throw await toApiError(response);
+  }
+  return response;
+}
+
+/**
  * Issues a request and parses the JSON body.
  *
  * Sends `credentials: "same-origin"` so the session cookie rides along on every call, and throws an
@@ -144,16 +171,8 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers.set("content-type", "application/json");
   }
 
-  let response: Response;
-  try {
-    response = await fetch(path, { credentials: "same-origin", ...init, headers });
-  } catch (cause) {
-    throw new ApiError("upstream", `网络请求失败：${describe(cause)}`, 0);
-  }
+  const response = await send(path, { ...init, headers });
 
-  if (!response.ok) {
-    throw await toApiError(response);
-  }
   if (response.status === 204) {
     return null as T;
   }
@@ -172,20 +191,12 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
  * Issues a request and returns the body as **text**.
  *
  * The sibling of `request` for an endpoint whose answer is not JSON — today that is `/api/raw`, which
- * sends the file's bytes as `text/plain`. Same cookie, same error envelope: a 413 or a `locked` 403
- * has to arrive as the same `ApiError` a JSON call would produce, or the caller would have to learn a
- * second failure shape for one endpoint.
+ * sends the file's bytes as `text/plain`. It shares `send` with `request` rather than copying it, so
+ * the cookie policy and the error envelope are literally the same code: a 413 or a `locked` 403 cannot
+ * drift into a second failure shape for one endpoint.
  */
 export async function requestText(path: string, init?: RequestInit): Promise<string> {
-  let response: Response;
-  try {
-    response = await fetch(path, { credentials: "same-origin", ...init });
-  } catch (cause) {
-    throw new ApiError("upstream", `网络请求失败：${describe(cause)}`, 0);
-  }
-  if (!response.ok) {
-    throw await toApiError(response);
-  }
+  const response = await send(path, init);
   return response.text();
 }
 

@@ -12,7 +12,11 @@ export interface FileListProps {
   onOpen: (item: Item) => void;
 }
 
-/** The list layout's column labels. The template lives in the stylesheet and must match `.row`. */
+/**
+ * The list layout's column labels, one per column of `$row-columns` in `styles/listing` — the icon
+ * column comes first and has no label. The template itself is shared with `.row`, so the two cannot
+ * drift apart and misalign the header against every row.
+ */
 const HEADINGS: Array<{ label: string; right: boolean }> = [
   { label: "名称", right: false },
   { label: "类型", right: false },

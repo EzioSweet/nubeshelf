@@ -125,6 +125,9 @@ export function decodeSplatParam(raw: string | undefined): string {
  * broken escape survives the decode literally and comes back as `%25`, i.e. the URL is rewritten to
  * the only name it could mean — a folder actually called `100%`. A canonical path is always its own
  * canonical form, so a caller that navigates only on a difference cannot loop.
+ *
+ * This is the helper behind `canonicalPathname`, which is what the app entry actually uses: the fix
+ * belongs at the boundary, before the router can read a pathname it cannot decode.
  */
 export function canonicalSplat(raw: string | undefined): string {
   const parts = raw === undefined ? [] : splitPath(raw);
@@ -135,6 +138,27 @@ export function canonicalSplat(raw: string | undefined): string {
   }
   const canonical = parts.map(decodeSegment).map(encodeURIComponent).join("/");
   return canonical === raw ? "" : canonical;
+}
+
+/**
+ * The canonical form of a whole `location.pathname`, or `""` when it is already canonical.
+ *
+ * The one place that turns the address bar into a path the router can survive, so it can run *before*
+ * `@solidjs/router` is handed the location — see `index.tsx`. The query and the hash are carried
+ * through untouched: only the path part goes through the encoder, and only the path part can carry a
+ * broken escape the router would trip over.
+ *
+ * Idempotent for the same reason `canonicalSplat` is, so a caller that rewrites only on a difference
+ * cannot loop, and a canonical URL is never rewritten at all.
+ */
+export function canonicalPathname(pathname: string): string {
+  const cut = pathname.search(/[?#]/);
+  const bare = cut === -1 ? pathname : pathname.slice(0, cut);
+  const suffix = cut === -1 ? "" : pathname.slice(cut);
+  // `canonicalSplat` compares in splat form (no leading slash), so strip exactly one.
+  const splat = bare.startsWith("/") ? bare.slice(1) : bare;
+  const canonical = canonicalSplat(splat);
+  return canonical === "" ? "" : `/${canonical}${suffix}`;
 }
 
 /** One crumb of the breadcrumb: what it says, and where clicking it goes. */

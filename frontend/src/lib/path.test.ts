@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   breadcrumbSegments,
+  canonicalPathname,
   canonicalSplat,
   childPath,
   decodeSplatParam,
@@ -254,6 +255,50 @@ describe("canonicalSplat", () => {
     for (const raw of ["100%", "a%2Fb", "%E7%9B%B8%E5%86%8C/x", "My%2520Photos", "a%20b"]) {
       const canonical = canonicalSplat(raw);
       expect(decodeSplatParam(canonical === "" ? raw : canonical), raw).toBe(decodeSplatParam(raw));
+    }
+  });
+});
+
+describe("canonicalPathname", () => {
+  it("leaves a canonical pathname alone, so the boundary rewrites nothing", () => {
+    // The normal case, and the reason the rewrite cannot loop or fight the landing guard: the entry
+    // point only touches the address bar when it has somewhere to move it.
+    for (const pathname of ["/", "", "/a", "/a/b", "/%E7%9B%B8%E5%86%8C/2024", "/setup", "/login?next=/x"]) {
+      expect(canonicalPathname(pathname), pathname).toBe("");
+    }
+  });
+
+  it("repairs the pathname a hand-typed address produces", () => {
+    // This is the case the router cannot read: a bare `%` makes its `<A>` active-state memo throw.
+    expect(canonicalPathname("/100%")).toBe("/100%25");
+    expect(canonicalPathname("/a/%")).toBe("/a/%25");
+    expect(canonicalPathname("/a%2Fb")).toBe("/a%252Fb");
+  });
+
+  it("carries the query and the hash through untouched", () => {
+    // Only the path part goes to the server, and only the path part can carry a broken escape; the
+    // rest belongs to whoever put it there (a fragment, a preview query) and must survive the rewrite.
+    expect(canonicalPathname("/100%?x=1")).toBe("/100%25?x=1");
+    expect(canonicalPathname("/100%#top")).toBe("/100%25#top");
+    expect(canonicalPathname("/100%?x=1#top")).toBe("/100%25?x=1#top");
+  });
+
+  it("is idempotent: rewriting a rewritten pathname changes nothing", () => {
+    // The caller rewrites only on a difference, so a second rewrite would be a replaceState loop.
+    for (const pathname of ["/100%", "/a%2Fb", "/%e7%9b%b8", "/a//b", "/相册/x"]) {
+      const once = canonicalPathname(pathname);
+      expect(canonicalPathname(once === "" ? pathname : once), pathname).toBe("");
+    }
+  });
+
+  it("agrees with decodeSplatParam about which directory the pathname means", () => {
+    // The rewrite is a spelling fix only: the same URL must still list the same folder.
+    for (const pathname of ["/100%", "/a%2Fb", "/%E7%9B%B8%E5%86%8C/x", "/My%2520Photos", "/a%20b"]) {
+      const canonical = canonicalPathname(pathname);
+      const after = canonical === "" ? pathname : canonical;
+      expect(decodeSplatParam(after.slice(1).split(/[?#]/, 1)[0]), pathname).toBe(
+        decodeSplatParam(pathname.slice(1).split(/[?#]/, 1)[0]),
+      );
     }
   });
 });

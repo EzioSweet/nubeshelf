@@ -43,6 +43,12 @@ export interface UnlockPayload {
  * that carries no `.password`. A wrong password is 403 `unauthorized`, a path with no lock ancestor
  * is 404 `not_found`, and a broken `.password` is 502 — all of them `ApiError`s with the backend's
  * own Chinese message.
+ *
+ * CROSS-LAYER: callers pass the path the store holds, which is the *display* spelling (`/MyPhotos` for
+ * a server echo of `/myphotos`) — see the note in `stores/browser.ts`. This is correct only because the
+ * backend runs `normalize_path` on the body (`src/web/api.rs`), which lowercases + NFC-folds it back to
+ * the directory the server itself named. A new caller that sends a display path somewhere else must
+ * check that endpoint normalises too.
  */
 export function postUnlock(path: string, password: string): Promise<{ path: string }> {
   const payload: UnlockPayload = { path: normalizeDrivePath(path), password };

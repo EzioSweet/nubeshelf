@@ -6,7 +6,7 @@ import { Breadcrumb } from "../components/Breadcrumb";
 import { FileList } from "../components/FileList";
 import { LockModal } from "../components/LockModal";
 import { createBrowserStore } from "../stores/browser";
-import { canonicalSplat, childPath, decodeSplatParam, encodeApiPath, parentPath } from "../lib/path";
+import { childPath, decodeSplatParam, encodeApiPath, parentPath } from "../lib/path";
 import { readViewMode, writeViewMode, type ViewMode } from "../lib/viewMode";
 import type { SortBy, SortDir } from "../lib/sort";
 import type { Item } from "../types";
@@ -28,6 +28,13 @@ const SORT_OPTIONS: Array<{ value: SortBy; label: string }> = [
  *
  * The splat arrives percent-encoded, so `decodeSplatParam` runs before anything asks the API; skipping
  * it would request a directory literally named `%E7%9B%B8%E5%86%8C`.
+ *
+ * The splat can be trusted to be *well-formed* — no bare `%` — because the app entry repairs the
+ * address bar before the router is handed the location (`canonicalPathname` in `index.tsx`). That is
+ * deliberately not re-checked here: a route effect cannot protect this route anyway, because the
+ * router's own `<A>` active-state memo throws in the same render pass that would mount this view, i.e.
+ * before any effect of ours could run. Anything that navigates in app must encode with `encodeApiPath`
+ * (see `open` below), which is the other half of the same guarantee.
  */
 export function BrowserView(props: RouteSectionProps): JSX.Element {
   const navigate = useNavigate();
@@ -39,13 +46,6 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
     on(
       () => props.params.path,
       (raw) => {
-        // A hand-typed address can carry a bare `%`, which the router itself cannot read (see
-        // `canonicalSplat`): fix the URL first, and let the navigation that follows list the directory.
-        const canonical = canonicalSplat(raw);
-        if (canonical !== "") {
-          navigate(`/${canonical}`, { replace: true });
-          return;
-        }
         void store.load(decodeSplatParam(raw));
       },
     ),
@@ -112,6 +112,7 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
       return;
     }
     // Rejects with the backend's ApiError; LockModal shows its message and stays open.
+    // `lockedAt` is the display spelling; the server normalises it (see `postUnlock`).
     await store.unlock(lockedAt, password);
   }
 

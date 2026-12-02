@@ -79,6 +79,10 @@ export function listState(
     path: normalizeDrivePath(requested),
     items: sortItems(response.items, by, dir),
     truncated: response.truncated,
+    // CROSS-LAYER: this is the *display* spelling (`/MyPhotos` for a server echo of `/myphotos`), and
+    // it is what the view posts back to `/api/unlock`. Safe only because the backend re-normalises —
+    // `normalize_path` in `src/web/api.rs` lowercases + NFC-folds it back to the path it came from.
+    // Anywhere else a display path is sent, check that endpoint normalises too (restated in api/browser).
     lockedAt: response.locked && response.lockedAt !== null ? spellLike(requested, response.lockedAt) : null,
   };
 }

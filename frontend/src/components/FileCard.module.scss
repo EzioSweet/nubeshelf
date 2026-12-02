@@ -1,7 +1,11 @@
 /* One directory entry, in both layouts. Tokens only — see styles/theme.scss.
  *
  * The two layouts share the button reset and the icon; everything else is separate, because a tile
- * stacks and a row aligns columns. */
+ * stacks and a row aligns columns.
+ *
+ * The list row's geometry comes from styles/listing, which FileList's header uses too — see there. */
+
+@use "../styles/listing" as *;
 
 .tile,
 .row {
@@ -56,15 +60,14 @@
   text-overflow: ellipsis;
 }
 
-/* --- list row ---
- * The column template is repeated by FileList's header so the labels line up with the values. */
+/* --- list row --- */
 
 .row {
   display: grid;
-  grid-template-columns: 1.5rem minmax(0, 1fr) 4rem 6rem 10rem;
+  grid-template-columns: $row-columns;
   align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-2) var(--space-3);
+  gap: $row-gap;
+  padding: $row-padding;
   border-radius: var(--radius-sm);
 }
 

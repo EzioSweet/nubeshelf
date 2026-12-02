@@ -1,0 +1,26 @@
+{
+  "name": "one-go-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "rsbuild dev",
+    "build": "rsbuild build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@solidjs/router": "^0.16.3",
+    "solid-js": "^1.9.20"
+  },
+  "devDependencies": {
+    "@rsbuild/core": "^2.3.7",
+    "@rsbuild/plugin-babel": "^1.2.1",
+    "@rsbuild/plugin-sass": "^2.1.0",
+    "@rsbuild/plugin-solid": "^1.2.2",
+    "@types/node": "^24.10.1",
+    "sass": "^1.108.2",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

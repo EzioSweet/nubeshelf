@@ -1,0 +1,154 @@
+/**
+ * The only place the frontend talks HTTP.
+ *
+ * Everything is same-origin: the SPA is served by the same binary that answers these calls, so
+ * there is no base URL to configure and no CORS. The dev server proxies `/api` to the backend.
+ */
+
+import type { Config } from "../types";
+
+/** A query value; `undefined`, `null` and `""` mean "leave the parameter out". */
+export type QueryValue = string | number | boolean | null | undefined;
+
+/**
+ * Builds a same-origin API URL with an encoded query.
+ *
+ * `URLSearchParams` percent-encodes `#`, `%`, `+` and non-ASCII, and writes a space as `+` — which
+ * is what the backend's query decoder expects, so a name like `相册/100% #1.mp4` survives the trip.
+ */
+export function apiUrl(path: string, params?: Record<string, QueryValue>): string {
+  if (!params) {
+    return path;
+  }
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === "") {
+      continue;
+    }
+    query.set(key, String(value));
+  }
+  const search = query.toString();
+  return search === "" ? path : `${path}?${search}`;
+}
+
+/**
+ * An API failure, carrying what the UI needs to react: the backend's `code`, its human-readable
+ * `message`, and the HTTP `status`.
+ *
+ * `code` is the stable field — a 401 and a 403 both mean "not allowed" and share the code
+ * `unauthorized`, while a locked directory is a 403 whose code is `locked`. Branch on `code`.
+ */
+export class ApiError extends Error {
+  readonly code: string;
+  readonly status: number;
+
+  constructor(code: string, message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+/** The codes the backend can emit, and the fallback for a status it never sends itself. */
+const CODE_BY_STATUS: Record<number, string> = {
+  400: "bad_request",
+  401: "unauthorized",
+  403: "unauthorized",
+  404: "not_found",
+  413: "too_large",
+  500: "internal",
+  502: "upstream",
+  503: "upstream",
+};
+
+function codeForStatus(status: number): string {
+  const known = CODE_BY_STATUS[status];
+  if (known) {
+    return known;
+  }
+  return status >= 400 && status < 500 ? "bad_request" : "internal";
+}
+
+function describe(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+/**
+ * Reads an error response into an `ApiError`, whatever the body happens to contain.
+ *
+ * A proxy in front of the app can answer with an HTML error page, an empty body, or JSON of some
+ * other shape; none of those may escape as a parse error, because every caller would then have to
+ * guard against a failure that is not an `ApiError`.
+ */
+async function toApiError(response: Response): Promise<ApiError> {
+  const status = response.status;
+  let code = codeForStatus(status);
+  let message = `请求失败（${status}）`;
+  try {
+    const body: unknown = await response.json();
+    if (isErrorEnvelope(body)) {
+      const error = body.error;
+      if (typeof error.code === "string" && error.code !== "") {
+        code = error.code;
+      }
+      if (typeof error.message === "string" && error.message !== "") {
+        message = error.message;
+      }
+    }
+  } catch {
+    // Not JSON — keep the status-derived code and the generic message.
+  }
+  return new ApiError(code, message, status);
+}
+
+function isErrorEnvelope(body: unknown): body is { error: { code?: unknown; message?: unknown } } {
+  return (
+    typeof body === "object" &&
+    body !== null &&
+    typeof (body as { error?: unknown }).error === "object" &&
+    (body as { error: unknown }).error !== null
+  );
+}
+
+/**
+ * Issues a request and parses the JSON body.
+ *
+ * Sends `credentials: "same-origin"` so the session cookie rides along on every call, and throws an
+ * `ApiError` for any non-2xx answer (401 included) or a transport failure. A 204 — or any empty
+ * body — resolves to `null`.
+ */
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body !== undefined && !headers.has("content-type")) {
+    headers.set("content-type", "application/json");
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(path, { credentials: "same-origin", ...init, headers });
+  } catch (cause) {
+    throw new ApiError("upstream", `网络请求失败：${describe(cause)}`, 0);
+  }
+
+  if (!response.ok) {
+    throw await toApiError(response);
+  }
+  if (response.status === 204) {
+    return null as T;
+  }
+  const text = await response.text();
+  if (text === "") {
+    return null as T;
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch (cause) {
+    throw new ApiError("internal", `响应解析失败：${describe(cause)}`, response.status);
+  }
+}
+
+/** `GET /api/config`: the site's public shape, and the input to the landing decision. */
+export function getConfig(): Promise<Config> {
+  return request<Config>("/api/config");
+}

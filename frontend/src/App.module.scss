@@ -1,0 +1,44 @@
+/* Skeleton layout only: every value comes from the tokens in styles/theme.scss, which index.tsx
+   loads once for the whole app. Component styles never @use the theme file — that would re-emit the
+   token blocks into every module's CSS. */
+
+.shell {
+  display: flex;
+  min-height: 100vh;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+}
+
+.topbar {
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--hairline);
+  background: var(--surface);
+  font-weight: 600;
+}
+
+.placeholder {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-2);
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-6);
+}
+
+.route {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow);
+  font-family: var(--font-mono);
+}
+
+.hint {
+  margin: 0;
+  color: var(--muted);
+}

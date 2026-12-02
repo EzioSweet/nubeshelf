@@ -8,6 +8,7 @@ import { LockModal } from "../components/LockModal";
 import { ViewerOverlay } from "../components/viewer/ViewerOverlay";
 import { itemPath, PREVIEW_PARAM, previewPath } from "../components/viewer/preview";
 import { createBrowserStore } from "../stores/browser";
+import { usePanels } from "../stores/panel";
 import { childPath, decodeSplatParam, encodeApiPath, parentPath } from "../lib/path";
 import { readViewMode, writeViewMode, type ViewMode } from "../lib/viewMode";
 import type { SortBy, SortDir } from "../lib/sort";
@@ -42,6 +43,7 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const store = createBrowserStore();
+  const panels = usePanels();
   const [mode, setMode] = createSignal<ViewMode>(readViewMode(localStorage));
   const [sort, setSort] = createSignal<{ by: SortBy; dir: SortDir }>({ by: "name", dir: "asc" });
 
@@ -53,6 +55,38 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
       },
     ),
   );
+
+  /**
+   * The navigation a navbar panel asked for, applied here because this is the only component that owns
+   * the router and a listing (`stores/panel.ts` explains the handoff).
+   *
+   * Directory and preview are written as **one** navigation rather than a `navigate` followed by a
+   * `setSearchParams`: the query setter merges into the location it can see right now, so a second call
+   * would put `?preview=` on the directory the visitor was leaving. Building the whole URL means one
+   * history entry, which is also what the back button should do — land back on the folder the panel was
+   * opened from, not halfway into it.
+   *
+   * The preview is written into the same URL rather than checked first: `previewToShow` already refuses to
+   * paint an overlay while the directory it sits on is locked or gated, so a snapshot that points into a
+   * locked subtree lands on the folder, answers the lock there, and the preview comes back on its own once
+   * the listing can read it — which is the same behaviour a hand-typed `?preview=` already has.
+   *
+   * `consume` runs before the navigation, not after: the effect re-runs the moment `pending` changes, and
+   * clearing it first is what guarantees one click means one navigation however the router batches.
+   */
+  createEffect(() => {
+    const target = panels.pending();
+    if (target === null) {
+      return;
+    }
+    panels.consume();
+    const dir = encodeApiPath(target.dir);
+    if (target.preview === null) {
+      navigate(dir);
+      return;
+    }
+    navigate(`${dir}?${new URLSearchParams({ [PREVIEW_PARAM]: target.preview }).toString()}`);
+  });
 
   function chooseMode(next: ViewMode): void {
     setMode(next);

@@ -88,9 +88,22 @@
   font-size: 0.9rem;
 }
 
+/*
+ * The right-hand group of the header: the watched label, the heart and 关闭.
+ *
+ * The auto margin lives here rather than on `.close` so the three travel together — a heart pushed to the
+ * left of the caption would read as part of it.
+ */
+.actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
 .close {
   flex: none;
-  margin-left: auto;
   padding: var(--space-1) var(--space-3);
   border: 1px solid var(--border);
   border-radius: var(--radius);

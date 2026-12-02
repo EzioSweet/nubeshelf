@@ -39,6 +39,56 @@
   text-overflow: ellipsis;
 }
 
+/*
+ * The 收藏 / 最近访问 entries.
+ *
+ * A nav between the brand and the theme toggle rather than after it: the two entries belong with the
+ * site's name (they are about the visitor's own stuff on this drive), and putting them last would push
+ * the theme control to the middle of the bar on a wide screen.
+ */
+.navGroup {
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.nav,
+.navActive {
+  flex: none;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 0.85rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.nav:hover,
+.navActive:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.nav:focus-visible,
+.navActive:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* The open panel's own entry, marked the way the browser view marks its active layout control. */
+.navActive {
+  border-color: var(--border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
 /* The one-line status the root shows while `/api/config` is in flight, or when it failed. */
 .notice {
   margin: 0;

@@ -75,6 +75,40 @@ export function formatClock(seconds: number | null): string {
   return hours === 0 ? `${minutes}:${pad(secs)}` : `${hours}:${pad(minutes)}:${pad(secs)}`;
 }
 
+/**
+ * An epoch-milliseconds timestamp as a Chinese relative label.
+ *
+ * The state panels (收藏, 最近访问) store `addedAt`/`openedAt` as millisecond numbers, not ISO strings,
+ * so `formatDate` cannot read them. Relative is also what these two lists mean: nobody scanning 最近访问
+ * wants 2024-06-01 12:33, they want "just now" versus "three days ago".
+ *
+ * `now` is a parameter rather than `Date.now()` so the boundaries are testable — and so a caller that
+ * renders a whole list cannot have each row compute a slightly different "now".
+ *
+ * Past a week the relative shape stops meaning anything ("80 days ago" is not information), so the
+ * label falls back to the date. A future timestamp — a clock skew between this browser and the server,
+ * which wrote the number — reads as 刚刚 rather than "-3分钟前".
+ */
+export function formatAgo(epochMs: number, now: number): string {
+  if (!Number.isFinite(epochMs) || !Number.isFinite(now)) {
+    return "";
+  }
+  const seconds = Math.max(0, Math.floor((now - epochMs) / 1000));
+  if (seconds < 60) {
+    return "刚刚";
+  }
+  if (seconds < 3600) {
+    return `${Math.floor(seconds / 60)} 分钟前`;
+  }
+  if (seconds < 86_400) {
+    return `${Math.floor(seconds / 3600)} 小时前`;
+  }
+  if (seconds < 604_800) {
+    return `${Math.floor(seconds / 86_400)} 天前`;
+  }
+  return formatDate(new Date(epochMs).toISOString());
+}
+
 /** The icon per kind. Emoji, because `lucide-solid` is not installed yet and no dependency is added. */
 const ICONS: Record<ItemKind, string> = {
   folder: "📁",
@@ -95,6 +129,18 @@ const LABELS: Record<ItemKind, string> = {
 
 export function kindIcon(kind: ItemKind): string {
   return ICONS[kind];
+}
+
+/**
+ * The icon for a kind that may not be one of the five the listing uses.
+ *
+ * `Favorite.kind` and `Recent.kind` are free strings on the wire — the backend stores what it is sent
+ * (`ItemBody` in `src/web/api.rs`) — so a row saved by an older build, or by anything that is not this
+ * frontend, can name a kind the drive never produces. An unknown kind gets the document icon rather than
+ * an empty cell, which is the same shape as the file it probably is.
+ */
+export function kindIconFor(kind: string): string {
+  return ICONS[kind as ItemKind] ?? ICONS.file;
 }
 
 export function kindLabel(kind: ItemKind): string {

@@ -1,0 +1,154 @@
+/**
+ * Which of the two navbar panels is open, and where a panel click sends the visitor (spec §6.8).
+ *
+ * One slot for the panels, not two booleans, because 收藏 and 最近访问 are the same shape in the same
+ * corner of the screen: opening one while the other is open is a *switch*, never a stack. A
+ * `PanelKind | null` makes the impossible state unrepresentable, which is also what makes the navbar
+ * buttons behave — each one is a toggle, so clicking 收藏 while 收藏 is open closes it.
+ *
+ * ### The handoff to the browser
+ *
+ * A panel row is a promise about two things the panel does not own: which directory to show, and which
+ * file to preview in it. Both belong to `BrowserView` — it owns the router, the listing store, and the
+ * `?preview=` query. So a click writes a `PanelTarget` into the store, and the view consumes it. That
+ * indirection is also what keeps the panels renderable from the app shell (they are in the navbar, above
+ * the route) while the navigation itself happens where the router is.
+ *
+ * The decisions are here rather than in components because they are decisions, and small ones are only
+ * worth their own file if they can be tested without a DOM.
+ */
+
+import { createContext, useContext } from "solid-js";
+import { createStore } from "solid-js/store";
+
+import { parentPath } from "../lib/path";
+
+/** The two panels the navbar offers. */
+export type PanelKind = "favorites" | "recent";
+
+/** The panels in navbar order — the order a reader meets them in. */
+export const PANELS: readonly PanelKind[] = ["favorites", "recent"];
+
+/** The Chinese label per panel, so the button and the panel header cannot drift. */
+export const PANEL_LABELS: Record<PanelKind, string> = {
+  favorites: "收藏",
+  recent: "最近访问",
+};
+
+/**
+ * What a panel row asks the browser to do: show `dir`, and preview `preview` inside it.
+ *
+ * `preview` is `null` for a folder, which is a plain navigation — a folder is not a file to play.
+ */
+export interface PanelTarget {
+  dir: string;
+  preview: string | null;
+}
+
+/** Whether a string names a panel — the guard for anything read out of a URL or a dataset. */
+export function isPanel(value: unknown): value is PanelKind {
+  return value === "favorites" || value === "recent";
+}
+
+/**
+ * The panel to show after the visitor asked for `next` while `current` was open.
+ *
+ * `null` means "nothing open", which is also the answer when the same panel is asked for twice: the
+ * navbar entry is a toggle, and a button that only ever opens things is a button the visitor has to
+ * hunt for the close of.
+ */
+export function openPanel(current: PanelKind | null, next: PanelKind | null): PanelKind | null {
+  if (next === null) {
+    return null;
+  }
+  return current === next ? null : next;
+}
+
+/** The state after closing, whichever panel was open. */
+export function closePanel(_current: PanelKind | null): PanelKind | null {
+  return null;
+}
+
+/**
+ * Where a click on a saved row takes the visitor.
+ *
+ * A folder is a directory, so it is opened as one. Anything else is a file inside a directory: the view
+ * must land on the *parent* listing and open the preview there, because the preview overlay reads the
+ * listing it is sitting on for its caption, its image sequence and its heart state — a preview opened
+ * over the wrong directory would show a file with no name, no neighbours and no way to unfavourite it.
+ *
+ * The path is a snapshot (spec §6.8): the file may have moved or been renamed since it was saved, in
+ * which case the directory listing 404s and says so. That is the accepted cost of storing a path rather
+ * than re-resolving an id, and the reason the target is derived here rather than cached anywhere.
+ */
+export function panelTarget(path: string, kind: string): PanelTarget {
+  if (path === "") {
+    // A row with no path — nothing to navigate to, so stay at the root rather than inventing one.
+    return { dir: "/", preview: null };
+  }
+  if (kind === "folder") {
+    return { dir: path, preview: null };
+  }
+  return { dir: parentPath(path), preview: path };
+}
+
+/** What a view may do to the panel state. */
+export interface PanelStore {
+  /** Which panel is open; `null` for none. */
+  isOpen: (kind: PanelKind) => boolean;
+  /** The open panel, or `null`. */
+  current: () => PanelKind | null;
+  /** The navbar click: open `kind`, or close it if it was already the open one. */
+  toggle: (kind: PanelKind) => void;
+  /** Close whatever is open. */
+  close: () => void;
+  /** The navigation a panel asked for, not yet picked up by the browser view. */
+  pending: () => PanelTarget | null;
+  /**
+   * Asks the browser to show `target`, and closes the panel.
+   *
+   * Closing is part of the action, not a courtesy: a panel left open over the file it just opened would
+   * cover the thing the click was for.
+   */
+  request: (target: PanelTarget) => void;
+  /** Tells the store the view has taken `pending`, so the same navigation is not applied twice. */
+  consume: () => void;
+}
+
+/**
+ * Creates the panel store: one per app, made in `App.tsx` while a reactive root exists, and shared
+ * through `PanelContext` — the navbar and the panels read it, `BrowserView` consumes `pending`.
+ */
+export function createPanelStore(): PanelStore {
+  const [state, setState] = createStore<{ open: PanelKind | null; pending: PanelTarget | null }>({
+    open: null,
+    pending: null,
+  });
+
+  return {
+    isOpen: (kind: PanelKind) => state.open === kind,
+    current: () => state.open,
+    toggle: (kind: PanelKind) => setState({ open: openPanel(state.open, kind) }),
+    close: () => setState({ open: closePanel(state.open) }),
+    pending: () => state.pending,
+    request: (target: PanelTarget) => setState({ open: null, pending: target }),
+    consume: () => setState({ pending: null }),
+  };
+}
+
+/**
+ * How a component reaches the store.
+ *
+ * Undefined rather than a default store: a panel rendered outside `App` is a wiring bug, and
+ * `usePanels` says so in one place instead of silently giving every stray component a private, inert one.
+ */
+export const PanelContext = createContext<PanelStore>();
+
+/** The store, or a thrown error naming the missing provider. */
+export function usePanels(): PanelStore {
+  const store = useContext(PanelContext);
+  if (!store) {
+    throw new Error("面板状态未提供：组件必须渲染在 App 的 PanelContext 内。");
+  }
+  return store;
+}

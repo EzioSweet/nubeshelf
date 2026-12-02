@@ -75,6 +75,21 @@ export interface ListResponse {
   items: Item[];
 }
 
+/**
+ * The body both `POST /api/favorites` and `POST /api/recent` accept.
+ *
+ * The backend decodes one `ItemBody` for the two endpoints (`src/web/api.rs`) and stores the four fields
+ * verbatim, which is why `kind` is a free string here while `Item.kind` is the closed five-way union: the
+ * server never validates it, so whatever the listing said round-trips. `stores/snapshot.ts` is what builds
+ * one from an `Item`; nothing else should have to guess at the field names.
+ */
+export interface ItemSnapshot {
+  itemId: string;
+  name: string;
+  path: string;
+  kind: string;
+}
+
 /** A favourited item; the panel shows this snapshot rather than re-resolving the item. */
 export interface Favorite {
   itemId: string;

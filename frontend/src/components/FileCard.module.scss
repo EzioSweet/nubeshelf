@@ -71,6 +71,19 @@
   border-radius: var(--radius-sm);
 }
 
+/*
+ * The name column's cell. It holds the name and, for a media item with a saved position, the progress
+ * line under it — which is why it is a cell of its own rather than the name span: the row's grid has
+ * exactly the five columns `styles/listing` defines, and a sixth would misalign every row against the
+ * header in FileList that labels them.
+ */
+.rowNameCell {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .rowName {
   overflow: hidden;
   font-size: 0.9rem;
@@ -90,6 +103,50 @@
 .rowDate {
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+/* --- progress (spec §7.3) --- */
+
+/*
+ * One line: a ▓-style track filled to the watched share, then `已看 xx%`. Shared by both layouts, so a
+ * tile and a row cannot disagree about what the same saved position looks like.
+ */
+.progress {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--muted);
+  font-size: 0.7rem;
+}
+
+/* The unfilled part is --track, the filled part --accent: the same pairing the video skin uses.
+ *
+ * `max-width` matters in the list layout: the bar sits in the name column, which on a wide screen is
+ * over a thousand pixels, and a track that long reads as a layout bug rather than a progress bar. A
+ * grid tile is never wide enough for the cap to bite. */
+.track {
+  display: block;
+  flex: 1;
+  min-width: 2rem;
+  max-width: 16rem;
+  height: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--track);
+  overflow: hidden;
+}
+
+.fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+
+.watched {
+  flex: none;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* --- shared --- */

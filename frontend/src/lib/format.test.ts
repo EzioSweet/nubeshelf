@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { formatDate, formatClock, formatSize, kindIcon, kindLabel } from "./format";
+import { formatDate, formatAgo, formatClock, formatSize, kindIcon, kindLabel } from "./format";
 import type { ItemKind } from "../types";
 
 describe("formatSize", () => {
@@ -82,6 +82,45 @@ describe("formatClock", () => {
     expect(formatClock(3600)).toBe("1:00:00");
     expect(formatClock(3725)).toBe("1:02:05");
     expect(formatClock(7325)).toBe("2:02:05");
+  });
+});
+
+describe("formatAgo", () => {
+  const now = 1_700_000_000_000;
+  const MIN = 60_000;
+  const HOUR = 3_600_000;
+  const DAY = 86_400_000;
+
+  it("says 刚刚 for anything under a minute old", () => {
+    expect(formatAgo(now, now)).toBe("刚刚");
+    expect(formatAgo(now - 59_000, now)).toBe("刚刚");
+  });
+
+  it("counts minutes, then hours, then days", () => {
+    expect(formatAgo(now - MIN, now)).toBe("1 分钟前");
+    expect(formatAgo(now - 59 * MIN, now)).toBe("59 分钟前");
+    expect(formatAgo(now - HOUR, now)).toBe("1 小时前");
+    expect(formatAgo(now - 23 * HOUR, now)).toBe("23 小时前");
+    expect(formatAgo(now - DAY, now)).toBe("1 天前");
+    expect(formatAgo(now - 6 * DAY, now)).toBe("6 天前");
+  });
+
+  it("switches to a date past a week, when relative stops being information", () => {
+    expect(formatAgo(now - 7 * DAY, now)).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  });
+
+  it("rounds a partial unit down, so 'almost 2 hours' is still 1 小时前", () => {
+    expect(formatAgo(now - (2 * HOUR - 1000), now)).toBe("1 小时前");
+  });
+
+  it("reads a timestamp ahead of now as 刚刚 rather than a negative count", () => {
+    // The server writes these numbers, so a skew between its clock and this browser's is ordinary.
+    expect(formatAgo(now + 5 * MIN, now)).toBe("刚刚");
+  });
+
+  it("says nothing for a value that is not a number", () => {
+    expect(formatAgo(Number.NaN, now)).toBe("");
+    expect(formatAgo(now, Number.NaN)).toBe("");
   });
 });
 

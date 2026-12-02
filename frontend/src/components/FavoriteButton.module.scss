@@ -1,0 +1,63 @@
+/* 收藏心形按钮. Tokens only — see styles/theme.scss.
+ *
+ * Two shapes of the same control: an icon-only square for the preview overlay's header, and a labelled
+ * button wherever there is room for the word. Both are the same glyph in the same colour, so a filled
+ * heart means the same thing in both. */
+
+.icon,
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.icon {
+  flex: none;
+  width: 2rem;
+  height: 2rem;
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.button {
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-3);
+  font-size: 0.85rem;
+}
+
+.icon:hover:not(:disabled),
+.button:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.icon:focus-visible,
+.button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/*
+ * The saved state is the accent of the app's one write action a visitor takes on a file: the heart fills
+ * in the danger red the theme already carries (a heart is red before it is anything else), which reads as
+ * "this is kept" without a label.
+ */
+.icon[aria-pressed="true"],
+.button[aria-pressed="true"] {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.icon:disabled,
+.button:disabled {
+  border-color: var(--hairline);
+  color: var(--text-faint);
+  cursor: not-allowed;
+}

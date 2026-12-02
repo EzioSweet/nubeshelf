@@ -1,13 +1,18 @@
-import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Match, Show, Switch, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, on, onCleanup, onMount, useContext, Match, Show, Switch, type JSX } from "solid-js";
 
 import { AudioBar } from "./AudioBar";
 import { LOADING, isFailed, isLoading, loadChunk, readyValue, type Chunk } from "./chunk";
+import { FavoriteButton } from "../FavoriteButton";
 import { ImageLightbox } from "./ImageLightbox";
 import { PdfPreview } from "./PdfPreview";
 import { TextPreview } from "./TextPreview";
 import { imageSequence, nextImage } from "./imageNav";
 import { findItem, itemPath, VIEWER_LABELS, viewerFor, viewerForPath, type ViewerKind } from "./preview";
-import { displayName } from "../../lib/path";
+import { displayName, joinPath } from "../../lib/path";
+import { PanelContext } from "../../stores/panel";
+import { touchRecent } from "../../stores/recent";
+import { watchedLabel } from "../../stores/progress";
+import { itemSnapshot } from "../../stores/snapshot";
 import type { Item } from "../../types";
 import type { VideoPlayerProps } from "./VideoPlayer";
 import styles from "./ViewerOverlay.module.scss";
@@ -49,7 +54,7 @@ function DeferredVideoPlayer(props: VideoPlayerProps): JSX.Element {
   return (
     <Switch>
       <Match when={readyValue(chunk())} keyed>
-        {(Player) => <Player path={props.path} />}
+        {(Player) => <Player path={props.path} itemId={props.itemId} progress={props.progress} />}
       </Match>
       <Match when={isFailed(chunk())}>
         <p class={styles.error} role="alert">
@@ -113,9 +118,29 @@ function useScrollLock(active: () => boolean): void {
  * while the stage shows today's. When the path names nothing in this listing — a deep link into a
  * directory whose listing has not arrived, or never will — the viewer falls back to what the file's
  * *suffix* implies (`viewerForPath`), so a bookmarked video still plays instead of showing nothing.
+ *
+ * ### 最近访问 (spec §6.8)
+ *
+ * Opening a preview is what counts as a visit, so `POST /api/recent` is fired here — once per path, from
+ * the moment the listing can name the file. Not on close, and not on a timer: "recently opened" is about
+ * the opening. The five-minute dedup lives in `stores/recent.ts`, which is what keeps arrow-stepping
+ * through a folder of images from writing forty rows.
+ *
+ * The write waits for the listing rather than firing immediately, because the row needs the item **id**
+ * and the drive kind, and a deep link's path carries neither. A preview whose file the listing never
+ * resolves records nothing — an id-less row could not be keyed by the server anyway (it answers 400 for
+ * an empty `itemId`), and guessing a kind from the suffix would store a claim the drive never made.
  */
 export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
   const [path, setPath] = createSignal(props.path ?? "");
+  /**
+   * The navbar panels, if this overlay is rendered inside `App` (it always is).
+   *
+   * Read through the context directly rather than `usePanels()` because the overlay must not *require* a
+   * provider: without one there are no panels, so "is a panel open?" is simply no.
+   */
+  const panels = useContext(PanelContext);
+  const panelOpen = () => (panels ? panels.current() !== null : false);
 
   // A new query value wins over whatever was on screen: a folder change, a back/forward step and a
   // click on another card all arrive here as a different path.
@@ -145,6 +170,62 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
    * close button, and the scrim, header and stage below are simply not rendered for it.
    */
   const isBar = () => kind() === "audio";
+
+  /**
+   * The snapshot to record for the file on screen, or `null` while the listing cannot name it.
+   *
+   * Built from the listing entry rather than from the path: the id is the key the server knows, and the
+   * path is composed from the directory on screen so it agrees with the card that was clicked.
+   */
+  const recentTarget = createMemo(() => {
+    const entry = item();
+    return entry === null ? null : itemSnapshot(entry, joinPath(props.dir, entry.name));
+  });
+
+  // 打开预览即记入最近访问. One effect on the path, so a refresh, an arrow step and a click all take the
+  // same route into the same write; the store decides whether this opening is a new visit at all.
+  createEffect(() => {
+    const target = recentTarget();
+    if (target !== null) {
+      void touchRecent(target);
+    }
+  });
+
+  /**
+   * The id the players report progress against, or `""` when the listing cannot name this file.
+   *
+   * `""` is not a guess at an id — it is the flag both players read to skip reporting entirely, which is
+   * the honest answer for a deep link whose directory never listed.
+   */
+  const playerId = createMemo(() => (item() === null ? "" : item()!.id));
+
+  /** The saved position to resume from, straight off the listing (spec §7.3). */
+  const savedProgress = createMemo(() => (item() === null ? null : item()!.progress));
+
+  /** `已观看 42%` for the caption, or `""` when nothing is saved or the length is unknown. */
+  const watched = createMemo(() => watchedLabel(savedProgress()));
+
+  /**
+   * The snapshot the heart writes.
+   *
+   * With a listing entry it is the same snapshot 最近访问 records, so a favourite and a recent row for one
+   * file say the same four things. Without one — a deep link into a directory that never listed — the
+   * heart still renders, disabled, because the file is real but has no id to key a row on.
+   *
+   * Order matters here and is the reason these memos sit where they do: `createMemo` computes once at
+   * creation, so a memo that reads a `const` declared below it would hit a temporal-dead-zone error in
+   * the render pass rather than at some later, recoverable moment.
+   */
+  const favoriteTarget = createMemo(() => {
+    const target = recentTarget();
+    if (target !== null) {
+      return target;
+    }
+    return itemSnapshot(
+      { id: "", name: name(), kind: "file", size: null, modified: null, progress: null },
+      path(),
+    );
+  });
 
   /**
    * One arrow press, in either direction, whether it came from a key or a chevron.
@@ -202,11 +283,18 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
    */
   function onKeyDown(event: KeyboardEvent): void {
     switch (event.key) {
-      case "Escape":
+      case "Escape": {
+        // A navbar panel (收藏 / 最近访问) open over the preview owns the key: Esc closes the panel, and
+        // must not also dismiss the file behind it. Both listeners are capture-phase on `window`, and
+        // this one was bound first, so the check has to happen here rather than in the panel.
+        if (panelOpen()) {
+          break;
+        }
         // Stop the player from also acting on it (it would try to leave fullscreen on its way out).
         event.stopPropagation();
         props.onClose();
         break;
+      }
       case "ArrowRight":
         if (kind() === "image") {
           event.preventDefault();
@@ -253,9 +341,30 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
             <Show when={position() !== ""}>
               <span class={styles.position}>{position()}</span>
             </Show>
-            <button class={styles.close} type="button" onClick={() => props.onClose()} title="关闭（Esc）">
-              关闭
-            </button>
+            {/*
+             * The right-hand controls, as one group: `margin-left: auto` on the wrapper rather than on
+             * the close button, so the heart and 关闭 travel together instead of the heart being left
+             * behind with the caption.
+             */}
+            <span class={styles.actions}>
+              {/*
+               * 已观看 xx% — the saved position, read from the listing rather than from the player, so a
+               * text or PDF preview (which reports nothing) simply shows nothing. `watchedLabel` is empty
+               * for a duration of 0, which is the live-stream case the backend refuses to call finished.
+               */}
+              <Show when={watched() !== ""}>
+                <span class={styles.position}>{watched()}</span>
+              </Show>
+              {/*
+               * The heart, in the header rather than on the card: a card is a `<button>`, and a nested one
+               * would be invalid HTML. A preview of a file the listing cannot name has no id to key a
+               * favourite on, so the button arrives disabled rather than hidden.
+               */}
+              <FavoriteButton snapshot={favoriteTarget()} />
+              <button class={styles.close} type="button" onClick={() => props.onClose()} title="关闭（Esc）">
+                关闭
+              </button>
+            </span>
           </header>
 
           <div class={styles.stage}>
@@ -267,7 +376,7 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
               />
             </Show>
             <Show when={kind() === "video"}>
-              <DeferredVideoPlayer path={path()} />
+              <DeferredVideoPlayer path={path()} itemId={playerId()} progress={savedProgress()} />
             </Show>
             <Show when={kind() === "pdf"}>
               <PdfPreview path={path()} />
@@ -285,7 +394,14 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
        * metadata — on every overlay, including the one showing a video.
        */}
       <Show when={isBar()}>
-        <AudioBar path={path()} name={name()} onClose={() => props.onClose()} />
+        <AudioBar
+          path={path()}
+          name={name()}
+          itemId={playerId()}
+          progress={savedProgress()}
+          snapshot={favoriteTarget()}
+          onClose={() => props.onClose()}
+        />
       </Show>
     </>
   );

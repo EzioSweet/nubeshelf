@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { formatDate, formatSize, kindIcon, kindLabel } from "./format";
+import { formatDate, formatClock, formatSize, kindIcon, kindLabel } from "./format";
 import type { ItemKind } from "../types";
 
 describe("formatSize", () => {
@@ -59,6 +59,29 @@ describe("formatDate", () => {
   it("survives a timestamp it cannot parse", () => {
     // The server passes Graph's strings through; a malformed one must not take the listing down.
     expect(formatDate("not a date")).toBe("");
+  });
+});
+
+describe("formatClock", () => {
+  it("says nothing for a duration the media never reported", () => {
+    // A stream mid-load has no duration; printing 0:00 would claim a zero-length file.
+    expect(formatClock(null)).toBe("");
+    expect(formatClock(Number.NaN)).toBe("");
+    expect(formatClock(Infinity)).toBe("");
+    expect(formatClock(-1)).toBe("");
+  });
+
+  it("counts whole seconds and pads the seconds field", () => {
+    expect(formatClock(0)).toBe("0:00");
+    expect(formatClock(9)).toBe("0:09");
+    expect(formatClock(65)).toBe("1:05");
+    expect(formatClock(599.9)).toBe("9:59");
+  });
+
+  it("switches to hours past an hour, padding both low fields", () => {
+    expect(formatClock(3600)).toBe("1:00:00");
+    expect(formatClock(3725)).toBe("1:02:05");
+    expect(formatClock(7325)).toBe("2:02:05");
   });
 });
 

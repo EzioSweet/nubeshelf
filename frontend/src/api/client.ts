@@ -168,6 +168,27 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 }
 
+/**
+ * Issues a request and returns the body as **text**.
+ *
+ * The sibling of `request` for an endpoint whose answer is not JSON — today that is `/api/raw`, which
+ * sends the file's bytes as `text/plain`. Same cookie, same error envelope: a 413 or a `locked` 403
+ * has to arrive as the same `ApiError` a JSON call would produce, or the caller would have to learn a
+ * second failure shape for one endpoint.
+ */
+export async function requestText(path: string, init?: RequestInit): Promise<string> {
+  let response: Response;
+  try {
+    response = await fetch(path, { credentials: "same-origin", ...init });
+  } catch (cause) {
+    throw new ApiError("upstream", `网络请求失败：${describe(cause)}`, 0);
+  }
+  if (!response.ok) {
+    throw await toApiError(response);
+  }
+  return response.text();
+}
+
 /** `GET /api/config`: the site's public shape, and the input to the landing decision. */
 export function getConfig(): Promise<Config> {
   return request<Config>("/api/config");

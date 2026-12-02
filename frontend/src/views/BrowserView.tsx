@@ -1,10 +1,12 @@
-import { createEffect, createSignal, For, on, Show, type JSX } from "solid-js";
-import { A, useNavigate, type RouteSectionProps } from "@solidjs/router";
+import { createEffect, createMemo, createSignal, For, on, Show, type JSX } from "solid-js";
+import { A, useNavigate, useSearchParams, type RouteSectionProps } from "@solidjs/router";
 
 import { AUTH_START_PATH } from "../api/setup";
 import { Breadcrumb } from "../components/Breadcrumb";
 import { FileList } from "../components/FileList";
 import { LockModal } from "../components/LockModal";
+import { ViewerOverlay } from "../components/viewer/ViewerOverlay";
+import { itemPath, PREVIEW_PARAM, previewPath } from "../components/viewer/preview";
 import { createBrowserStore } from "../stores/browser";
 import { childPath, decodeSplatParam, encodeApiPath, parentPath } from "../lib/path";
 import { readViewMode, writeViewMode, type ViewMode } from "../lib/viewMode";
@@ -38,6 +40,7 @@ const SORT_OPTIONS: Array<{ value: SortBy; label: string }> = [
  */
 export function BrowserView(props: RouteSectionProps): JSX.Element {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const store = createBrowserStore();
   const [mode, setMode] = createSignal<ViewMode>(readViewMode(localStorage));
   const [sort, setSort] = createSignal<{ by: SortBy; dir: SortDir }>({ by: "name", dir: "asc" });
@@ -75,20 +78,77 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
   }
 
   /**
-   * A folder is a URL; a file is not, yet.
+   * A folder is a URL; a file is a query on the URL that is already there.
    *
    * The folder's name is encoded on the way in, which is what makes the address bar, the breadcrumb
    * and `decodeSplatParam` agree on a name carrying `#`, `?`, `%` or a space.
    *
-   * A file logs and returns: Task 18 replaces this line with the preview overlay, and nothing else
-   * about the listing has to change when it does.
+   * A file writes `?preview=<path>` and stays on the same page (spec §7.2). The router's setter does the
+   * encoding — it merges into `location.search` through `URLSearchParams`, the only spelling that
+   * survives a name like `相册/100% #1.jpg`; a hand-built `?preview=` string would let the `#` start a
+   * fragment and lose half the path. It is a **push**, so the back button closes the preview.
    */
   function open(item: Item): void {
     if (item.kind === "folder") {
       navigate(encodeApiPath(childPath(store.state.path, item.name)));
       return;
     }
-    console.log("[preview] 预览由 Task 18 接线", { path: childPath(store.state.path, item.name), item });
+    setSearchParams({ [PREVIEW_PARAM]: itemPath(store.state.path, item.name) });
+  }
+
+  /**
+   * The preview the address bar asks for, or `null`.
+   *
+   * Read through the router's query, so a refresh, a bookmark, a pasted link and a back/forward step all
+   * restore the same file with no code of their own: the overlay derives everything else from this string
+   * plus the listing. `previewPath` is what turns the router's record (which can hold an array for a
+   * repeated key) back into one path.
+   */
+  const preview = createMemo(() => previewPath(searchParams));
+
+  /**
+   * The path to show, or `null` when nothing is on screen.
+   *
+   * Three listing states guarantee the file cannot be read, and in each the query is left alone so the
+   * preview comes back on its own once the state clears:
+   *
+   * - a locked directory: `/api/stream` refuses it too, and the lock modal is the thing to answer;
+   * - a dead site session or a dead drive authorization: every endpoint refuses, and the body behind the
+   *   overlay is the only way out (前往登录 / 重新授权).
+   *
+   * A *generic* listing failure is not on the list: a folder whose listing timed out can still hold a
+   * perfectly readable file, and each viewer reports its own failure honestly.
+   */
+  const previewToShow = createMemo(() => {
+    const path = preview();
+    const state = store.state;
+    if (path === null || state.lockedAt !== null) {
+      return null;
+    }
+    if (state.failure === "login" || state.failure === "reauthorize") {
+      return null;
+    }
+    return path;
+  });
+
+  /**
+   * Closes the preview by removing the parameter.
+   *
+   * `replace`, not a new history entry: a preview the visitor has closed should not be a stop the back
+   * button has to pass through again. An arrow step does the same (see `showPreview`).
+   */
+  function closePreview(): void {
+    setSearchParams({ [PREVIEW_PARAM]: "" }, { replace: true });
+  }
+
+  /**
+   * Moves the open preview to another file, in place.
+   *
+   * Replace rather than push, so stepping through forty images does not bury the folder under forty
+   * history entries — the visitor backs out of the preview, not out of each arrow press.
+   */
+  function showPreview(path: string): void {
+    setSearchParams({ [PREVIEW_PARAM]: path }, { replace: true });
   }
 
   /**
@@ -96,6 +156,10 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
    *
    * `undefined` when the lock sits on the drive root itself — there is no ancestor to fall back to,
    * so the modal gets no exit button rather than one that goes nowhere.
+   *
+   * The path is encoded on the way out, like every other `navigate` here: `lockedAt` is a *display*
+   * path, and an ancestor really called `50%` would otherwise put a bare `%` in the address bar — the
+   * one spelling the router cannot read (see `canonicalPathname` in `index.tsx`).
    */
   function lockEscape(): (() => void) | undefined {
     const lockedAt = store.state.lockedAt;
@@ -103,7 +167,7 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
       return undefined;
     }
     const up = parentPath(lockedAt);
-    return up === lockedAt ? undefined : () => navigate(up);
+    return up === lockedAt ? undefined : () => navigate(encodeApiPath(up));
   }
 
   async function submitUnlock(password: string): Promise<void> {
@@ -247,6 +311,22 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
             target={store.state.path}
             onUnlock={submitUnlock}
             onClose={lockEscape()}
+          />
+        )}
+      </Show>
+
+      {/*
+       * The preview overlay, last so it sits over the listing — and over nothing else, because
+       * `previewToShow` refuses to name a file while the lock modal or a gate state owns the page.
+       */}
+      <Show when={previewToShow()} keyed>
+        {(path) => (
+          <ViewerOverlay
+            path={path}
+            dir={store.state.path}
+            items={store.state.items}
+            onNavigate={showPreview}
+            onClose={closePreview}
           />
         )}
       </Show>

@@ -57,6 +57,24 @@ export function formatDate(iso: string | null): string {
   return `${day} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+/**
+ * A media clock as `m:ss`, or `h:mm:ss` past an hour.
+ *
+ * `""` for nothing to show — an unknown duration (a stream that has not reported one yet, or a NaN from
+ * a media element mid-load) must not read as "0:00", which would claim a zero-length file.
+ */
+export function formatClock(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) {
+    return "";
+  }
+  const total = Math.floor(seconds);
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  return hours === 0 ? `${minutes}:${pad(secs)}` : `${hours}:${pad(minutes)}:${pad(secs)}`;
+}
+
 /** The icon per kind. Emoji, because `lucide-solid` is not installed yet and no dependency is added. */
 const ICONS: Record<ItemKind, string> = {
   folder: "📁",

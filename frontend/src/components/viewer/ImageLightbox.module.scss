@@ -1,0 +1,68 @@
+/* 图片灯箱. Tokens only — see styles/theme.scss. */
+
+/*
+ * The stage centres this box, and the box is what the chevrons are positioned against — which is why
+ * it sizes to the picture rather than filling the stage: arrows floating at the window edges would be
+ * pointing at empty space beside a portrait photo.
+ */
+.box {
+  position: relative;
+  display: flex;
+  max-width: 100%;
+  max-height: 100%;
+  align-items: center;
+  justify-content: center;
+}
+
+/*
+ * `object-fit: contain` is what keeps a 6000px panorama inside the frame without cropping it, and
+ * `min-height: 0` stops a tall image from refusing to shrink below its natural height.
+ */
+.image {
+  max-width: 100%;
+  max-height: 100%;
+  min-height: 0;
+  object-fit: contain;
+}
+
+.arrow {
+  position: absolute;
+  top: 50%;
+  display: flex;
+  width: 2.5rem;
+  height: 2.5rem;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--overlay);
+  color: var(--text);
+  font-size: 1.5rem;
+  line-height: 1;
+  cursor: pointer;
+  transform: translateY(-50%);
+}
+
+.arrow:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.prev {
+  left: var(--space-3);
+}
+
+.next {
+  right: var(--space-3);
+}
+
+.error {
+  margin: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 0.9rem;
+}

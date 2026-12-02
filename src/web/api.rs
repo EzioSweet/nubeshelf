@@ -242,9 +242,26 @@ fn client_id_is_empty(state: &AppState) -> bool {
 /// `session_ok` cannot be reused directly here: it reports `true` for a passwordless site, which
 /// would leave setup — and therefore the Azure credentials — open forever to anonymous callers. The
 /// credential half is the right predicate once a `clientId` exists, so a configured-but-passwordless
-/// instance is still closed to everyone until its owner sets a site password.
+/// instance is still closed to *setup* until its owner sets a site password (`PUT /api/settings`,
+/// which has a wider gate on purpose — see `settings_writable`).
 fn setup_is_open(req: &HttpRequest, state: &AppState) -> bool {
     client_id_is_empty(state) || session_cookie_valid(req, state)
+}
+
+/// The settings gate: `setup_is_open`, plus "the instance has no site password yet".
+///
+/// Rationale: a passwordless instance is open by documented design — `session_ok` already lets
+/// anyone read the whole drive — so refusing configuration writes there buys nothing and costs
+/// recoverability.
+///
+/// Without the extra arm the gate is a terminal lockout: `POST /api/login` answers 400 while
+/// `site_password` is empty, so no session cookie can be minted, and an empty `sitePassword` means
+/// "keep", so the password can never be added either. A configured-but-passwordless instance (the
+/// state a pre-gate anonymous PUT left behind) would be permanently unreachable for
+/// `PUT /api/settings` *and* `POST /api/setup`. The first write that sets a password closes the door
+/// behind it, because `session_ok` then demands a session for everyone.
+fn settings_writable(req: &HttpRequest, state: &AppState) -> bool {
+    session_ok(req, state) || client_id_is_empty(state)
 }
 
 /// Compares two secrets through fixed-width HMACs, so the comparison itself is constant-time.
@@ -650,16 +667,12 @@ pub async fn put_settings(
     state: web::Data<AppState>,
     body: web::Json<SettingsBody>,
 ) -> Result<HttpResponse, ApiError> {
-    // Two gates, because they catch different callers. `session_ok` answers 401 for an anonymous
-    // caller on a password-protected instance (the UI reacts to 401 with the password screen).
-    // On a *passwordless* instance it is true for everyone, so it cannot be the only gate: any
-    // visitor could rewrite the Azure credentials *and* set `sitePassword`, locking the owner out.
-    // The setup predicate closes exactly that: a virgin install, or a valid session cookie.
-    if !session_ok(&req, &state) {
+    // `session_ok` answers 401 for an anonymous caller on a password-protected instance, which is what
+    // the UI turns into the password screen; `settings_writable` widens that to the states where no
+    // session can exist in the first place (no password yet, or no `clientId` yet), so the gate can
+    // never become a lockout. See `settings_writable` for why that is safe.
+    if !settings_writable(&req, &state) {
         return Err(ApiError::unauthorized("请先登录"));
-    }
-    if !setup_is_open(&req, &state) {
-        return Err(ApiError::forbidden("请先登录后再修改设置"));
     }
     let body = body.into_inner();
     // Only the two secrets treat an empty value as "keep"; every other field is taken literally, so

@@ -134,6 +134,11 @@ impl Fixture {
         .await
     }
 
+    async fn setup(&self, session: Option<&str>, body: Value) -> Res {
+        let req = test::TestRequest::post().uri("/api/setup").set_json(body);
+        send(&self.state, with_session(req, session)).await
+    }
+
     /// Fails the test if the token endpoint is reached at all.
     async fn forbid_token_endpoint(&self) {
         Mock::given(method("POST"))
@@ -892,8 +897,10 @@ async fn settings_put_with_a_valid_https_redirect_uri_persists_it() {
     );
 }
 
+/// A virgin install (no `clientId`) stays writable without a session, which is how the owner
+/// configures it in the first place.
 #[actix_web::test]
-async fn an_anonymous_put_is_accepted_only_before_the_first_client_id() {
+async fn an_anonymous_put_configures_a_virgin_instance() {
     let f = Fixture::new().await;
 
     // Virgin install: no `clientId` yet, so the owner must be able to configure it without a session.
@@ -907,22 +914,94 @@ async fn an_anonymous_put_is_accepted_only_before_the_first_client_id() {
     let stored = f.stored_settings();
     assert_eq!(stored.client_id, "first-id");
     assert_eq!(stored.site_title, "初始站点");
+}
 
-    // Configured but passwordless: `session_ok` is true for everyone, so the setup gate is the only
-    // thing standing between an anonymous visitor and the Azure credentials *plus* a new password.
-    let second = f
+/// The gate must not be a terminal lockout: an instance that is configured (non-empty `clientId`)
+/// but has no site password is unreachable through `/api/login` (which 400s without a password), so
+/// if the gate also demanded a session there, nobody could ever set one. A passwordless instance is
+/// open by design anyway (`session_ok` lets anyone read the drive), so configuration writes are open
+/// too — and the first write that sets a password closes the door behind it.
+#[actix_web::test]
+async fn an_anonymous_put_can_close_a_configured_passwordless_instance() {
+    let f = Fixture::new().await;
+    f.configured("", CONFIGURED_REDIRECT).await;
+    f.seed_refresh_token();
+
+    // No session exists and none can be minted: `/api/login` refuses to run without a password.
+    let login = f.login("").await;
+    assert_eq!(login.status, StatusCode::BAD_REQUEST);
+    assert!(login.cookie(SESSION_COOKIE).is_none());
+
+    let res = f
+        .put_settings(None, json!({ "sitePassword": "s3cret" }))
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    // The secret is never echoed, only its presence.
+    assert!(!res.text().contains("s3cret"));
+    assert_eq!(f.stored_settings().site_password, "s3cret");
+    assert_eq!(f.state.settings.read().await.site_password, "s3cret");
+    // Changing the password is not a credential change, so authorization survives.
+    assert_eq!(f.stored_refresh_token().as_deref(), Some("rt1"));
+
+    // The instance is now protected: the same anonymous write is refused (401, the same status the
+    // password-protected gate already answered before this fix), and nothing is overwritten.
+    let after = f
         .put_settings(
             None,
-            json!({ "clientId": "hijacked", "sitePassword": "hijack-pw" }),
+            json!({ "sitePassword": "hijack-pw", "siteTitle": "劫持" }),
         )
         .await;
-    assert_eq!(second.status, StatusCode::FORBIDDEN);
-    assert_eq!(second.error_code(), "unauthorized");
+    assert_eq!(after.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(after.error_code(), "unauthorized");
+    assert_eq!(f.stored_settings().site_password, "s3cret");
+    assert_ne!(f.stored_settings().site_title, "劫持");
 
-    let stored = f.stored_settings();
-    assert_eq!(stored.client_id, "first-id");
-    assert_eq!(stored.site_password, "");
-    assert_eq!(f.state.settings.read().await.client_id, "first-id");
+    // The new password really is the one that opens it.
+    let login = f.login("s3cret").await;
+    assert_eq!(login.status, StatusCode::OK);
+    let session = login.cookie_value(SESSION_COOKIE);
+    assert_eq!(f.get_settings(Some(&session)).await.status, StatusCode::OK);
+}
+
+/// `/api/setup` keeps the narrower predicate: a password-protected instance stays closed to an
+/// anonymous caller, even when the body would be a legitimate reconfiguration.
+#[actix_web::test]
+async fn setup_stays_forbidden_without_a_session_on_a_password_protected_instance() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    let before = f.stored_settings();
+
+    let anonymous = f
+        .setup(
+            None,
+            json!({
+                "tenant": TENANT,
+                "clientId": "attacker-client-id",
+                "clientSecret": "attacker-secret",
+                "sitePassword": "attacker-pw",
+            }),
+        )
+        .await;
+    assert_eq!(anonymous.status, StatusCode::FORBIDDEN);
+    assert_eq!(anonymous.error_code(), "unauthorized");
+    assert_eq!(f.stored_settings(), before);
+
+    // With a session the same body is accepted, and the setup route can still mint one after it
+    // stores a password.
+    let session = f.session();
+    let res = f
+        .setup(
+            Some(&session),
+            json!({
+                "tenant": TENANT,
+                "clientId": "client-id-456",
+                "clientSecret": "client-secret-789",
+                "sitePassword": SITE_PASSWORD,
+            }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(f.stored_settings().client_id, "client-id-456");
 }
 
 #[actix_web::test]

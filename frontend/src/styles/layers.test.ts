@@ -75,4 +75,13 @@ describe("the navbar sits above the panel backdrop", () => {
     expect(declaration(panel, "panel", "top")).toBe("var(--topbar-h)");
     expect(declaration(topbar, "topbar", "min-height")).toBe("var(--topbar-h)");
   });
+
+  it("makes the topbar's min-height mean its rendered height", () => {
+    // The regression this pins: `min-height` sizes the CONTENT box unless `border-box` is asked for, and
+    // the app ships no global reset. With 12px padding on two sides plus a 1px border, a 3.5rem token
+    // rendered an 81px bar over a panel anchored at 56px — so every navbar panel opened with its title
+    // and 关闭 button painted behind the bar. The ⚙ panel is the only recovery path for a
+    // configured-but-unauthorised instance, so "covered close button" is not a cosmetic bug.
+    expect(declaration(topbar, "topbar", "box-sizing")).toBe("border-box");
+  });
 });

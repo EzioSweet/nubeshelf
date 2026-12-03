@@ -16,11 +16,14 @@
   align-items: center;
   justify-content: space-between;
   /*
-   * The height the navbar panels anchor under (`--topbar-h`, used as `top` in StatePanel.module.scss).
-   * Stated as a min-height so the bar can never be *shorter* than what the panels assume; a bar that
-   * grows past it (a wrapping site title, a browser zoom) pushes its own content down while the panel
-   * stays put, which is the clipping the token exists to make visible rather than invisible.
+   * `border-box` is load-bearing, not cosmetic: the app ships no global box-sizing reset, so without it
+   * `min-height` sizes the *content* box and the bar renders 25px taller than `--topbar-h` (padding +
+   * border on top of it). The navbar panels anchor at `top: var(--topbar-h)` under a bar that paints
+   * above them, so a too-tall bar hides each panel's title and 关闭 button behind it — and the ⚙ panel is
+   * the only recovery path for a configured-but-unauthorised instance. `styles/layers.test.ts` pins this
+   * declaration for exactly that reason.
    */
+  box-sizing: border-box;
   min-height: var(--topbar-h);
   gap: var(--space-3);
   padding: var(--space-3) var(--space-4);

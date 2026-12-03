@@ -226,7 +226,7 @@ async fn progress_is_written_and_read_back() {
     assert_eq!(put.status, StatusCode::OK);
 
     // The listing is the only reader of a saved position (spec §7.3: the list carries `progress`);
-    // there is no single-item read endpoint — see the note in README §5.
+    // there is no single-item read endpoint — see the note in README §9.
     let stored = f
         .state
         .store

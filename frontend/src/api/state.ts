@@ -21,10 +21,11 @@ import type { Favorite, ItemSnapshot, Recent } from "../types";
  * otherwise, so `durationMs: 0` means "no completion signal" (a live stream) and *keeps* whatever was
  * there. Callers that mean "finished" must send a real duration; see `finishedReport`.
  *
- * There is no matching `GET` call in this module on purpose. `GET /api/progress` exists on the backend,
- * but the frontend never needs it: the listing already carries `progress` on every media item (Task 13),
- * and the one case with no listing to read — a deep link — has no item id to ask by, which is the flag
- * both players read to skip reporting entirely. A helper here would be a round trip no caller can make.
+ * There is no matching `GET` call in this module on purpose, and there is no such endpoint to call:
+ * `GET /api/progress` was deleted (see README §9) because the frontend never needed it — the listing
+ * already carries `progress` on every media item (Task 13), and the one case with no listing to read —
+ * a deep link — has no item id to ask by, which is the flag both players read to skip reporting
+ * entirely. A helper here would be a round trip no caller can make.
  */
 export function putProgress(itemId: string, positionMs: number, durationMs: number): Promise<{ ok: boolean }> {
   return request<{ ok: boolean }>(apiUrl("/api/progress"), {

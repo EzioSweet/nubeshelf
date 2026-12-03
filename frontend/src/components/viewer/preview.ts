@@ -11,9 +11,9 @@
  * why a path containing `#`, `%`, `+` or Chinese round-trips instead of being truncated.
  */
 
-import { displayName, joinPath } from "../../lib/path";
+import { displayName, sameName } from "../../lib/path";
 import { ApiError } from "../../api/client";
-import type { Item } from "../../types";
+import type { Item, ItemKind } from "../../types";
 
 /** The overlay's five states: four viewers, plus nothing open. */
 export type ViewerKind = "image" | "video" | "audio" | "pdf" | "text";
@@ -23,17 +23,6 @@ export const PREVIEW_PARAM = "preview";
 
 /** A router query record; `useSearchParams` yields arrays when a hand-typed URL repeats a key. */
 export type QueryRecord = Record<string, string | string[] | undefined>;
-
-/**
- * The drive path of a listing entry: the directory it was listed in, plus its own name.
- *
- * The backend's `Item` carries a name, not a path — a listing is always one directory deep — so the
- * view composes the two. The result is the *display* spelling (the name as the drive writes it), which
- * is what the address bar should show; the server normalises it on the way in.
- */
-export function itemPath(dir: string, name: string): string {
-  return joinPath(dir, name);
-}
 
 /**
  * The path the `preview` param names, or `null` when no preview is open.
@@ -48,6 +37,18 @@ export function previewPath(query: QueryRecord): string | null {
 }
 
 /**
+ * Whether a listing entry should ask `/api/thumb` for a card thumbnail (spec §7.3).
+ *
+ * Only images and videos: the spec names those two, and for the rest the drive either has nothing to
+ * offer (a folder, a document) or the emoji icon says more than a blank frame would (audio).
+ * The endpoint 404s when the drive has no thumbnail at all, so a "yes" here is a request that may
+ * still fall back to the icon — the caller handles that, not this function.
+ */
+export function wantsThumbnail(kind: ItemKind): boolean {
+  return kind === "image" || kind === "video";
+}
+
+/**
  * The viewer each extension falls back to, for a path the listing cannot describe.
  *
  * Only a *deep link* needs this: a normal open comes from a listing, where `Item.kind` already says
@@ -58,10 +59,15 @@ export function previewPath(query: QueryRecord): string | null {
  * type to `text/plain` and sandboxes it (Task 11's ruling), so an `<img src="/api/stream?….svg">`
  * cannot render — showing it as text is the truth. A `.svg` that a real listing tags `image` still
  * goes to the lightbox, and the lightbox says 无法加载 when the bytes refuse to be a picture.
+ *
+ * `.ts` is **not** listed as a video for the same kind of reason: to a player it is MPEG-TS, to anyone
+ * with a code folder it is TypeScript, and a `main.ts` that opened a video player shows a player error
+ * where the text preview would have shown the file. A real MPEG-TS still plays when the drive tags it
+ * `video`, because `viewerFor` consults `kind` first.
  */
 const VIEWER_BY_EXTENSION: ReadonlyArray<readonly [string[], ViewerKind]> = [
   [[".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif", ".heic", ".heif", ".ico", ".tif", ".tiff"], "image"],
-  [[".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".wmv", ".flv", ".mpg", ".mpeg", ".ts", ".3gp"], "video"],
+  [[".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".wmv", ".flv", ".mpg", ".mpeg", ".3gp"], "video"],
   [[".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".oga", ".opus", ".wma", ".amr", ".mid", ".midi"], "audio"],
   [[".pdf"], "pdf"],
 ];
@@ -133,8 +139,8 @@ export function findItem(items: readonly Item[], path: string | null): Item | nu
   if (path === null) {
     return null;
   }
-  const wanted = displayName(path).normalize("NFC").toLocaleLowerCase();
-  return items.find((item) => item.name.normalize("NFC").toLocaleLowerCase() === wanted) ?? null;
+  const wanted = displayName(path);
+  return items.find((item) => sameName(item.name, wanted)) ?? null;
 }
 
 /** The kind a viewer shows in the overlay's caption. */

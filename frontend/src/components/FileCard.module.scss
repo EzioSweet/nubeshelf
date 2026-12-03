@@ -160,3 +160,26 @@
 .tile .icon {
   font-size: 2rem;
 }
+
+/*
+ * A card thumbnail (spec §7.3: 图片与视频取 /api/thumb).
+ *
+ * Fixed square in both layouts, so a row keeps the geometry the emoji icon had and a grid tile does not
+ * stretch to the aspect ratio of whatever the drive returned. `object-fit: cover` crops rather than
+ * squashes. The element is `aria-hidden` by nature — the `alt` is empty — because the file name next to
+ * it is the accessible content; a thumbnail that fails to load is replaced by the emoji icon, not left
+ * as a broken-image glyph.
+ */
+.thumb {
+  display: block;
+  width: 2rem;
+  height: 2rem;
+  flex: none;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+}
+
+.tile .thumb {
+  width: 3rem;
+  height: 3rem;
+}

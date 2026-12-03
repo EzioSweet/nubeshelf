@@ -2,7 +2,8 @@ import { createEffect, createMemo, createSignal, onMount, For, Show, type JSX } 
 import { Route, Router, useLocation, useNavigate, type RouteSectionProps } from "@solidjs/router";
 
 import { ApiError, getConfig, getMe } from "./api/client";
-import { landingRedirect, resolveLanding } from "./router";
+import { postLogout } from "./api/setup";
+import { landingRedirect, resolveLanding, type Landing } from "./router";
 import { AuthorizeView } from "./views/AuthorizeView";
 import { BrowserView } from "./views/BrowserView";
 import { LoginView } from "./views/LoginView";
@@ -12,6 +13,7 @@ import { RecentPanel } from "./components/RecentPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { ThemeToggle } from "./components/ThemeToggle";
 import type { StateRow } from "./components/StatePanel";
+import { logoImage } from "./lib/format";
 import { FavoritesContext, createFavoritesStore } from "./stores/favorites";
 import {
   PANELS,
@@ -71,10 +73,16 @@ interface SiteState {
  * picks it up. 设置 does not use the handoff — it navigates nowhere — but it shares the one open slot, so
  * opening it closes a list rather than stacking over it.
  *
- * All three are mounted only on the browser landing. On a gate route (setup / login / authorize) the
- * state endpoints answer 401, so an entry there would be a button that can only fail — and the guard is
- * otherwise untouched: `resolveLanding` / `landingRedirect` still decide every redirect exactly as Task 16
- * wrote them, from the same two inputs.
+ * All three are mounted only where they can be used. On `/setup` and `/login` the state endpoints answer
+ * 401, so an entry there would be a button that can only fail. 设置 is the exception, and the exception is
+ * the whole point: a *configured but unauthorised* instance lands on `/authorize`, and that is precisely
+ * the state whose Azure credentials may need fixing — `PUT /api/settings` is writable there (an empty site
+ * password makes `session_ok` true), so hiding the panel made the one working door unreachable and left
+ * deleting the data directory as the only recovery. The ⚙ entry therefore also mounts on the authorize
+ * landing. The two list panels stay browser-only: their endpoints answer 401 anywhere else.
+ *
+ * `resolveLanding` / `landingRedirect` still decide every redirect exactly as Task 16 wrote them, from the
+ * same two inputs; nothing about the gate itself changes here.
  */
 function Shell(props: ShellProps) {
   const navigate = useNavigate();
@@ -108,20 +116,40 @@ function Shell(props: ShellProps) {
   });
 
   /**
-   * Whether the file browser is the screen this instance is showing — and so whether the two state
+   * The landing this instance is showing, or `null` while the first load has not settled.
+   *
+   * One memo for the whole shell: the guard, the navbar entries and the panels all ask the same question,
+   * and two memos that each re-derived it is how a navbar entry and its panel could disagree.
+   */
+  const landing = createMemo<Landing | null>(() => {
+    const cfg = state.config();
+    if (cfg === null) {
+      return null;
+    }
+    return resolveLanding(cfg, state.authenticated());
+  });
+
+  /**
+   * Whether the file browser is the screen this instance is showing — and so whether the two list
    * entries and their panels exist at all.
    *
-   * `redirect() === null` says the current URL is one the guard accepts; `resolveLanding(...) === "browser"`
-   * says the instance is configured enough to serve a listing. Both are needed: a gate route is accepted
-   * by the guard but is not the browser, and the state endpoints would answer 401 there.
+   * `redirect() === null` says the current URL is one the guard accepts; `landing() === "browser"` says
+   * the instance is configured enough to serve a listing. Both are needed: a gate route is accepted by
+   * the guard but is not the browser, and the state endpoints would answer 401 there.
    */
-  const onBrowser = createMemo(() => {
-    const cfg = state.config();
-    if (cfg === null || redirect() !== null) {
-      return false;
-    }
-    return resolveLanding(cfg, state.authenticated()) === "browser";
-  });
+  const onBrowser = createMemo(() => redirect() === null && landing() === "browser");
+
+  /**
+   * Whether the ⚙ entry (and its panel) is on offer here.
+   *
+   * The browser landing, plus the authorize landing: a configured-but-unauthorised instance is exactly
+   * the state whose Azure credentials may need fixing, and `PUT /api/settings` is writable there. See
+   * the class comment. Not `setup`/`login`: on `/setup` the wizard *is* the settings form, and `/login`
+   * is the door to the panel rather than a place beside it.
+   */
+  const onSettings = createMemo(
+    () => redirect() === null && (landing() === "browser" || landing() === "authorize"),
+  );
 
   /**
    * A panel row's click: turn the snapshot into a navigation and hand it to the browser view.
@@ -131,6 +159,25 @@ function Shell(props: ShellProps) {
    */
   function openRow(row: StateRow): void {
     panels.request(panelTarget(row.path, row.kind));
+  }
+
+  /**
+   * 退出登录 — ends the site session and shows the password screen again.
+   *
+   * Offered only when the instance actually asks for a password: on a passwordless site there is no
+   * session to end and the endpoint's cookie clear would be a no-op the visitor could not interpret.
+   * The backend clears the cookie and answers 200 whatever the caller's state, so the navigation is the
+   * whole contract; the guard then sends the visitor to `/login` on the fresh config.
+   */
+  async function logout(): Promise<void> {
+    try {
+      await postLogout();
+    } finally {
+      // Even a failed call leaves the browser where the visitor meant to be: the session is theirs to
+      // abandon, and a 502 from a proxy must not strand them inside an authenticated shell.
+      await state.refreshConfig();
+      navigate("/", { replace: true });
+    }
   }
 
   /** One navbar entry. The button is a toggle, and `PanelStore` is what makes that true. */
@@ -154,25 +201,39 @@ function Shell(props: ShellProps) {
     );
   }
 
+  /**
+   * Whether this landing offers the `kind` entry.
+   *
+   * The two lists need a listing (their endpoints answer 401 anywhere else); 设置 needs only a landing
+   * where `PUT /api/settings` can be saved — see `onSettings`.
+   */
+  function offers(kind: PanelKind): boolean {
+    return kind === "settings" ? onSettings() : onBrowser();
+  }
+
   return (
     <div class={styles.shell}>
       <header class={styles.topbar}>
         <span class={styles.brand}>
-          <Show when={state.config()?.siteLogo}>
-            {/* A logo is free text: an emoji or a URL, whatever the owner typed in settings. */}
-            <span class={styles.logo}>{state.config()?.siteLogo}</span>
-          </Show>
+          <BrandLogo value={state.config()?.siteLogo ?? ""} />
           <span>{state.config()?.siteTitle || "one-go"}</span>
         </span>
-        <Show when={onBrowser()}>
+        <Show when={onSettings() || onBrowser()}>
           {/*
            * The entries come from `PANELS`, so the order on screen is the order the constant declares and
            * a test can pin the two together. Two hand-written `entry(...)` calls would have left `PANELS`
-           * a comment with a test that compared it to itself.
+           * a comment with a test that compared it to itself. `offers` is the per-landing filter: a gate
+           * landing keeps only ⚙, because the two lists would answer 401 there.
            */}
           <nav class={styles.navGroup} aria-label="站点功能">
-            <For each={PANELS}>{(kind) => entry(kind)}</For>
+            <For each={PANELS}>{(kind) => (offers(kind) ? entry(kind) : null)}</For>
           </nav>
+        </Show>
+        <Show when={state.config()?.siteAuthRequired}>
+          {/* Only a site that asks for a password has a session worth ending. */}
+          <button class={styles.nav} type="button" onClick={() => void logout()} title="清除本站会话">
+            退出登录
+          </button>
         </Show>
         <ThemeToggle />
       </header>
@@ -183,17 +244,19 @@ function Shell(props: ShellProps) {
       </Show>
 
       {/*
-       * The three panels, mounted in the shell so they float over the route rather than inside it. Only one
-       * is ever open — `PanelStore` holds a single slot, so opening 最近访问 while 收藏 is open switches
-       * rather than stacks.
+       * The two list panels, mounted in the shell so they float over the route rather than inside it. Only
+       * one of the three is ever open — `PanelStore` holds a single slot, so opening 最近访问 while 收藏 is
+       * open switches rather than stacks.
        */}
       <Show when={onBrowser()}>
         <FavoritesPanel open={panels.isOpen("favorites")} onClose={() => panels.close()} onOpen={openRow} />
         <RecentPanel open={panels.isOpen("recent")} onClose={() => panels.close()} onOpen={openRow} />
+      </Show>
+      <Show when={onSettings()}>
         {/*
-         * The third panel is a form, not a list, and it is the only one that writes anything back: the top
-         * bar's title comes from `/api/config`, so the shell hands it the same `refreshConfig` the wizard
-         * and the login page use — otherwise a saved title would appear only after a refresh.
+         * The settings panel is a form, not a list, and it is the only one that writes anything back: the
+         * top bar's title comes from `/api/config`, so the shell hands it the same `refreshConfig` the
+         * wizard and the login page use — otherwise a saved title would appear only after a refresh.
          * `authorized` is the same flag the landing guard reads, so the panel's 已连接 / 未连接 can never
          * disagree with the screen the guard would show.
          */}
@@ -205,6 +268,37 @@ function Shell(props: ShellProps) {
         />
       </Show>
     </div>
+  );
+}
+
+/**
+ * The top bar's logo (spec §2 goal 8: Logo 可配置).
+ *
+ * The setting is free text — an emoji, a word, or an image address — and the wizard, the panel and the
+ * README all promise 图片地址, so an address is drawn as an `<img>` and anything else as a text node.
+ * A URL that fails to load falls back to the text rather than leaving the browser's broken-image glyph
+ * in the bar, which is what makes the promise safe when the owner mistypes it.
+ */
+function BrandLogo(props: { value: string }): JSX.Element {
+  const [broken, setBroken] = createSignal(false);
+  const src = createMemo(() => logoImage(props.value));
+  // A new address is a new attempt: the old failure must not stick to the value typed after it.
+  createEffect(() => {
+    src();
+    setBroken(false);
+  });
+  return (
+    <Show
+      when={src() !== null && !broken()}
+      fallback={<Show when={props.value !== ""}><span class={styles.logo}>{props.value}</span></Show>}
+    >
+        <img
+          class={styles.logoImg}
+          src={src() ?? ""}
+          alt=""
+          onError={() => setBroken(true)}
+        />
+    </Show>
   );
 }
 

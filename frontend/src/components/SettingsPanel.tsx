@@ -76,9 +76,8 @@ interface Loaded {
  *
  * **A blank field means keep, and that includes the site password.** `PUT /api/settings` filters empty
  * values through `keep_if_empty`, so an empty `sitePassword` cannot remove a password — it leaves it
- * exactly where it was. The wizard behaves the opposite way (it writes every field verbatim, so there a
- * blank really does clear, and `SetupView` says 留空将清除 and asks for a tick). The copy here says
- * 留空表示保持不变 and states the consequence: to drop the password you delete the data directory and
+ * exactly where it was. The wizard now reads its two secret fields the same way, so both forms say
+ * 留空表示保持不变 and both state the consequence: to drop the password you delete the data directory and
  * re-initialize. There is deliberately no "clear password" affordance, because there is no such write.
  *
  * **Four of these fields are credentials, and changing one logs the drive out.** A stored refresh token
@@ -103,26 +102,23 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
   /** The tick that authorises a save that would drop the refresh token. */
   const [confirmReauth, setConfirmReauth] = createSignal(false);
   /**
-   * Set once a save on this panel is known to have dropped the refresh token.
+   * Set once a save on this panel is known to have dropped the refresh token, so the banner can name the
+   * one action that fixes it while the form stays on screen.
    *
-   * What it drives: the 已连接 / 未连接 row and the re-authorize banner, and one deliberate omission.
-   * A credential change deletes `meta:refresh_token`, so `/api/config` now reports
-   * `authorized: false` while `setupRequired` stays false (it means *never configured* — see
-   * `client_id_is_empty` in `src/web/api.rs`). Task 16's guard would therefore send a visitor who
-   * reloads to the 授权引导页, which is the right answer for a page load but a bad one mid-save: it
-   * unmounts this panel, and the owner loses the form they were looking at along with the 重新授权
-   * button that fixes it. So after a credential change the panel keeps its own answer (`authorized:
-   * false` here, and the banner), does not re-read the config, and leaves the guard alone until the
-   * page actually reloads — which the 重新授权 click makes it do.
+   * It is a *display* flag, nothing more: the 已连接 / 未连接 row and the re-authorize notice read it, and
+   * it is never cleared because the only way back to authorised is `/api/auth/start`, a full page
+   * navigation that remounts everything anyway. So "true until reload" is never a lie.
    *
-   * It is deliberately never cleared, not even when the panel is reopened: `GET /api/settings` cannot
-   * report `authorized` (that is a `/api/config` field), and the only way back to authorised is
-   * `/api/auth/start`, which is a full page navigation that remounts everything anyway. So "true until
-   * reload" is never a lie — the token really is gone for as long as this document lives.
+   * It used to also suppress `refreshConfig()`, on the theory that re-reading the config would flip
+   * `setupRequired` and bounce the owner out of the panel mid-save. That premise is gone: `/api/config`
+   * keys `setupRequired` on "never configured" (`client_id_is_empty` in `src/web/api.rs`), which a
+   * dropped token does not change. The save now refreshes like any other, so the connection row shows
+   * the server's answer rather than a locally-held guess — and if the guard does move the visitor to the
+   * 授权引导页, this panel is still mounted there (see `onSettings` in `App.tsx`), banner and all.
    */
   const [reauthRequired, setReauthRequired] = createSignal(false);
 
-  /** The connection row's answer: what the shell knows, unless this panel just broke it deliberately. */
+  /** The connection row's answer: what the shell knows, sharpened by a save this panel just made. */
   const connected = createMemo(() => props.authorized && !reauthRequired());
 
   /**
@@ -216,14 +212,12 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
       setConfirmReauth(false);
       setSaved(true);
       if (wouldDropToken) {
-        // Deliberately NOT `refreshConfig()` — see `reauthRequired`. The panel states the new connection
-        // state itself and points at the one action that fixes it.
         setReauthRequired(true);
-      } else {
-        // The top bar reads its title from `/api/config`, which only the shell owns; without this the new
-        // title would appear after a refresh rather than now.
-        await props.refreshConfig();
       }
+      // Always, including after a credential change: the top bar reads its title from `/api/config`,
+      // which only the shell owns, and `setupRequired` no longer moves when a token is dropped, so a
+      // refresh cannot bounce the owner out of the form they are standing in. See `reauthRequired`.
+      await props.refreshConfig();
     } catch (reason: unknown) {
       // A rejected body changes nothing on the server — the backend validates before it writes — so the
       // form is left exactly as it was typed and the owner can fix the field the message names.

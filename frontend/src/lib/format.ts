@@ -31,6 +31,27 @@ export function formatSize(bytes: number | null): string {
   return `${text} ${UNITS[unit]}`;
 }
 
+/**
+ * The site logo as an image URL, or `null` when the value is not one.
+ *
+ * The setting is documented (README, the wizard and the panel) as accepting 一个 emoji，或图片地址, so the
+ * top bar has to cope with both. An address becomes an `<img>`; anything else — an emoji, a word — stays
+ * a text node, which is what an emoji needs and is the honest fallback.
+ *
+ * Two spellings count as an address: an absolute `http(s)` URL, and a root-relative path (`/logo.png`).
+ * Neither can be mistaken for the other kind of value, because an emoji or a word never starts with `/`
+ * and never carries a scheme. Any other scheme (`javascript:`, `data:`) is refused outright — the value
+ * ends up in an `img src`, and only an image protocol belongs there.
+ */
+export function logoImage(value: string): string | null {
+  const trimmed = value.trim();
+  if (trimmed.startsWith("/")) {
+    // A root-relative path, but not `//host/path`, which is a scheme-relative URL the owner did not mean.
+    return trimmed.startsWith("//") ? null : trimmed;
+  }
+  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+}
+
 /** Drops a trailing `.0` so 2 MB reads as "2 MB", not "2.0 MB". */
 function trimZero(text: string): string {
   return text.endsWith(".0") ? text.slice(0, -2) : text;

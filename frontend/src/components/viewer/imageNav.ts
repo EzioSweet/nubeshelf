@@ -10,17 +10,12 @@
  * tests.
  */
 
-import { displayName, normalizeDrivePath } from "../../lib/path";
+import { displayName, sameName } from "../../lib/path";
 import type { Item } from "../../types";
 
 /** The images of a listing, in the order given. */
 export function imageSequence(items: readonly Item[]): Item[] {
   return items.filter((item) => item.kind === "image");
-}
-
-/** The one fold that lets two spellings of the same name be compared. */
-function fold(value: string): string {
-  return normalizeDrivePath(value).normalize("NFC").toLocaleLowerCase();
 }
 
 /**
@@ -45,8 +40,8 @@ export function nextImage(items: readonly Item[], currentPath: string, delta: nu
   if (images.length === 0) {
     return null;
   }
-  const wanted = fold(displayName(currentPath));
-  const index = images.findIndex((item) => fold(item.name) === wanted);
+  const wanted = displayName(currentPath);
+  const index = images.findIndex((item) => sameName(item.name, wanted));
   if (index === -1) {
     return images[0] ?? null;
   }

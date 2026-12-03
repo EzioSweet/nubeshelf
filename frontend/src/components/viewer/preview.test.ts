@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import { describePreviewFailure, findItem, itemPath, previewPath, viewerFor, viewerForPath } from "./preview";
+import { describePreviewFailure, findItem, previewPath, viewerFor, viewerForPath, wantsThumbnail } from "./preview";
 import { apiUrl, ApiError } from "../../api/client";
+import { childPath } from "../../lib/path";
 import { sortItems } from "../../lib/sort";
 import type { Item, ItemKind } from "../../types";
 
@@ -16,13 +17,14 @@ function item(name: string, kind: ItemKind, dir = "/相册"): Item {
   };
 }
 
-describe("itemPath", () => {
-  it("joins a listing entry onto the directory it came from", () => {
-    expect(itemPath("/相册", "a.jpg")).toBe("/相册/a.jpg");
-  });
-
-  it("does not double the separator at the drive root", () => {
-    expect(itemPath("/", "a.jpg")).toBe("/a.jpg");
+describe("wantsThumbnail", () => {
+  it("asks for a thumbnail only where the drive has one worth showing", () => {
+    // Spec §7.3 names images and videos; a folder, a document and a track keep the emoji icon.
+    expect(wantsThumbnail("image")).toBe(true);
+    expect(wantsThumbnail("video")).toBe(true);
+    for (const kind of ["folder", "audio", "file"] as const) {
+      expect(wantsThumbnail(kind)).toBe(false);
+    }
   });
 });
 
@@ -71,9 +73,20 @@ describe("viewerFor", () => {
 
   it("follows the extension, not the kind, for a file", () => {
     // Graph classifies by facets, so a `.pdf` can arrive as `file` — and a `.jpg` the drive failed to
-    // tag would still be an image worth showing rather than a wall of bytes.
-    expect(viewerFor({ ...item("scan.pdf", "file"), kind: "file" })).toBe("pdf");
-    expect(viewerFor({ ...item("photo.heic", "file"), kind: "image" })).toBe("image");
+    // tag would still be an image worth showing rather than a wall of bytes. The `kind` here is what
+    // the helper already sets; re-setting it in the spread would make the case assert nothing (M8).
+    expect(viewerFor(item("scan.pdf", "file"))).toBe("pdf");
+    expect(viewerFor(item("photo.heic", "file"))).toBe("image");
+    // …and a drive-tagged image goes to the lightbox whatever its suffix says.
+    expect(viewerFor(item("photo.bin", "image"))).toBe("image");
+  });
+
+  it("does not mistake a TypeScript file for an MPEG-TS video", () => {
+    // `.ts` means both things. The extension table drops it, so a `main.ts` gets the text preview;
+    // a real MPEG-TS still plays because the drive's own `kind` decides first.
+    expect(viewerFor(item("main.ts", "file"))).toBe("text");
+    expect(viewerForPath("/code/main.ts")).toBe("text");
+    expect(viewerFor(item("clip.ts", "video"))).toBe("video");
   });
 
   it("is case-insensitive about the suffix", () => {
@@ -168,7 +181,7 @@ describe("describePreviewFailure", () => {
 describe("the item a preview param names", () => {
   it("round-trips a nasty path from the query into a listed entry", () => {
     const items = [item("100% #1.mp4", "video")];
-    const query = { preview: itemPath("/相册", "100% #1.mp4") };
+    const query = { preview: childPath("/相册", "100% #1.mp4") };
     expect(findItem(items, previewPath(query))?.name).toBe("100% #1.mp4");
   });
 });

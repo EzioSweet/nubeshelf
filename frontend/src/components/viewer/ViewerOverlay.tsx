@@ -7,8 +7,9 @@ import { ImageLightbox } from "./ImageLightbox";
 import { PdfPreview } from "./PdfPreview";
 import { TextPreview } from "./TextPreview";
 import { imageSequence, nextImage } from "./imageNav";
-import { findItem, itemPath, VIEWER_LABELS, viewerFor, viewerForPath, type ViewerKind } from "./preview";
-import { displayName, joinPath } from "../../lib/path";
+import { findItem, VIEWER_LABELS, viewerFor, viewerForPath, type ViewerKind } from "./preview";
+import { downloadUrl } from "../../api/preview";
+import { childPath, displayName, joinPath, sameName } from "../../lib/path";
 import { FavoritesContext } from "../../stores/favorites";
 import { PanelContext } from "../../stores/panel";
 import { touchRecent } from "../../stores/recent";
@@ -251,6 +252,20 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
   });
 
   /**
+   * The saved-to-disk link for the file on screen (spec §2 goal 6: 文件下载（保留原始文件名）).
+   *
+   * A real `<a href>` with `download`, not a fetch-and-blob: the backend sets
+   * `Content-Disposition: attachment` from the file's own name, so the browser keeps the name and
+   * streams the bytes without them ever passing through this page's memory — which matters for the
+   * multi-gigabyte file this is the only way to get.
+   *
+   * It lives in the overlay header rather than on the card for the same reason the heart does: the card
+   * is a `<button>`, and a nested anchor is invalid HTML and unreachable by keyboard. Here it is a
+   * focusable control in its own right, next to 关闭.
+   */
+  const downloadHref = createMemo(() => (path() === "" ? "" : downloadUrl(path())));
+
+  /**
    * One arrow press, in either direction, whether it came from a key or a chevron.
    *
    * The new path is built from `props.dir` — the directory on screen — plus the neighbour's name, not
@@ -263,7 +278,7 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
     if (next === null) {
       return;
     }
-    const nextPath = itemPath(props.dir, next.name);
+    const nextPath = childPath(props.dir, next.name);
     setPath(nextPath);
     props.onNavigate(nextPath);
   }
@@ -282,8 +297,8 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
     if (images.length === 0) {
       return "";
     }
-    const wanted = name().normalize("NFC").toLocaleLowerCase();
-    const index = images.findIndex((each) => each.name.normalize("NFC").toLocaleLowerCase() === wanted);
+    const wanted = name();
+    const index = images.findIndex((each) => sameName(each.name, wanted));
     return index === -1 ? "" : `${index + 1} / ${images.length}`;
   });
 
@@ -313,6 +328,14 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
         if (panelOpen()) {
           break;
         }
+        // Fullscreen first, close second — the convention every video control follows. This listener runs
+        // in the capture phase on `window`, i.e. *before* xgplayer's own `document` listener, so without
+        // this branch Esc on a fullscreen video tore the whole overlay down and the visitor lost the
+        // file they were watching on the way out of a mode they could have left with the same key.
+        if (exitFullscreenIfActive()) {
+          event.stopPropagation();
+          break;
+        }
         // Stop the player from also acting on it (it would try to leave fullscreen on its way out).
         event.stopPropagation();
         props.onClose();
@@ -337,6 +360,34 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
 
   window.addEventListener("keydown", onKeyDown, true);
   onCleanup(() => window.removeEventListener("keydown", onKeyDown, true));
+
+  /**
+   * Leaves element fullscreen if something is in it, and says whether it did.
+   *
+   * `document.fullscreenElement` is the whole test — the player's own control sets it through the
+   * standard API (xgplayer uses `requestFullscreen` on its root). The promise is deliberately not
+   * awaited: the key handling must not stall on it, and a rejection (a user-gesture requirement, a
+   * document already gone) is a fullscreen that stays on screen, which is what would have happened
+   * without this branch at all.
+   */
+  function exitFullscreenIfActive(): boolean {
+    const active = document.fullscreenElement ?? (document as { webkitFullscreenElement?: Element }).webkitFullscreenElement;
+    if (!active) {
+      return false;
+    }
+    const exit = document.exitFullscreen?.bind(document) as (() => Promise<void>) | undefined;
+    if (exit) {
+      void exit().catch(() => undefined);
+      return true;
+    }
+    // The webkit-prefixed element implies the prefixed exit; without it, fall through and close.
+    const webkitExit = (document as { webkitExitFullscreen?: () => void }).webkitExitFullscreen;
+    if (webkitExit) {
+      webkitExit.call(document);
+      return true;
+    }
+    return false;
+  }
 
   /**
    * The page behind must not scroll while a modal covers it.
@@ -384,6 +435,23 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
                * favourite on, so the button arrives disabled rather than hidden.
                */}
               <FavoriteButton snapshot={favoriteTarget()} />
+              {/*
+               * 下载 — the file saved to disk under its own name (spec §2 goal 6, §7.3's 悬停操作).
+               * A plain anchor with `download`, so the browser streams it and keeps the name the
+               * backend put in `Content-Disposition`; a fetch-and-blob would buffer a multi-gigabyte
+               * file in the page for no benefit. Reachable by keyboard because it is a real link.
+               */}
+              <Show when={downloadHref() !== ""}>
+                <a
+                  class={styles.download}
+                  href={downloadHref()}
+                  download=""
+                  title="下载（保留原始文件名）"
+                  aria-label={`下载 ${name()}`}
+                >
+                  下载
+                </a>
+              </Show>
               <button class={styles.close} type="button" onClick={() => props.onClose()} title="关闭（Esc）">
                 关闭
               </button>

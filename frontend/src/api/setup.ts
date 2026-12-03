@@ -80,6 +80,12 @@ export interface SetupForm {
  * The backend deserialises every field with `#[serde(default)]` and writes the whole `Settings`
  * struct, so an omitted key silently stores an empty value: leaving `siteLogo` out would wipe the
  * logo. The type makes that impossible to get wrong by accident.
+ *
+ * Two fields excepted by the backend itself: `clientSecret` and `sitePassword` are read as
+ * *keep-if-empty*, exactly as `PUT /api/settings` reads them, because neither is ever echoed back and
+ * so both are always blank on a returning owner's form. There used to be a UI-side guard for this
+ * (`setupSubmitBlockers`, a tick per destructive field); it is gone because the write is no longer
+ * destructive, and a confirmation for a hazard the server no longer has teaches the wrong rule.
  */
 export interface SetupPayload {
   tenant: string;
@@ -96,9 +102,9 @@ export interface SetupPayload {
  * Builds the form's starting values from the `/api/config` prefill.
  *
  * Two fields can never come from the server: `clientSecret` (the secret is not on the wire —
- * `hasClientSecret` only says that one is stored) and `sitePassword`. Both start empty, so on a
- * configured instance a returning owner's form is blank in both of the two fields where blank means
- * *clear* — which is what `setupSubmitBlockers` exists to catch.
+ * `hasClientSecret` only says that one is stored) and `sitePassword`. Both start empty, and both are
+ * now submitted as "keep what is stored" — the backend treats a blank in either field as no change,
+ * so the untouched form is safe rather than destructive.
  */
 export function setupFormFromPrefill(prefill: Prefill, origin: string): SetupForm {
   return {
@@ -111,53 +117,6 @@ export function setupFormFromPrefill(prefill: Prefill, origin: string): SetupFor
     siteLogo: prefill.siteLogo,
     streamMode: prefill.streamMode,
   };
-}
-
-/**
- * Why a submit must not go out as it stands, or `[]` when it may.
- *
- * `POST /api/setup` writes every field verbatim — it has no keep-if-empty rule, unlike
- * `PUT /api/settings` — so a blank field overwrites whatever is stored. Two of the eight fields are
- * secrets that the server never echoes back, which means both of them start empty on a returning
- * owner's form and the harmless-looking "edit the title, save" path is the destructive one:
- *
- * - `clearsClientSecret` — a blank `clientSecret` wipes the stored Azure secret, and the drive then
- *   fails at the next token refresh with an opaque Microsoft error.
- * - `clearsSitePassword` — a blank `sitePassword` wipes the site password, which is worse: the
- *   instance goes from password-protected to readable by anyone on the internet, silently. This is
- *   what an owner does when the landing guard drops them on `/setup` after a credential change and
- *   they press 保存 to get back to normal.
- *
- * Both are detectable from the flags `/api/config` already sends: `prefill.hasClientSecret` for the
- * secret, `siteAuthRequired` for the password (`!settings.site_password.is_empty()` in
- * `src/web/api.rs`). So the view asks for an explicit tick per field rather than trusting the hint
- * text, and the decision stays a tested function.
- *
- * Only a truly empty field counts: the secret and the password are submitted untrimmed, so whitespace
- * is stored and does not clear anything.
- */
-export type SetupSubmitBlocker = "clearsClientSecret" | "clearsSitePassword";
-
-/**
- * Every clear this form/prefill pair would cause, in the order the fields appear on the form.
- *
- * A list, not a single value: on a configured instance both secrets are stored and both fields are
- * blank, and an owner who ticks only for the one the view happened to name would still wipe the
- * other. `siteAuthRequired` is a separate argument because it comes from `Config`, not from `Prefill`.
- */
-export function setupSubmitBlockers(
-  form: SetupForm,
-  prefill: Prefill,
-  siteAuthRequired: boolean,
-): SetupSubmitBlocker[] {
-  const blockers: SetupSubmitBlocker[] = [];
-  if (prefill.hasClientSecret && form.clientSecret === "") {
-    blockers.push("clearsClientSecret");
-  }
-  if (siteAuthRequired && form.sitePassword === "") {
-    blockers.push("clearsSitePassword");
-  }
-  return blockers;
 }
 
 /** Turns the form into the full payload. See `SetupPayload` for why nothing may be left out. */
@@ -192,6 +151,17 @@ export function postLogin(password: string): Promise<{ ok: boolean }> {
     method: "POST",
     body: JSON.stringify({ password }),
   });
+}
+
+/**
+ * `POST /api/logout`: clears the session cookie.
+ *
+ * The cookie lives seven days, so without this call a signed-out browser stays signed in until it
+ * expires. The endpoint answers 200 whatever the caller's state, so there is nothing to handle here
+ * beyond the envelope failure the shared client already turns into an `ApiError`.
+ */
+export function postLogout(): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>("/api/logout", { method: "POST" });
 }
 
 /** The address that starts the Microsoft sign-in; the browser follows the 302 itself. */

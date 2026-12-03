@@ -43,11 +43,24 @@
   text-overflow: ellipsis;
 }
 
-/* The logo is free text from settings — an emoji, or a URL nobody should see spelled out in full. */
+/* The logo is free text from settings — an emoji or a word nobody should see spelled out in full. */
 .logo {
   max-width: 8rem;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/*
+ * The same setting when it holds an image address instead of an emoji: a small square, capped so a
+ * 4000×4000 upload cannot stretch the bar. `flex: none` keeps it from being squeezed by a long title.
+ */
+.logoImg {
+  display: block;
+  width: 1.5rem;
+  height: 1.5rem;
+  flex: none;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
 }
 
 /*

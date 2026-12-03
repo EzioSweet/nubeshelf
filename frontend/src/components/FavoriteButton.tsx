@@ -12,8 +12,6 @@ export interface FavoriteButtonProps {
    * (a deep link), and because the four fields are all this button has ever needed.
    */
   snapshot: ItemSnapshot;
-  /** Renders as an icon-only square instead of a labelled button. */
-  icon?: boolean;
 }
 
 /**
@@ -29,6 +27,10 @@ export interface FavoriteButtonProps {
  *
  * An empty `itemId` disables the button rather than hiding it: the file is real, but it cannot be keyed on
  * the server, and a control that silently refuses is worse than one that visibly cannot be used.
+ *
+ * There is one shape, the icon-only square, because that is the only place it is ever rendered (the
+ * overlay header and the audio bar). A `icon?: boolean` prop used to select a labelled variant no caller
+ * asked for; an unreachable branch is a branch no test can cover.
  *
  * ### The third state: not yet known
  *
@@ -72,7 +74,7 @@ export function FavoriteButton(props: FavoriteButtonProps): JSX.Element {
   return (
     <button
       type="button"
-      class={props.icon === false ? styles.button : styles.icon}
+      class={styles.icon}
       // `aria-pressed` rather than a label swap alone: the glyph says the same thing visually, and a
       // screen reader announcing "收藏, 已按下" is clearer than one announcing a word change. While the
       // answer is unknown the attribute is dropped rather than set false — a `false` there would be the

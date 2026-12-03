@@ -22,6 +22,7 @@
  */
 
 import { putProgress } from "../api/state";
+import { ApiError } from "../api/client";
 import type { Progress } from "../types";
 
 /** The interval the spec names for a progress report while playing (spec §7.3). */
@@ -33,17 +34,38 @@ export const REPORT_INTERVAL_MS = 10_000;
  * The id is the OneDrive item id, not a path (spec §6.8) — a rename keeps the position attached to
  * the file rather than to its name.
  *
- * Failures are deliberately swallowed. A progress report is a background write on a media pipeline:
- * a 401 (the site session expired mid-film) or a 502 from the store must not pause playback, paint an
- * error over a working video, or reject an unhandled promise. The next report tries again, and the
- * worst outcome is that this stretch of watching is not remembered.
+ * Failures never reach the player. A progress report is a background write on a media pipeline: a 401
+ * (the site session expired mid-film) or a 502 from the store must not pause playback, paint an error
+ * over a working video, or reject an unhandled promise. They are *logged*, though, for the same reason
+ * `touchRecent` logs: a dead session silences every later report for the rest of the session, and a
+ * visitor whose progress has quietly stopped being saved has no way to learn that from the UI. The next
+ * report tries again; the worst outcome is that this stretch of watching is not remembered.
  */
 export function reportProgress(itemId: string, positionMs: number, durationMs: number): Promise<unknown> {
   if (itemId === "") {
     // The backend answers 400 for an empty id; there is nothing to save, so there is nothing to try.
     return Promise.resolve(null);
   }
-  return putProgress(itemId, positionMs, durationMs).catch(() => null);
+  return putProgress(itemId, positionMs, durationMs).catch((reason: unknown) => {
+    const message = progressFailureMessage(reason);
+    if (message !== null) {
+      console.warn("[progress]", message);
+    }
+    return null;
+  });
+}
+
+/**
+ * What a failed progress write means, or `null` for "say nothing".
+ *
+ * Same shape as `recentFailureMessage`: branch on `ApiError.code`, and surface only the failure the
+ * visitor can act on. A 502 from the store is not worth a line on every ten-second tick, and a 404 for
+ * a file deleted mid-play is a fact about the file, not a problem with the session.
+ */
+export function progressFailureMessage(reason: unknown): string | null {
+  return reason instanceof ApiError && reason.code === "unauthorized"
+    ? "登录已过期，播放进度未保存。"
+    : null;
 }
 
 /**

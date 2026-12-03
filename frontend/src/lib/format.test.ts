@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { formatDate, formatAgo, formatClock, formatSize, kindIcon, kindLabel } from "./format";
+import { formatDate, formatAgo, formatClock, formatSize, kindIcon, kindLabel, logoImage } from "./format";
 import type { ItemKind } from "../types";
 
 describe("formatSize", () => {
@@ -142,5 +142,36 @@ describe("kindLabel", () => {
       expect(kindLabel(kind)).not.toBe("");
     }
     expect(kindLabel("folder")).toBe("文件夹");
+  });
+});
+
+describe("logoImage", () => {
+  it("reads an absolute http(s) address as an image", () => {
+    expect(logoImage("https://cdn.example.com/logo.png")).toBe("https://cdn.example.com/logo.png");
+    expect(logoImage("http://10.0.0.5:8080/a.png")).toBe("http://10.0.0.5:8080/a.png");
+    expect(logoImage("  https://example.com/x.png  ")).toBe("https://example.com/x.png");
+  });
+
+  it("reads a root-relative path as an image", () => {
+    expect(logoImage("/logo.png")).toBe("/logo.png");
+  });
+
+  it("leaves an emoji or a word as text", () => {
+    for (const text of ["", "   ", "🗂️", "云", "My Drive"]) {
+      expect(logoImage(text)).toBeNull();
+    }
+  });
+
+  it("refuses every scheme that is not an image protocol", () => {
+    // The value ends up in an `<img src>`, so nothing that could be read as script or as inline content
+    // of another document belongs there.
+    for (const hostile of [
+      "javascript:alert(1)",
+      "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
+      "//evil.example/logo.png",
+      "HTTPSX://example/logo.png",
+    ]) {
+      expect(logoImage(hostile)).toBeNull();
+    }
   });
 });

@@ -70,9 +70,10 @@ export function videoPlayerOptions(el: HTMLElement, path: string, resume: Player
       cachedColor: "var(--surface-hover)",
       volumeColor: "var(--accent)",
     },
-    // The two stock extras this UI must not offer: a save button (the drive is read-only by design, and
-    // `/api/stream?download=1` is not wired to anything here) and a screenshot of someone's video.
-    // Picture-in-picture stays: it is the one control that helps a single-window drive.
+    // The two stock extras this UI must not offer: a save button (the player would save from the CDN's
+    // own URL, which loses the file name — 下载 lives in the overlay header instead, pointed at
+    // `/api/stream?path=…&download=1`, where the backend sets `Content-Disposition`) and a screenshot of
+    // someone's video. Picture-in-picture stays: it is the one control that helps a single-window drive.
     download: false,
     screenShot: false,
     pip: true,

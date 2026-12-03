@@ -8,11 +8,12 @@
  * submitting them empty, and the panel can promise 留空表示保持不变 and have it be true for every field
  * on the form.
  *
- * That promise is the exact opposite of the wizard's. `POST /api/setup` writes all eight fields
- * verbatim, so there a blank `clientSecret` clears the stored secret and a blank `sitePassword`
- * clears the password — which is why `api/setup.ts` says 留空将清除 and asks for a confirmation before
- * either. The settings panel must never say that: an empty `sitePassword` here cannot clear anything,
- * so the panel states that a password can be changed but not removed.
+ * The wizard follows the same rule for the same two fields. `POST /api/setup` used to write all eight
+ * fields verbatim, so there a blank `clientSecret` cleared the stored secret and a blank `sitePassword`
+ * cleared the password — an asymmetry that made "open the wizard, change the title, save" a destructive
+ * action, since neither secret is ever echoed back and so both fields always start blank. The backend now
+ * keeps a blank in either field on both endpoints, so both forms can promise 留空表示保持不变 and mean it,
+ * and both state that a site password can be changed but never removed.
  *
  * Nothing here imports Solid, for the reason `settingsValidation.test.ts` exists: the three rules
  * (blank omitted, blank secret never submitted, unknown mode refused) are worth testing without a

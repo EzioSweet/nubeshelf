@@ -32,7 +32,8 @@
 }
 
 .play,
-.close {
+.close,
+.download {
   flex: none;
   padding: var(--space-1) var(--space-3);
   border: 1px solid var(--border);
@@ -44,6 +45,12 @@
   cursor: pointer;
 }
 
+/* An anchor, so it must be told to read as the button next to it. */
+.download {
+  text-decoration: none;
+  white-space: nowrap;
+}
+
 .play {
   min-width: 2.5rem;
   border-color: var(--accent);
@@ -53,7 +60,8 @@
 }
 
 .play:hover,
-.close:hover {
+.close:hover,
+.download:hover {
   background: var(--surface-hover);
   color: var(--text);
 }

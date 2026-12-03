@@ -6,7 +6,7 @@ import { Breadcrumb } from "../components/Breadcrumb";
 import { FileList } from "../components/FileList";
 import { LockModal } from "../components/LockModal";
 import { ViewerOverlay } from "../components/viewer/ViewerOverlay";
-import { itemPath, PREVIEW_PARAM, previewPath } from "../components/viewer/preview";
+import { PREVIEW_PARAM, previewPath } from "../components/viewer/preview";
 import { createBrowserStore } from "../stores/browser";
 import { usePanels } from "../stores/panel";
 import { childPath, decodeSplatParam, encodeApiPath, parentPath } from "../lib/path";
@@ -127,7 +127,7 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
       navigate(encodeApiPath(childPath(store.state.path, item.name)));
       return;
     }
-    setSearchParams({ [PREVIEW_PARAM]: itemPath(store.state.path, item.name) });
+    setSearchParams({ [PREVIEW_PARAM]: childPath(store.state.path, item.name) });
   }
 
   /**
@@ -269,7 +269,7 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
     if (state.loading && state.items.length === 0) {
       return <p class={styles.stateText}>加载中…</p>;
     }
-    return <FileList items={state.items} mode={mode()} onOpen={open} />;
+    return <FileList items={state.items} dir={state.path} mode={mode()} onOpen={open} />;
   }
 
   return (

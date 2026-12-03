@@ -4,27 +4,23 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 /**
- * The 留空表示保持不变 / 留空将清除 rule, pinned at the source level.
+ * The 留空表示保持不变 rule, pinned at the source level.
  *
- * The two forms look alike and mean opposite things, because the two endpoints read an empty string
- * differently:
+ * Both settings writes now read a blank secret as *keep*, and that agreement is the point. `POST /api/setup`
+ * used to write all eight fields verbatim while `PUT /api/settings` ran the two secrets through
+ * `keep_if_empty`, and the asymmetry was the root of a whole class of trap: neither secret is ever echoed
+ * back, so both wizard fields always start blank on a returning owner's form, and the harmless-looking
+ * "edit the title, save" path wiped the Azure secret and — worse — the site password, silently turning a
+ * protected instance world-readable. The UI stood in front of that with a confirmation tick per field.
+ * The write is no longer destructive, so the ticks are gone, and this file exists to keep it that way:
  *
- * - `PUT /api/settings` runs `sitePassword`, `tenant` and `clientSecret` through `keep_if_empty`
- *   (`src/web/api.rs`), so a blank field **keeps** what is stored. The panel therefore says
- *   留空表示保持不变, and states that a site password can be changed but never removed.
- * - `POST /api/setup` writes all eight fields verbatim, so a blank field **clears** what is stored.
- *   The wizard therefore says 留空将清除 and demands a tick before it lets either secret through.
+ * - swap either endpoint back to verbatim and the copy assertions below fail, because the words on screen
+ *   would then be a lie about what a save does;
+ * - reintroduce a confirm-tick for a blank secret and the "nothing to confirm" assertions fail, because a
+ *   confirmation for a hazard the server no longer has teaches the wrong rule.
  *
- * The ledger flagged this as the copy that "getting backwards is a bug", and it is the kind of bug
- * nobody notices: swap the two words and both forms still save, still show 已保存, and one of them
- * now wipes a credential the owner meant to keep. The pure halves are covered by
- * `settingsValidation.test.ts` and `setup.test.ts`; what nothing else could catch is the *words on
- * screen*, and a component test would need a DOM this suite does not have. So this reads the two
- * sources the way `index.test.ts` and `styles/layers.test.ts` read theirs.
- *
- * Comments are stripped before anything is matched (`code`), for two reasons: a prose mention of the
- * other form's copy — the panel explains the wizard's rule at length — must not satisfy an assertion
- * about the panel, and the same mention must not *fail* one.
+ * Comments are stripped before anything is matched (`code`), for two reasons: a prose mention of the other
+ * form's copy must not satisfy an assertion about a component, and the same mention must not *fail* one.
  */
 const panel = readFileSync(fileURLToPath(new URL("./components/SettingsPanel.tsx", import.meta.url)), "utf8");
 const wizard = readFileSync(fileURLToPath(new URL("./views/SetupView.tsx", import.meta.url)), "utf8");
@@ -37,82 +33,99 @@ function code(text: string): string {
 const panelCode = code(panel);
 const wizardCode = code(wizard);
 
-describe("the settings panel promises keep-on-blank", () => {
+describe("both settings writes promise keep-on-blank", () => {
   it("says 留空表示保持不变 on the fields that are prefilled", () => {
     // The site password, the Azure section's lead-in, and the secret's hint.
     expect(panelCode.match(/留空表示保持不变/g)?.length).toBeGreaterThanOrEqual(3);
   });
 
-  it("never says 留空将清除, which would be a lie about PUT /api/settings", () => {
-    // An empty `sitePassword` cannot clear anything here, and an empty `clientSecret` cannot either:
-    // both run through `keep_if_empty`. Promising a clear would be worse than saying nothing, because
-    // the owner would believe the credential was removed and leave it in place.
-    expect(panelCode).not.toContain("留空将清除");
+  it("says the same thing in the wizard, in the wizard's own words", () => {
+    // 留空保持不变 (placeholder) for the secret, and 留空表示保持不变 for the password when one is set.
+    expect(wizardCode).toContain("留空保持不变");
+    expect(wizardCode).toContain("留空表示保持已保存的那个");
+    expect(wizardCode).toContain("留空表示保持不变");
   });
 
-  it("still states that a site password can be changed but not removed", () => {
-    // Task 12's ledger rule: no clear-password affordance, and copy that matches.
+  it("neither form promises a clear, because neither write can perform one", () => {
+    // An empty `sitePassword` cannot clear anything on either endpoint, and neither can an empty
+    // `clientSecret`. Promising a clear would be worse than saying nothing: the owner would believe the
+    // credential was removed and leave it in place.
+    expect(panelCode).not.toContain("留空将清除");
+    expect(wizardCode).not.toContain("留空将清除");
+  });
+
+  it("still states, in both places, that a site password can be changed but not removed", () => {
+    // Task 12's ledger rule, now true of both forms because both read a blank as keep.
     expect(panelCode).toContain("口令只能修改，不能清除");
+    expect(wizardCode).toContain("口令只能修改，不能清除");
+  });
+
+  it("states the honest recovery route in both places", () => {
+    // There is no clear-password write anywhere, so the only way out is the data directory.
+    expect(panelCode).toContain("停止服务并删除数据目录");
+    expect(wizardCode).toContain("停止服务并删除数据目录");
   });
 
   it("does not offer a control that clears the password", () => {
-    // Task 12's ledger rule again, from the other side: `PUT /api/settings` has no clear-password
-    // write, so a control promising one could only lie. A future "just add a checkbox" change would
-    // put 将清除 and 口令 on the same line of this component, which is what this refuses.
-    expect(panelCode).not.toMatch(/将清除[^\n]*口令/);
-    // And the recovery route it does state is the honest one: stop the service, delete the data dir.
-    expect(panelCode).toContain("停止服务并删除数据目录");
+    // From the other side: a control promising a clear could only lie. A future "just add a checkbox"
+    // change would put 将清除 and 口令 on the same line of one of these components, which is what this
+    // refuses.
+    for (const source of [panelCode, wizardCode]) {
+      expect(source).not.toMatch(/将清除[^\n]*口令/);
+    }
   });
 });
 
-describe("the setup wizard promises clear-on-blank", () => {
-  it("says 留空将清除 for both secrets", () => {
-    // The placeholder and the hint for the client secret, then the same pair for the site password.
-    expect(wizardCode.match(/留空将清除/g)?.length).toBeGreaterThanOrEqual(4);
-  });
-
-  it("never says 留空表示保持不变, which would be a lie about POST /api/setup", () => {
-    // Setup has no keep-if-empty rule: an omitted or empty field stores an empty value. Telling a
-    // first-time visitor that blank means "keep" would leave them believing a secret was saved.
-    expect(wizardCode).not.toContain("留空表示保持不变");
-  });
-
-  it("still spells out what a cleared site password means", () => {
-    expect(wizardCode).toContain("任何人都能访问本站点");
-  });
-});
-
-describe("both destructive wizard defaults need an explicit tick", () => {
+describe("the wizard has nothing left to confirm", () => {
   /**
-   * The wiring, not just the words.
+   * The tick machinery is gone, and it must stay gone.
    *
-   * `setupSubmitBlockers` is unit-tested in `api/setup.test.ts`; what nothing else would catch is the
-   * view forgetting to *use* it — the same class of bug as a guard that computes the right answer and
-   * then navigates anyway. Both flags come from `/api/config`: `prefill.hasClientSecret` for the
-   * secret, `siteAuthRequired` for the password (`!site_password.is_empty()` in `src/web/api.rs`).
+   * `setupSubmitBlockers` existed only because `POST /api/setup` wrote the two secrets verbatim. Once the
+   * backend keeps a blank, a tick would be asking the owner to authorise a destructive write that cannot
+   * happen — and worse, it would teach 留空将清除 to anyone who read it, which is the exact belief that
+   * caused the original incident.
    */
-  it("passes both stored-secret flags into the blocker", () => {
-    expect(wizardCode).toContain("setupSubmitBlockers(");
-    expect(wizardCode).toMatch(/setupSubmitBlockers\(\s*form\(\),\s*props\.config\.prefill,\s*props\.config\.siteAuthRequired\s*\)/);
+  it("no longer computes or gates on blockers", () => {
+    expect(wizardCode).not.toContain("setupSubmitBlockers");
+    expect(wizardCode).not.toContain("clearsClientSecret");
+    expect(wizardCode).not.toContain("clearsSitePassword");
   });
 
-  it("refuses a submit while any blocker is unconfirmed", () => {
-    // A filter over the whole list, so a third destructive field would fail closed rather than ship
-    // unguarded — which is exactly how the password case got through the first time.
-    expect(wizardCode).toMatch(/blockers\(\)\.filter\(\(blocker\) => !confirmed\(\)\[blocker\]\)/);
+  it("renders no confirmation checkbox", () => {
+    expect(wizardCode).not.toMatch(/type="checkbox"/);
+    expect(wizardCode).not.toContain("我确认：本次保存将清除");
   });
 
-  it("offers one checkbox per blocker, and both start unticked", () => {
-    expect(wizardCode).toContain("我确认：本次保存将清除已保存的 client_secret");
-    expect(wizardCode).toContain("我确认：本次保存将清除已保存的站点口令");
-    expect(wizardCode).toMatch(/clearsClientSecret:\s*false/);
-    expect(wizardCode).toMatch(/clearsSitePassword:\s*false/);
+  it("still refuses the one field the backend refuses: an empty client id", () => {
+    // The check is not about destructiveness — an empty client id cannot work at all, and the backend
+    // answers 400 for it (`src/web/api.rs`). Removing this would just move the failure to the server.
+    expect(wizardCode).toMatch(/if \(form\(\)\.clientId\.trim\(\) === ""\) \{/);
+    expect(wizardCode).toContain("Client ID 不能为空");
   });
 
-  it("re-arms the tick when the field it covered is edited", () => {
-    // A tick given for "the secret field is blank" must not survive the owner typing a secret — or
-    // clearing it again — because it authorised a different submit.
-    expect(wizardCode).toMatch(/if \(key === "clientSecret"\) \{\n\s*setConfirmed\(/);
-    expect(wizardCode).toMatch(/if \(key === "sitePassword"\) \{\n\s*setConfirmed\(/);
+  it("still sends all eight fields", () => {
+    // The payload shape is unchanged: the backend defaults anything missing, so a partial body would
+    // blank a setting that has no keep-if-empty rule (title, logo, tenant, redirect uri).
+    expect(readFileSync(fileURLToPath(new URL("./api/setup.ts", import.meta.url)), "utf8")).toMatch(
+      /tenant: joinTenant\(form\.tenant\),[\s\S]*clientId:[\s\S]*clientSecret: form\.clientSecret,[\s\S]*redirectUri:[\s\S]*siteTitle:[\s\S]*sitePassword: form\.sitePassword,[\s\S]*siteLogo: form\.siteLogo,[\s\S]*streamMode: form\.streamMode,/,
+    );
+  });
+});
+
+describe("the settings panel still gates a save that drops the refresh token", () => {
+  /**
+   * The one confirmation that remains, and why it is a different animal.
+   *
+   * Changing a credential really does delete `meta:refresh_token` server-side, so this tick authorises a
+   * consequence that actually happens. It is also only ever shown when a credential *differs* — an
+   * untouched prefilled field is neither a change nor a write.
+   */
+  it("asks for a tick only when a credential would change", () => {
+    expect(panelCode).toMatch(/if \(changed\(\)\.length > 0 && !confirmReauth\(\)\) \{/);
+    expect(panelCode).toMatch(/<Show when=\{changed\(\)\.length > 0\}>/);
+  });
+
+  it("re-arms the tick when a credential field is edited", () => {
+    expect(panelCode).toMatch(/setConfirmReauth\(false\)/);
   });
 });

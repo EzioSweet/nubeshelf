@@ -24,10 +24,9 @@ import type { StreamMode } from "../types";
  * site is now open. So a blank field is omitted rather than submitted empty, and that is a rule with
  * consequences, not a style preference.
  *
- * The contrast with `POST /api/setup` is deliberate and must not be blurred: the wizard writes every
- * field verbatim, so there a blank secret really does clear it (see `setupSubmitBlockers` in
- * `api/setup.ts`). Same-looking form, opposite meaning, and the copy in the two places says so in
- * opposite words.
+ * `POST /api/setup` now reads the same two fields the same way, so the two forms agree where it matters
+ * and their copy says so in the same words. The other six fields still differ in kind — the wizard sends
+ * all of them, this payload omits the blank ones — and that difference is what this file pins.
  */
 
 /** A form filled with nothing but blanks — the state a save must turn into an empty body. */

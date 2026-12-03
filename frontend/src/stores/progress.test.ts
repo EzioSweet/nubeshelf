@@ -1,7 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   finishedReport,
+  progressFailureMessage,
+  reportProgress,
   isFinished,
   playerResume,
   progressLabel,
@@ -14,6 +16,7 @@ import {
   shouldReport,
   watchedLabel,
 } from "./progress";
+import { ApiError } from "../api/client";
 import type { Progress } from "../types";
 
 /** A saved position, spelled out once so each case changes only what it asserts on. */
@@ -343,5 +346,78 @@ describe("playerResume", () => {
 
   it("clamps a stale row to the duration it was saved against", () => {
     expect(playerResume(at(90_000, 50_000)).startSeconds).toBe(50);
+  });
+});
+
+describe("progressFailureMessage", () => {
+  it("says something only for the code the visitor can act on", () => {
+    // A dead site session silences every later report for the rest of the session, which is invisible
+    // in the UI unless it is said. A 404 for a file deleted mid-play is a fact about the file, and a
+    // 502 from the store would put a line in the log on every ten-second tick.
+    expect(progressFailureMessage(new ApiError("unauthorized", "请先登录", 401))).toBe(
+      "登录已过期，播放进度未保存。",
+    );
+    expect(progressFailureMessage(new ApiError("not_found", "该文件不存在", 404))).toBeNull();
+    expect(progressFailureMessage(new ApiError("internal", "", 500))).toBeNull();
+    expect(progressFailureMessage(new Error("boom"))).toBeNull();
+  });
+});
+
+describe("reportProgress", () => {
+  it("sends nothing for an item with no id", async () => {
+    const fetches: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      fetches.push(String(url));
+      return new Response("{}", { status: 200 });
+    }));
+    await reportProgress("", 1000, 5000);
+    expect(fetches).toEqual([]);
+    vi.unstubAllGlobals();
+  });
+
+  it("writes the position the player read", async () => {
+    const bodies: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      bodies.push(String(init?.body));
+      return new Response("{}", { status: 200 });
+    }));
+    await reportProgress("v1", 1000, 5000);
+    expect(JSON.parse(bodies[0]!)).toEqual({ itemId: "v1", positionMs: 1000, durationMs: 5000 });
+    vi.unstubAllGlobals();
+  });
+
+  it("warns about a dead session instead of swallowing it, and still resolves", async () => {
+    // The whole point of the warning: a 401 mid-film kills every later report, and a silent catch makes
+    // that undiagnosable. The promise must still resolve — a rejected report would surface as an
+    // unhandled rejection inside a media pipeline.
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      return new Response(JSON.stringify({ error: { code: "unauthorized", message: "请先登录" } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      });
+    }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await expect(reportProgress("v1", 1000, 5000)).resolves.toBeNull();
+    expect(warn).toHaveBeenCalledWith("[progress]", "登录已过期，播放进度未保存。");
+
+    warn.mockRestore();
+    vi.unstubAllGlobals();
+  });
+
+  it("stays quiet about a failure the visitor cannot act on", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      return new Response(JSON.stringify({ error: { code: "internal", message: "炸了" } }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+    }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await expect(reportProgress("v1", 1000, 5000)).resolves.toBeNull();
+    expect(warn).not.toHaveBeenCalled();
+
+    warn.mockRestore();
+    vi.unstubAllGlobals();
   });
 });

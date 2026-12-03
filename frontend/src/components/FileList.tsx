@@ -1,6 +1,7 @@
 import { For, Show, type JSX } from "solid-js";
 
 import { FileCard } from "./FileCard";
+import { childPath } from "../lib/path";
 import type { ViewMode } from "../lib/viewMode";
 import type { Item } from "../types";
 import styles from "./FileList.module.scss";
@@ -8,6 +9,8 @@ import styles from "./FileList.module.scss";
 export interface FileListProps {
   /** Already sorted by the store; the list never re-orders on its own. */
   items: Item[];
+  /** The directory the items came from — each card's path is this plus the entry's own name. */
+  dir: string;
   mode: ViewMode;
   onOpen: (item: Item) => void;
 }
@@ -48,7 +51,14 @@ export function FileList(props: FileListProps): JSX.Element {
           </div>
         </Show>
         <For each={props.items}>
-          {(item) => <FileCard item={item} mode={props.mode} onOpen={props.onOpen} />}
+          {(item) => (
+            <FileCard
+              item={item}
+              path={childPath(props.dir, item.name)}
+              mode={props.mode}
+              onOpen={props.onOpen}
+            />
+          )}
         </For>
       </div>
     </Show>

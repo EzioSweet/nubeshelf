@@ -191,7 +191,23 @@ export function displayName(p: string): string {
 
 /** The one fold that lets two spellings of the same directory be compared. */
 function foldSegment(segment: string): string {
-  return segment.normalize("NFC").toLocaleLowerCase();
+  // `toLowerCase`, not `toLocaleLowerCase`: this fold is compared against a path the *server* normalised,
+  // and Rust's `to_lowercase` is locale-independent. Under a Turkish locale `toLocaleLowerCase` folds
+  // `IMG_001.JPG` to `ımg_001.jpg` (dotless ı), the comparison silently fails, and the breadcrumb shows
+  // the server's lowercased spelling instead of the name on the card.
+  return segment.normalize("NFC").toLowerCase();
+}
+
+/**
+ * Whether two names mean the same file, ignoring case and Unicode spelling.
+ *
+ * The single fold the whole frontend uses for name comparisons — previously four hand-written copies, one
+ * of which crossed the server boundary (see `foldSegment`). Locale-aware collation is deliberately not a
+ * goal here: this decides *identity*, not display order, and `sortItems` is where a locale-aware compare
+ * belongs.
+ */
+export function sameName(a: string, b: string): boolean {
+  return foldSegment(a) === foldSegment(b);
 }
 
 /**

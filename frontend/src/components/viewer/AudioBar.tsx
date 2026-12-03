@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, on, onCleanup, Show, type JSX } from "solid-js";
 
-import { streamUrl } from "../../api/preview";
+import { downloadUrl, streamUrl } from "../../api/preview";
 import { FavoriteButton } from "../FavoriteButton";
 import { formatClock } from "../../lib/format";
 import {
@@ -332,6 +332,17 @@ export function AudioBar(props: AudioBarProps): JSX.Element {
       <Show when={props.snapshot} keyed>
         {(snapshot) => <FavoriteButton snapshot={snapshot} />}
       </Show>
+      {/* The same 下载 the framed overlay offers, for the same reason: this bar is the only preview an
+          audio file gets, so without it a track would be unplayable-but-undownloadable. */}
+      <a
+        class={styles.download}
+        href={downloadUrl(props.path)}
+        download=""
+        title="下载（保留原始文件名）"
+        aria-label={`下载 ${props.name}`}
+      >
+        下载
+      </a>
       <button class={styles.close} type="button" onClick={() => props.onClose()} title="关闭（Esc）">
         关闭
       </button>

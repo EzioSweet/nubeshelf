@@ -1,14 +1,12 @@
-import { createMemo, createSignal, For, Show, type JSX } from "solid-js";
+import { createSignal, For, Show, type JSX } from "solid-js";
 import { A } from "@solidjs/router";
 
 import {
   AUTH_START_PATH,
   setupFormFromPrefill,
   setupPayloadFromForm,
-  setupSubmitBlockers,
   postSetup,
   type SetupForm,
-  type SetupSubmitBlocker,
   type TenantChoice,
 } from "../api/setup";
 import { ApiError } from "../api/client";
@@ -47,6 +45,12 @@ function toAuthorize(): void {
  * struct and defaults anything missing, so a partial body would silently blank a setting (see
  * `setupPayloadFromForm`).
  *
+ * Two fields are read as *keep if blank* by the backend — `client_secret` and `site_password`, the two
+ * that are never echoed back and so always start empty on a returning owner's form. That is the same
+ * rule the settings panel has always had, and it is what makes "open the wizard, change the title,
+ * save" a safe action rather than one that wipes a credential. The wizard used to demand a
+ * confirmation tick per blank secret; there is nothing left to confirm.
+ *
  * Once saved, the wizard does not celebrate: if the drive is still unauthorised it offers the
  * Microsoft sign-in, which is the only way past `authorized: false`.
  */
@@ -57,60 +61,9 @@ export function SetupView(props: SetupViewProps): JSX.Element {
   const [saving, setSaving] = createSignal(false);
   const [error, setError] = createSignal("");
   const [saved, setSaved] = createSignal(false);
-  /**
-   * One tick per destructive default, and both start unticked.
-   *
-   * A record rather than two booleans so `submit` can refuse on "any blocker left unticked" — a form
-   * that grew a third destructive field would fail closed instead of silently shipping it unguarded.
-   */
-  const [confirmed, setConfirmed] = createSignal<Record<SetupSubmitBlocker, boolean>>({
-    clearsClientSecret: false,
-    clearsSitePassword: false,
-  });
-
-  /** How the wizard names each clear, in the tick and in the refusal message. */
-  const BLOCKER_COPY: Record<SetupSubmitBlocker, { what: string; fix: string }> = {
-    clearsClientSecret: {
-      what: "已保存的 client_secret",
-      fix: "请勾选密钥下方的确认框，或先填入新密钥。",
-    },
-    clearsSitePassword: {
-      what: "已保存的站点口令（之后任何人都能访问本站点）",
-      fix: "请勾选口令下方的确认框，或先填入新口令。",
-    },
-  };
-
-  /**
-   * Which stored secrets saving right now would overwrite with nothing.
-   *
-   * `POST /api/setup` writes both verbatim (unlike `PUT /api/settings`, which keeps a stored value
-   * when the submitted one is empty), and both fields are always blank on load because neither is
-   * ever echoed back. So the harmless-looking "edit the title, save" path is the destructive one,
-   * and it needs a tick rather than the user's guess. The decision itself is `setupSubmitBlockers`;
-   * `siteAuthRequired` is the flag that makes the password case detectable at all.
-   */
-  const blockers = createMemo(() =>
-    setupSubmitBlockers(form(), props.config.prefill, props.config.siteAuthRequired),
-  );
-
-  /** True when saving would clear the stored `client_secret` and that has not been ticked. */
-  const clearsSecret = createMemo(() => blockers().includes("clearsClientSecret"));
-
-  /** True when saving would clear the stored site password. */
-  const clearsPassword = createMemo(() => blockers().includes("clearsSitePassword"));
-
   /** Patch one field; the form is small enough that a spread beats a per-field setter. */
   function patch<K extends keyof SetupForm>(key: K, value: SetupForm[K]): void {
     setForm((current) => ({ ...current, [key]: value }));
-    // Editing one of the two secret fields changes what a submit would do, so the confirmation given
-    // for the previous state must not authorise the next one — including clearing the field back to
-    // blank. The title and the logo cannot clear anything, so they leave the ticks alone.
-    if (key === "clientSecret") {
-      setConfirmed((current) => ({ ...current, clearsClientSecret: false }));
-    }
-    if (key === "sitePassword") {
-      setConfirmed((current) => ({ ...current, clearsSitePassword: false }));
-    }
   }
 
   function patchTenant<K extends keyof SetupForm["tenant"]>(key: K, value: SetupForm["tenant"][K]): void {
@@ -127,16 +80,6 @@ export function SetupView(props: SetupViewProps): JSX.Element {
     // backend's own Chinese copy — a native validation tooltip comes out in the browser's language.
     if (form().clientId.trim() === "") {
       setError("Client ID 不能为空");
-      return;
-    }
-    // The destructive defaults, refused until each is confirmed. Not a `window.confirm`: the message
-    // belongs in the same box as the backend's own copy, and the decision stays a tested function.
-    const unconfirmed = blockers().filter((blocker) => !confirmed()[blocker]);
-    if (unconfirmed.length > 0) {
-      setError(
-        `留空保存会清除 ${unconfirmed.map((blocker) => BLOCKER_COPY[blocker].what).join("、")}：` +
-          unconfirmed.map((blocker) => BLOCKER_COPY[blocker].fix).join(""),
-      );
       return;
     }
     setSaving(true);
@@ -257,26 +200,13 @@ export function SetupView(props: SetupViewProps): JSX.Element {
               value={form().clientSecret}
               onInput={(event) => patch("clientSecret", event.currentTarget.value)}
               autocomplete="off"
-              placeholder={props.config.prefill.hasClientSecret ? "留空将清除已保存的密钥" : ""}
+              placeholder={props.config.prefill.hasClientSecret ? "留空保持不变" : ""}
             />
-            <Show
-              when={props.config.prefill.hasClientSecret}
-              fallback={<p class={styles.hint}>密钥不会回显，保存后只会显示“已保存”。</p>}
-            >
-              <p class={styles.hint}>密钥不会回显；留空将清除已保存的那个，填入新值则替换。</p>
-              <Show when={clearsSecret()}>
-                <label class={styles.confirm}>
-                  <input
-                    type="checkbox"
-                    checked={confirmed().clearsClientSecret}
-                    onChange={(event) =>
-                      setConfirmed((current) => ({ ...current, clearsClientSecret: event.currentTarget.checked }))
-                    }
-                  />
-                  <span>我确认：本次保存将清除已保存的 client_secret</span>
-                </label>
-              </Show>
-            </Show>
+            <p class={styles.hint}>
+              {props.config.prefill.hasClientSecret
+                ? "密钥不会回显；留空表示保持已保存的那个，填入新值则替换。"
+                : "密钥不会回显，保存后只会显示“已保存”。"}
+            </p>
           </div>
 
           <div class={styles.row}>
@@ -321,30 +251,22 @@ export function SetupView(props: SetupViewProps): JSX.Element {
               value={form().sitePassword}
               onInput={(event) => patch("sitePassword", event.currentTarget.value)}
               autocomplete="new-password"
-              placeholder="留空将清除已保存的口令"
+              placeholder={props.config.siteAuthRequired ? "留空保持不变" : "留空则不设口令"}
             />
-            <p class={styles.hint}>
-              口令不会回显；留空将清除已保存的口令，即任何人都能访问本站点，填入新值则替换。公网部署强烈建议设置。
-            </p>
             {/*
-             * The same tick the secret gets, for the same reason: the field is always blank on load, and
-             * `POST /api/setup` writes `site_password` verbatim, so an untouched form clears the password
-             * and the instance goes world-readable. `props.config.siteAuthRequired` is the flag that makes
-             * it knowable (`!site_password.is_empty()` in `src/web/api.rs`), so the wizard does not rely on
-             * the hint above having been read.
+             * Blank means keep, here and in the settings panel, because neither secret is ever echoed back
+             * and so both fields always start empty on a returning owner's form. The alternative — writing
+             * the blank verbatim, as this wizard used to — made "change the title and save" silently drop
+             * the site password and turn a protected instance world-readable, which is why a confirmation
+             * tick used to stand in front of it. There is now no way to clear a password from the UI at all:
+             * the documented recovery is to stop the service and delete the data directory, the same rule
+             * the settings panel states.
              */}
-            <Show when={clearsPassword()}>
-              <label class={styles.confirm}>
-                <input
-                  type="checkbox"
-                  checked={confirmed().clearsSitePassword}
-                  onChange={(event) =>
-                    setConfirmed((current) => ({ ...current, clearsSitePassword: event.currentTarget.checked }))
-                  }
-                />
-                <span>我确认：本次保存将清除已保存的站点口令，任何人都能访问本站点</span>
-              </label>
-            </Show>
+            <p class={styles.hint}>
+              {props.config.siteAuthRequired
+                ? "口令不会回显；留空表示保持不变。口令只能修改，不能清除：要取消口令，只能停止服务并删除数据目录，再重新初始化。公网部署强烈建议设置。"
+                : "口令不会回显；留空则不设口令，任何人都能访问本站点。公网部署强烈建议设置。"}
+            </p>
           </div>
 
           <Show when={error() !== ""}>

@@ -11,6 +11,7 @@ import {
   joinPath,
   normalizeDrivePath,
   parentPath,
+  sameName,
   splitPath,
   spellLike,
 } from "./path";
@@ -328,6 +329,47 @@ describe("spellLike", () => {
     const decomposed = "/caf\u0065\u0301/2024";
     const precomposed = "/caf\u00e9/2024";
     expect(spellLike(decomposed, precomposed)).toBe(decomposed);
+  });
+
+  it("folds the way the server folds even under a Turkish locale", () => {
+    // The one cross-boundary fold in the frontend is compared against a path Rust normalised with
+    // `to_lowercase`, which is locale-independent. `toLocaleLowerCase` is not: in Turkish `I` folds to
+    // `ı` (dotless), so `IMG_001.JPG` would become `ımg_001.jpg`, the comparison would fail, and the
+    // breadcrumb would fall back to the server's lowercased spelling instead of the name on the card.
+    //
+    // The test runner's own locale is fixed (zh-CN, where the two folds happen to agree for every BMP
+    // codepoint — verified), so the only honest way to exercise the difference is to make the locale-
+    // aware fold behave the way a Turkish browser's does. If the implementation calls `toLowerCase`, the
+    // stub is never reached and the assertion holds; if it calls `toLocaleLowerCase`, the stub bites.
+    const original = String.prototype.toLocaleLowerCase;
+    String.prototype.toLocaleLowerCase = function (this: string, locale?: string): string {
+      // Turkish folds `I` to dotless `ı`; applied to the input, since folding first would remove the
+      // very character the locale treats specially.
+      return original.call(this.replaceAll("I", "\u0131"), locale ?? "tr");
+    };
+    try {
+      expect(spellLike("/相册/IMG_001.JPG", "/相册/img_001.jpg")).toBe("/相册/IMG_001.JPG");
+      expect(sameName("IMG_001.JPG", "img_001.jpg")).toBe(true);
+      // The stub really is live in this block, or the two assertions above would prove nothing.
+      expect("IMG".toLocaleLowerCase()).toBe("\u0131mg");
+    } finally {
+      String.prototype.toLocaleLowerCase = original;
+    }
+  });
+});
+
+describe("sameName", () => {
+  it("folds case and Unicode shape, and nothing else", () => {
+    expect(sameName("A.JPG", "a.jpg")).toBe(true);
+    expect(sameName("caf\u0065\u0301", "caf\u00e9")).toBe(true);
+    expect(sameName("a.jpg", "b.jpg")).toBe(false);
+    expect(sameName("a.jpg", "a.jpg ")).toBe(false);
+  });
+
+  it("is the fold the whole frontend shares", () => {
+    // Four hand-written copies used to do this job, one of which crossed the server boundary (I7/I8).
+    // The shared one is locale-independent, so a name compared against a server value cannot drift.
+    expect(sameName("İ", "i")).toBe(false);
   });
 });
 

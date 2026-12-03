@@ -255,7 +255,11 @@ describe("heartState", () => {
 describe("the heart is fed before it renders", () => {
   /** Read and strip a sibling's source, so a mention in prose cannot satisfy an assertion about code. */
   const read = (url: URL): string =>
-    readFileSync(fileURLToPath(url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\/\/.*$/gm, "");
+    readFileSync(fileURLToPath(url), "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      // `^\s*//`, matching `copyRules.test.ts`, `index.test.ts` and `playerOptions.test.ts`: the three
+      // files read here carry indented `//` lines, and a bare `^//` left them standing as "code" (M9).
+      .replace(/^\s*\/\/.*$/gm, "");
 
   const overlay = read(new URL("../components/viewer/ViewerOverlay.tsx", import.meta.url));
   const button = read(new URL("../components/FavoriteButton.tsx", import.meta.url));

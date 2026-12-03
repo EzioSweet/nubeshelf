@@ -30,13 +30,14 @@
 }
 
 /*
- * Anchored to the top-right, under the navbar entry that opened it. z-index 15 sits below the preview
- * overlay and the lock modal (both 20), which is the right order: a panel that opened a preview should
- * end up behind it, not covering the file it just asked for.
+ * Anchored to the top-right, under the navbar entry that opened it. `top` is the shared `--topbar-h`
+ * token rather than a copy of the bar's height, so the two cannot drift apart silently (M12). z-index 15
+ * sits below the preview overlay and the lock modal (both 20), which is the right order: a panel that
+ * opened a preview should end up behind it, not covering the file it just asked for.
  */
 .panel {
   position: fixed;
-  top: 3.5rem;
+  top: var(--topbar-h);
   right: var(--space-4);
   z-index: 15;
   display: flex;

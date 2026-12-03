@@ -15,6 +15,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  /*
+   * The height the navbar panels anchor under (`--topbar-h`, used as `top` in StatePanel.module.scss).
+   * Stated as a min-height so the bar can never be *shorter* than what the panels assume; a bar that
+   * grows past it (a wrapping site title, a browser zoom) pushes its own content down while the panel
+   * stays put, which is the clipping the token exists to make visible rather than invisible.
+   */
+  min-height: var(--topbar-h);
   gap: var(--space-3);
   padding: var(--space-3) var(--space-4);
   border-bottom: 1px solid var(--hairline);

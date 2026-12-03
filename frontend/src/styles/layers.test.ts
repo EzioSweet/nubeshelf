@@ -26,9 +26,20 @@ function declaration(source: string, selector: string, property: string): string
     throw new Error(`no ".${selector}" block`);
   }
   const open = rule.index + rule[0].length - 1;
-  const body = source.slice(open, source.indexOf("}", open));
+  // Brace-counted, not cut at the first `}`: a value containing a brace (`url(data:…)`) would truncate
+  // the block and the declaration would silently read as absent — the same trap `theme.test.ts` names.
+  const body = source.slice(open, closeOf(source, open));
   const found = new RegExp(`${property}:\\s*([^;]+);`).exec(body);
   return found ? found[1]!.trim() : null;
+}
+
+/** The index of the `}` closing the block opened at `open` — the first `}` that starts a line. */
+function closeOf(text: string, open: number): number {
+  const match = /^\}/m.exec(text.slice(open));
+  if (!match) {
+    throw new Error("unbalanced braces");
+  }
+  return open + match.index;
 }
 
 describe("the navbar sits above the panel backdrop", () => {
@@ -55,5 +66,13 @@ describe("the navbar sits above the panel backdrop", () => {
     );
     const scrim = Number(declaration(overlay, "scrim", "z-index"));
     expect(panelZ).toBeLessThan(scrim);
+  });
+
+  it("anchors the panel at the shared topbar height, not a copy of it", () => {
+    // M12: `.panel { top: 3.5rem }` hardcoded the bar's height, so a taller bar (a wrapping site title,
+    // a zoom, a larger root font) clipped the panel's top edge behind a bar that is z-index above it.
+    // The token is the one place both now read.
+    expect(declaration(panel, "panel", "top")).toBe("var(--topbar-h)");
+    expect(declaration(topbar, "topbar", "min-height")).toBe("var(--topbar-h)");
   });
 });

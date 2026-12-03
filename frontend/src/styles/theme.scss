@@ -48,6 +48,11 @@
   --radius-lg: 16px;
   --radius-pill: 999px;
 
+  // The top bar's height, which the navbar panels anchor under. Not a colour, but it belongs here for
+  // the same reason the radii do: it is a single number several components must agree on. Declared
+  // identically in both theme blocks because the symmetry test requires the same token set.
+  --topbar-h: 3.5rem;
+
   --shadow: 0 8px 24px rgba(1, 4, 9, 0.55);
   --shadow-lg: 0 20px 48px rgba(1, 4, 9, 0.7);
 
@@ -96,6 +101,8 @@
   --radius-sm: 6px;
   --radius-lg: 16px;
   --radius-pill: 999px;
+
+  --topbar-h: 3.5rem;
 
   --shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
   --shadow-lg: 0 20px 48px rgba(15, 23, 42, 0.18);

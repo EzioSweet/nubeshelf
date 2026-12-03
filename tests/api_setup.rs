@@ -187,7 +187,72 @@ async fn config_reports_authorized_once_a_refresh_token_exists() {
         .await
         .json();
     assert_eq!(body["authorized"], true);
+    // A token alone does not make the install configured: `setupRequired` follows the *client id*
+    // (spec §7.2 calls `/setup` the 首次 wizard), so this synthetic state — a token with no settings
+    // — still reads as "needs setup".
+    assert_eq!(body["setupRequired"], true);
+}
+
+#[actix_web::test]
+async fn config_separates_never_configured_from_configured_but_unauthorised() {
+    // The two states the landing guard has to tell apart (spec §7.2:260, §7.2:265, §6.3:158):
+    //
+    //   never configured            -> setupRequired  -> /setup (首次初始化向导)
+    //   configured, no refresh token -> authorized:false -> 授权引导页 (/authorize)
+    //
+    // Keying `setupRequired` on `!authorized` collapsed the second row into the first, which made
+    // `/authorize` unreachable and dumped an owner who changed their Azure credentials into a
+    // first-run wizard whose blank fields *clear* what they just typed.
+    let f = Fixture::new().await;
+
+    let body = send(&f.state, test::TestRequest::get().uri("/api/config"))
+        .await
+        .json();
+    assert_eq!(body["prefill"]["clientId"], "");
+    assert_eq!(body["setupRequired"], true, "no clientId yet: the wizard");
+    assert_eq!(body["authorized"], false);
+
+    // Configure the instance (a clientId now exists) but do not authorize: the wizard is closed and
+    // the authorize page is the screen the guard must show.
+    assert!(f.configure(SITE_PASSWORD).await.status.is_success());
+
+    let body = send(&f.state, test::TestRequest::get().uri("/api/config"))
+        .await
+        .json();
+    assert_eq!(body["prefill"]["clientId"], CLIENT_ID);
+    assert_eq!(body["authorized"], false, "still no refresh token");
+    assert_eq!(
+        body["setupRequired"], false,
+        "configured: /setup is closed, so the guard lands on /authorize"
+    );
+    assert_eq!(body["siteAuthRequired"], true);
+
+    // Authorising changes only `authorized`; the install stays configured.
+    f.state
+        .store
+        .set_str("meta:refresh_token", "refresh-token")
+        .expect("seed refresh token");
+    let body = send(&f.state, test::TestRequest::get().uri("/api/config"))
+        .await
+        .json();
+    assert_eq!(body["authorized"], true);
     assert_eq!(body["setupRequired"], false);
+}
+
+#[actix_web::test]
+async fn a_passwordless_configured_instance_is_configured_not_uninitialised() {
+    // The state a local trial lands in: clientId stored, no site password, no refresh token. Before
+    // the predicate was fixed this looked *uninitialised* to the guard, so the owner got the wizard
+    // (where a blank secret clears the stored one) instead of the authorize page.
+    let f = Fixture::new().await;
+    assert!(f.setup(setup_body()).await.status.is_success());
+
+    let body = send(&f.state, test::TestRequest::get().uri("/api/config"))
+        .await
+        .json();
+    assert_eq!(body["setupRequired"], false);
+    assert_eq!(body["authorized"], false);
+    assert_eq!(body["siteAuthRequired"], false);
 }
 
 #[actix_web::test]
@@ -242,7 +307,9 @@ async fn config_reflects_saved_setup_values() {
     assert_eq!(body["siteLogo"], "/logo.png");
     assert_eq!(body["siteAuthRequired"], true);
     assert_eq!(body["authorized"], false);
-    assert_eq!(body["setupRequired"], true);
+    // Configured (a clientId exists) but not authorised: this is the 授权引导页 state, not a
+    // first-run install — see `config_separates_never_configured_from_configured_but_unauthorised`.
+    assert_eq!(body["setupRequired"], false);
 
     let prefill = &body["prefill"];
     assert_eq!(prefill["tenant"], "consumers");
@@ -308,8 +375,9 @@ async fn setup_is_forbidden_without_a_session_once_configured() {
 #[actix_web::test]
 async fn setup_is_forbidden_without_a_session_once_a_password_exists() {
     let f = Fixture::new().await;
-    // Still unauthorized, so `setupRequired` is true — but a site password already exists, so the
-    // setup route must not let an anonymous caller replace it.
+    // Not authorised, and no longer "needs setup" either — but a site password already exists, so
+    // the setup route must not let an anonymous caller replace it regardless of what `/api/config`
+    // reports. `setup_is_open` keys on the clientId plus a session, not on `setupRequired`.
     f.configure(SITE_PASSWORD).await;
 
     let res = f.configure("other-pw").await;

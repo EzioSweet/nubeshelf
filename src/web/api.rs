@@ -332,7 +332,15 @@ pub async fn config(state: web::Data<AppState>) -> Result<HttpResponse, ApiError
         site_logo: settings.site_logo.clone(),
         site_auth_required: !settings.site_password.is_empty(),
         authorized,
-        setup_required: !authorized,
+        // "Needs setup" means *never configured*, which is the same predicate `setup_is_open` and
+        // `settings_writable` already use — not "no refresh token". Spec §7.2 lists four landings and
+        // calls `/setup` the 首次 wizard, reachable 仅 `setupRequired`; §6.3:158 then describes a
+        // separate 授权引导页 for `authorized: false`. Keying this on `!authorized` collapsed the two:
+        // the authorize page became unreachable, a configured-but-unauthorised owner was dumped into the
+        // wizard (whose blank fields *clear* what is stored, unlike the settings panel), and the ⚙ panel
+        // disappeared exactly when the credentials needed fixing. A token is a *later* fact than a
+        // clientId, so `setup_required` must not depend on it.
+        setup_required: client_id_is_empty(&state),
         prefill: Prefill {
             tenant: settings.tenant.clone(),
             client_id: settings.client_id.clone(),

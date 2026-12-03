@@ -11,7 +11,6 @@ import {
   resumeSeekTargetSeconds,
   resumePosition,
   resumeReleased,
-  resumeSeconds,
   shouldReport,
   watchedLabel,
 } from "./progress";
@@ -208,13 +207,6 @@ describe("resumePosition", () => {
   it("is zero for a nonsense value", () => {
     expect(resumePosition(at(-5, 60_000))).toBe(0);
     expect(resumePosition(at(Number.NaN, 60_000))).toBe(0);
-  });
-});
-
-describe("resumeSeconds", () => {
-  it("converts to the seconds a media element wants", () => {
-    expect(resumeSeconds(at(30_000, 60_000))).toBe(30);
-    expect(resumeSeconds(null)).toBe(0);
   });
 });
 

@@ -14,8 +14,7 @@
  */
 
 import { streamUrl } from "../../api/preview";
-import { resumeSeconds } from "../../stores/progress";
-import type { Progress } from "../../types";
+import type { PlayerResume } from "../../stores/progress";
 
 /** The subset of the xgplayer config this app sets; the library accepts exactly these keys. */
 export interface VideoPlayerOptions {
@@ -42,16 +41,14 @@ export interface VideoPlayerOptions {
 /**
  * The options for one file: the stream URL, the skin overrides, and the resume point.
  *
- * `startTime` is `resumeSeconds` — the saved position clamped to the saved duration, so a row left by a
- * longer version of the same file cannot seek past the end of this one. The library then clamps again
- * against the *real* duration, which is the half of the job it does better than a hand-rolled
- * `loadedmetadata` handler would.
+ * It takes the already-derived {@link PlayerResume} rather than the saved row, for two reasons. The first
+ * is arithmetic: `startTime` is `resume.startSeconds` — the saved position clamped to the saved duration,
+ * so a row left by a longer version of the same file cannot seek past the end of this one. The library
+ * then clamps again against the *real* duration, which is the half of the job it does better than a
+ * hand-rolled `loadedmetadata` handler would. The second is that the same object also sets the player's
+ * report guard, so the position the player waits for and the position it seeks to cannot drift apart.
  */
-export function videoPlayerOptions(
-  el: HTMLElement,
-  path: string,
-  progress: Progress | null,
-): VideoPlayerOptions {
+export function videoPlayerOptions(el: HTMLElement, path: string, resume: PlayerResume): VideoPlayerOptions {
   return {
     el,
     url: streamUrl(path),
@@ -62,7 +59,7 @@ export function videoPlayerOptions(
     // to `startTime` as soon as the duration is known, whether or not playback ever starts.
     autoplay: false,
     // 续播 (spec §7.3).
-    startTime: resumeSeconds(progress),
+    startTime: resume.startSeconds,
     // The stock skin's red progress bar and control colours are replaced by the design tokens;
     // `commonStyle` is the JS-side half of that override, since xgplayer writes those colours **inline**
     // on the progress elements and CSS cannot beat an inline style. (A CSS custom property is legal

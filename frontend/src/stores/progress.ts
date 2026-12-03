@@ -9,7 +9,8 @@
  *
  * All times are **milliseconds**, because that is the unit the API takes (`positionMs`/`durationMs`)
  * and the unit a browser's `currentTime` has to be multiplied into. A media element reports seconds;
- * the conversion is `resumeSeconds`'s and the caller's business, never implicit.
+ * the conversion happens once, inside `playerResume`, and the caller is handed both units rather than
+ * being asked to divide.
  *
  * ### The one backend rule this file exists to respect
  *
@@ -167,11 +168,6 @@ export function resumePosition(progress: Progress | null): number {
   return positionMs;
 }
 
-/** `resumePosition` in the seconds a media element or xgplayer wants. */
-export function resumeSeconds(progress: Progress | null): number {
-  return resumePosition(progress) / 1000;
-}
-
 /**
  * The position to seek a media element to, in seconds, once it has reported a real length.
  *
@@ -263,11 +259,14 @@ export function resumeReleased(
 /**
  * Everything one player needs to know about resuming, before any media element exists.
  *
- * The three numbers come from the same saved row, and getting one of them wrong is a silent data-loss bug
- * rather than a visible one — which is the reason they are derived together here instead of being written
- * out at each call site:
+ * One object is derived per file and then *shared* by everything that reads the saved row: the video
+ * player hands it to `videoPlayerOptions` (which is what xgplayer is configured from), and both players
+ * keep their report guard from it. Deriving the numbers separately at each of those call sites is how a
+ * player ends up guarding a different position from the one it sought to, which is a silent data-loss bug
+ * rather than a visible one.
  *
- * - `startMs` / `startSeconds`: where the file opens (the library or the element is told);
+ * - `startMs` / `startSeconds`: where the file opens — `startMs` for the report guard and the audio
+ *   element, `startSeconds` for xgplayer's `startTime`, which is in seconds;
  * - `lastReportedMs`: the position to treat as already saved, so reopening a file at 12:34 does not
  *   immediately write 12:34 back over itself — the first *new* stretch of watching is what earns a
  *   request. `null` means nothing has been reported, which is not the same as 0;

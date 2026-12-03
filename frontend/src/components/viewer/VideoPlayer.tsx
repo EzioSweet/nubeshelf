@@ -223,8 +223,10 @@ function PlayerInstance(props: { path: string; itemId: string; progress: Progres
     }
     try {
       // Built by `playerOptions.ts` rather than written out here, so that the resume number a test can
-      // actually read is the same one the library is handed. See that file for what each option is for.
-      player = new Player(videoPlayerOptions(host, props.path, props.progress));
+      // actually read is the same one the library is handed — and it is handed the *same* `PlayerResume`
+      // this component guards on, so the seek target and the report guard cannot disagree. See that file
+      // for what each option is for.
+      player = new Player(videoPlayerOptions(host, props.path, resume));
     } catch {
       // A browser without the media support xgplayer needs must not take the overlay down with it.
       setFailed(true);

@@ -3,7 +3,14 @@ import { createEffect, createMemo, createSignal, on, onCleanup, Show, type JSX }
 import { streamUrl } from "../../api/preview";
 import { FavoriteButton } from "../FavoriteButton";
 import { formatClock } from "../../lib/format";
-import { finishedReport, playerResume, reportGate, reportProgress, resumeSeekTargetSeconds } from "../../stores/progress";
+import {
+  finishedReport,
+  playerResume,
+  reportGate,
+  reportProgress,
+  resumeReleased,
+  resumeSeekTargetSeconds,
+} from "../../stores/progress";
 
 import type { ItemSnapshot, Progress } from "../../types";
 import styles from "./AudioBar.module.scss";
@@ -42,11 +49,17 @@ export interface AudioBarProps {
  * the saved position, report every ten seconds while playing plus on pause and on close, and report
  * `{positionMs: duration}` at the end so the server drops the row.
  *
- * Resume is a `seeked`-flagged assignment on `loadedmetadata`, because a media element that has not
- * read its metadata refuses a `currentTime` write (it is clamped to 0, or throws in some engines). The
- * flag matters twice over: it stops a second `loadedmetadata` from yanking a listener back to the start
- * mid-track, and it holds the first report until the seek has actually landed — otherwise the element's
- * opening `timeupdate` at 0:00 would overwrite the very position the visitor came to continue.
+ * Resume is a `currentTime` assignment on `loadedmetadata`, because a media element that has not read
+ * its metadata refuses a `currentTime` write (it is clamped to 0, or throws in some engines). Two flags
+ * come out of that, and they answer different questions:
+ *
+ * - `resumeSeekPending`: has the opening seek been issued at all? It is what stops a second
+ *   `loadedmetadata` — a reload, a codec fallback, a `src` change — from yanking a listener back to the
+ *   start mid-track;
+ * - `awaitingResume`: may a position be reported yet? Every report goes through `resumeReleased`, the
+ *   same tested predicate the video player uses, so the answer is arithmetic (has the clock reached the
+ *   seek target?) rather than a flag that trusts the write to have taken. A media element that silently
+ *   ignored the seek would otherwise report its own 0:00 over the position the listener came to continue.
  *
  * Teardown reports before pausing, and pausing before the element goes away: a media element removed
  * from the document keeps its `currentTime`, but the bar does not rely on the order — it flushes first
@@ -62,7 +75,9 @@ export function AudioBar(props: AudioBarProps): JSX.Element {
   let lastReportedMs: number | null = null;
   /** Where this track starts, in milliseconds, from the saved row. */
   let startMs = 0;
-  /** Whether the opening seek to `startMs` has been issued yet. See the resume note above. */
+  /** Whether the opening seek still has to be issued. See `onLoadedMetadata`. */
+  let resumeSeekPending = false;
+  /** Whether a report must still wait for that seek to land. See `resumePending`. */
   let awaitingResume = false;
 
   /**
@@ -77,6 +92,7 @@ export function AudioBar(props: AudioBarProps): JSX.Element {
   function resetForTrack(): void {
     const resume = playerResume(props.progress ?? null);
     startMs = resume.startMs;
+    resumeSeekPending = resume.awaitingResume;
     awaitingResume = resume.awaitingResume;
     lastReportedMs = resume.lastReportedMs;
   }
@@ -113,10 +129,38 @@ export function AudioBar(props: AudioBarProps): JSX.Element {
     return end !== undefined && Number.isFinite(end) && end > 0 ? Math.round(end * 1000) : 0;
   }
 
+  /**
+   * Whether the resume guard is still up, given where the element's clock is now.
+   *
+   * The same decision the video player makes, through the same tested predicate: the guard comes off when
+   * the position has reached the seek target (clamped to the length the element reported). What that buys
+   * over a flag cleared when the seek was *issued* is the failure case — a media element that ignored or
+   * clamped the write away from the target keeps every report held rather than saving its own 0:00 over
+   * the row the listener came to continue.
+   *
+   * No `seeked` evidence here: the bar seeks the element itself, so the position is the whole answer, and
+   * `resumeReleased`'s position arm is what runs.
+   */
+  function resumePending(): boolean {
+    if (!awaitingResume) {
+      return false;
+    }
+    const landed = resumeReleased(startMs, positionMs(), durationMs());
+    if (landed) {
+      awaitingResume = false;
+    }
+    return !landed;
+  }
+
   /** One report, if the resume has landed and `reportGate` says the position is worth a request. */
   function report(force: boolean): void {
     const at = positionMs();
-    if ((props.itemId ?? "") === "" || at === null || awaitingResume) {
+    if ((props.itemId ?? "") === "" || at === null) {
+      return;
+    }
+    // Still holding: the opening seek may not have landed, so this position could be the element's zero
+    // rather than the listener's place in the file.
+    if (resumePending()) {
       return;
     }
     if (!reportGate(lastReportedMs, at, force)) {
@@ -133,6 +177,7 @@ export function AudioBar(props: AudioBarProps): JSX.Element {
     if (itemId === "" || done === null) {
       return;
     }
+    resumeSeekPending = false;
     awaitingResume = false;
     if (lastReportedMs === done.positionMs) {
       // A user agent allowed to fire `pause` on the way into the ended state would otherwise send the same
@@ -199,6 +244,7 @@ export function AudioBar(props: AudioBarProps): JSX.Element {
       return;
     }
     // A deliberate seek is no longer a resume, whatever the element does next.
+    resumeSeekPending = false;
     awaitingResume = false;
     media.currentTime = (value / 100) * end;
     setCurrent(media.currentTime);
@@ -207,19 +253,22 @@ export function AudioBar(props: AudioBarProps): JSX.Element {
   /**
    * 续播: the first metadata read is the first moment a `currentTime` write is honoured.
    *
-   * Guarded by `awaitingResume` so a later `loadedmetadata` — a reload, a codec fallback, a `src` change
-   * — cannot drag a listener back to where the track opened. The target is clamped to the length the
+   * Guarded by `resumeSeekPending` so a later `loadedmetadata` — a reload, a codec fallback, a `src`
+   * change — cannot drag a listener back to where the track opened. The target is clamped to the length the
    * element just reported, not only to the length the saved row claims (`resumeSeekTargetSeconds`).
+   *
+   * It does *not* clear the report guard: `awaitingResume` comes down only when the clock says the seek
+   * landed, which is `resumePending`'s job.
    */
   function onLoadedMetadata(event: Event): void {
     const element = event.currentTarget as HTMLAudioElement;
     setTotal(element.duration);
-    if (!awaitingResume) {
+    if (!resumeSeekPending) {
       return;
     }
+    resumeSeekPending = false;
     element.currentTime = resumeSeekTargetSeconds(startMs, element.duration);
     setCurrent(element.currentTime);
-    awaitingResume = false;
     // The opening position is already what the server has, so it counts as reported without a request.
     lastReportedMs = Math.round(element.currentTime * 1000);
   }

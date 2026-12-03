@@ -135,7 +135,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-/** The favourites list every route below answers with, unless a test says otherwise. */function favorited(items: Favorite[]): void {
+/**
+ * The favourites list every route below answers with, unless a test says otherwise.
+ */
+function favorited(items: Favorite[]): void {
   route = (method, url) => {
     if (method === "GET" && url.startsWith("/api/favorites")) {
       return { status: 200, body: items };
@@ -250,11 +253,13 @@ describe("heartState", () => {
  * names disappears, and nothing more.
  */
 describe("the heart is fed before it renders", () => {
-  /** Strip comments, so a mention in prose cannot satisfy an assertion about the code. */
-  const strip = (text: string): string => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\/\/.*$/gm, "");
+  /** Read and strip a sibling's source, so a mention in prose cannot satisfy an assertion about code. */
+  const read = (url: URL): string =>
+    readFileSync(fileURLToPath(url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\/\/.*$/gm, "");
 
-  const overlay = strip(readFileSync(fileURLToPath(new URL("../components/viewer/ViewerOverlay.tsx", import.meta.url)), "utf8"));
-  const button = strip(readFileSync(fileURLToPath(new URL("../components/FavoriteButton.tsx", import.meta.url)), "utf8"));
+  const overlay = read(new URL("../components/viewer/ViewerOverlay.tsx", import.meta.url));
+  const button = read(new URL("../components/FavoriteButton.tsx", import.meta.url));
+  const favorites = read(new URL("./favorites.ts", import.meta.url));
 
   it("the overlay asks the store for the list once it can name the file", () => {
     expect(overlay).toMatch(/favorites\.ensureLoaded\(\)/);
@@ -263,10 +268,33 @@ describe("the heart is fed before it renders", () => {
   });
 
   it("the button will not assert a state it does not have", () => {
-    // `unknown` disables the control and drops `aria-pressed`: a false there is the same lie as a ♡.
-    expect(button).toMatch(/heart\(\) === "unknown"/);
+    // Two of the three places the third state has to reach, each pinned on its own because each is a
+    // different lie: the control must refuse the click, and `aria-pressed` must be dropped rather than set
+    // false — a `false` there is the same false negative as a ♡. (The glyph and the label are below.)
+    // An earlier version of this test asserted only that the string `heart() === "unknown"` appeared
+    // somewhere in the file, which deleting any one of these uses left green.
     expect(button).toMatch(/disabled=\{[^}]*heart\(\) === "unknown"\}/);
     expect(button).toMatch(/aria-pressed=\{heart\(\) === "unknown" \? undefined/);
+  });
+
+  it("the unknown state reads as 读取中, not as an empty heart", () => {
+    // The visible half of the same claim: the copy says the answer is on its way, and the glyph is `…`
+    // rather than the ♡ that would repeat the false negative.
+    expect(button).toMatch(/if \(state === "unknown"\) \{\s*return "收藏状态读取中";/);
+    expect(button).toMatch(/heart\(\) === "unsaved" \? "♡" : "…"/);
+  });
+
+  it("a click while the state is unknown writes nothing", () => {
+    // The other half of the Critical: even if a click reached the handler, toggling on an unknown state
+    // re-adds a row the server may already hold, and the visitor is left unable to unfavourite.
+    expect(button).toMatch(/if \(busy\(\) \|\| props\.snapshot\.itemId === "" \|\| heart\(\) === "unknown"\) \{/);
+  });
+
+  it("releases the shared load request whatever the outcome", () => {
+    // `refresh` swallows its own failures today, so a `.then` would behave identically — which is the
+    // whole problem: the safety would live in another function's error contract. If `refresh` ever
+    // propagates, a `.then`-only reset caches the rejected promise and hands it to every later caller.
+    expect(favorites).toMatch(/pending = refresh\(\)\.finally\(\(\) => \{\s*pending = null;/);
   });
 });
 

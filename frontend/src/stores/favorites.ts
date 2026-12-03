@@ -193,7 +193,11 @@ export function createFavoritesStore(): FavoritesStore {
     if (pending !== null) {
       return pending;
     }
-    pending = refresh().then(() => {
+    // Cleared in `finally`, not in `then`: `refresh` swallows its own failures today, but if it ever
+    // rejected, a `.then`-only reset would leave the *rejected* promise cached and handed to every later
+    // caller forever — an unhandled rejection and a permanently silent heart. The two functions must not
+    // have to know each other's error contract for this to be safe.
+    pending = refresh().finally(() => {
       pending = null;
     });
     return pending;

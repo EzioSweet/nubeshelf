@@ -97,7 +97,8 @@ export interface SetupPayload {
  *
  * Two fields can never come from the server: `clientSecret` (the secret is not on the wire —
  * `hasClientSecret` only says that one is stored) and `sitePassword`. Both start empty, so on a
- * virgin instance the secret field is blank whatever the flag says.
+ * configured instance a returning owner's form is blank in both of the two fields where blank means
+ * *clear* — which is what `setupSubmitBlockers` exists to catch.
  */
 export function setupFormFromPrefill(prefill: Prefill, origin: string): SetupForm {
   return {
@@ -113,31 +114,50 @@ export function setupFormFromPrefill(prefill: Prefill, origin: string): SetupFor
 }
 
 /**
- * Why a submit must not go out as it stands, or `null` when it may.
+ * Why a submit must not go out as it stands, or `[]` when it may.
  *
- * `clearsClientSecret` is the one destructive default the wizard has: `POST /api/setup` writes
- * `client_secret` exactly as submitted, so a blank field overwrites the stored secret with nothing.
- * That is *not* the rule `PUT /api/settings` follows — that endpoint keeps a stored secret when the
- * submitted one is empty — and the difference is invisible to the user, because the secret is never
- * echoed back and the field therefore always starts empty. An owner who edits only the site title and
- * saves would lose the Azure secret and get an opaque Microsoft failure afterwards.
+ * `POST /api/setup` writes every field verbatim — it has no keep-if-empty rule, unlike
+ * `PUT /api/settings` — so a blank field overwrites whatever is stored. Two of the eight fields are
+ * secrets that the server never echoes back, which means both of them start empty on a returning
+ * owner's form and the harmless-looking "edit the title, save" path is the destructive one:
  *
- * So the blank field is allowed, but never silently: the view asks for an explicit confirmation when
- * this returns a reason. The site password clears the same way (`site_password` is written verbatim
- * too), but `/api/config` exposes no `hasSitePassword` flag, so the form cannot detect that case and
- * the copy states it instead.
+ * - `clearsClientSecret` — a blank `clientSecret` wipes the stored Azure secret, and the drive then
+ *   fails at the next token refresh with an opaque Microsoft error.
+ * - `clearsSitePassword` — a blank `sitePassword` wipes the site password, which is worse: the
+ *   instance goes from password-protected to readable by anyone on the internet, silently. This is
+ *   what an owner does when the landing guard drops them on `/setup` after a credential change and
+ *   they press 保存 to get back to normal.
  *
- * Only a truly empty field counts: the secret is submitted untrimmed, so whitespace is stored and
- * does not clear anything.
+ * Both are detectable from the flags `/api/config` already sends: `prefill.hasClientSecret` for the
+ * secret, `siteAuthRequired` for the password (`!settings.site_password.is_empty()` in
+ * `src/web/api.rs`). So the view asks for an explicit tick per field rather than trusting the hint
+ * text, and the decision stays a tested function.
+ *
+ * Only a truly empty field counts: the secret and the password are submitted untrimmed, so whitespace
+ * is stored and does not clear anything.
  */
-export type SetupSubmitBlocker = "clearsClientSecret";
+export type SetupSubmitBlocker = "clearsClientSecret" | "clearsSitePassword";
 
-/** The blocker for this form/prefill pair, or `null` when submitting loses nothing. */
-export function setupSubmitBlocker(form: SetupForm, prefill: Prefill): SetupSubmitBlocker | null {
+/**
+ * Every clear this form/prefill pair would cause, in the order the fields appear on the form.
+ *
+ * A list, not a single value: on a configured instance both secrets are stored and both fields are
+ * blank, and an owner who ticks only for the one the view happened to name would still wipe the
+ * other. `siteAuthRequired` is a separate argument because it comes from `Config`, not from `Prefill`.
+ */
+export function setupSubmitBlockers(
+  form: SetupForm,
+  prefill: Prefill,
+  siteAuthRequired: boolean,
+): SetupSubmitBlocker[] {
+  const blockers: SetupSubmitBlocker[] = [];
   if (prefill.hasClientSecret && form.clientSecret === "") {
-    return "clearsClientSecret";
+    blockers.push("clearsClientSecret");
   }
-  return null;
+  if (siteAuthRequired && form.sitePassword === "") {
+    blockers.push("clearsSitePassword");
+  }
+  return blockers;
 }
 
 /** Turns the form into the full payload. See `SetupPayload` for why nothing may be left out. */

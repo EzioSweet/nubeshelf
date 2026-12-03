@@ -25,7 +25,7 @@ import type { StreamMode } from "../types";
  * consequences, not a style preference.
  *
  * The contrast with `POST /api/setup` is deliberate and must not be blurred: the wizard writes every
- * field verbatim, so there a blank secret really does clear it (see `setupSubmitBlocker` in
+ * field verbatim, so there a blank secret really does clear it (see `setupSubmitBlockers` in
  * `api/setup.ts`). Same-looking form, opposite meaning, and the copy in the two places says so in
  * opposite words.
  */
@@ -58,6 +58,11 @@ function stored(overrides: Partial<SettingsView> = {}): SettingsView {
     redirectUri: "",
     ...overrides,
   };
+}
+
+/** The form as the panel opens it for that view, with the owner's edits on top. */
+function edited(view: SettingsView, overrides: Partial<SettingsForm> = {}): SettingsForm {
+  return { ...settingsFormFromView(view), ...overrides };
 }
 
 describe("isKnownMode", () => {
@@ -125,12 +130,13 @@ describe("isBlank", () => {
 describe("buildSettingsPayload", () => {
   it("omits every blank field rather than sending an empty string", () => {
     // The whole point: `sitePassword: ""` would be a no-op the user reads as "the password is gone".
-    expect(buildSettingsPayload(blankForm())).toEqual({});
+    expect(buildSettingsPayload(blankForm(), stored())).toEqual({});
   });
 
   it("omits whitespace-only fields and keeps the padding that belongs to a value", () => {
     const payload = buildSettingsPayload(
       blankForm({ sitePassword: "   ", clientSecret: " ", siteTitle: " 相册 " }),
+      stored(),
     );
     // The title is free text the backend stores verbatim, so it is submitted as typed — spaces and all.
     expect(payload).toEqual({ siteTitle: " 相册 " });
@@ -139,14 +145,16 @@ describe("buildSettingsPayload", () => {
   it("never submits a blank clientSecret, whatever else the form holds", () => {
     // The field is always blank on load (the secret is not on the wire), so this *is* the ordinary
     // "edit the title and save" path. Sending "" here would be the bug the wizard has to confirm.
-    const payload = buildSettingsPayload(blankForm({ siteTitle: "相册", clientSecret: "  " }));
+    const payload = buildSettingsPayload(blankForm({ siteTitle: "相册", clientSecret: "  " }), stored());
     expect("clientSecret" in payload).toBe(false);
     expect(payload.siteTitle).toBe("相册");
   });
 
   it("submits a typed clientSecret verbatim, spaces included", () => {
     // A secret is opaque bytes; trimming it would store something Microsoft would not accept.
-    expect(buildSettingsPayload(blankForm({ clientSecret: " s3cret " })).clientSecret).toBe(" s3cret ");
+    expect(buildSettingsPayload(blankForm({ clientSecret: " s3cret " }), stored()).clientSecret).toBe(
+      " s3cret ",
+    );
   });
 
   it("trims the identifiers the backend compares, and leaves the opaque text alone", () => {
@@ -161,6 +169,7 @@ describe("buildSettingsPayload", () => {
         siteLogo: " 🗂️ ",
         sitePassword: " pw ",
       }),
+      stored(),
     );
     expect(payload).toEqual({
       tenant: "contoso.onmicrosoft.com",
@@ -172,13 +181,13 @@ describe("buildSettingsPayload", () => {
   });
 
   it("omits a blank streamMode, which the backend reads as keep", () => {
-    expect(buildSettingsPayload(blankForm({ streamMode: "" }))).toEqual({});
+    expect(buildSettingsPayload(blankForm({ streamMode: "" }), stored())).toEqual({});
   });
 
   it("omits a whitespace-only title rather than storing a space as the site's name", () => {
     // `site_title` is taken literally by the backend, so " " would become the title and the top bar would
     // render blank. A title of nothing is a keep, not a rename to a space.
-    expect(buildSettingsPayload(blankForm({ siteTitle: "   " }))).toEqual({});
+    expect(buildSettingsPayload(blankForm({ siteTitle: "   " }), stored())).toEqual({});
   });
 
   it("cannot be used to go back from an explicit callback to the derived one", () => {
@@ -187,37 +196,128 @@ describe("buildSettingsPayload", () => {
     // so once an explicit address is stored the panel can only replace it, not clear it. The owner types
     // the derived address instead — the same bytes Microsoft is sent.
     const view = stored({ redirectUri: "https://old.example/api/auth/callback" });
-    expect(buildSettingsPayload({ ...settingsFormFromView(view), redirectUri: "" })).not.toHaveProperty(
-      "redirectUri",
-    );
+    expect(buildSettingsPayload(edited(view, { redirectUri: "" }), view)).not.toHaveProperty("redirectUri");
   });
 
   it("submits the two modes the backend parses", () => {
-    const modes: StreamMode[] = ["redirect", "proxy"];
-    for (const mode of modes) {
-      expect(buildSettingsPayload(blankForm({ streamMode: mode })).streamMode).toBe(mode);
+    // `stored()` is "redirect", so proxy is the only one of the two that is a change here.
+    const modes: Array<[StreamMode, StreamMode]> = [
+      ["redirect", "proxy"],
+      ["proxy", "redirect"],
+    ];
+    for (const [was, now] of modes) {
+      expect(buildSettingsPayload(blankForm({ streamMode: now }), stored({ streamMode: was })).streamMode).toBe(now);
     }
   });
 
   it("refuses a streamMode outside that pair", () => {
     // `StreamMode::parse` answers 400 for anything else. The panel's select cannot produce one, but a
     // payload built from a stale or hand-written form must not discover that by being logged out.
-    expect(() => buildSettingsPayload(blankForm({ streamMode: "transcode" }))).toThrow(/streamMode/);
-    expect(() => buildSettingsPayload(blankForm({ streamMode: "Redirect" }))).toThrow(/streamMode/);
+    expect(() => buildSettingsPayload(blankForm({ streamMode: "transcode" }), stored())).toThrow(/streamMode/);
+    expect(() => buildSettingsPayload(blankForm({ streamMode: "Redirect" }), stored())).toThrow(/streamMode/);
   });
 
   it("carries every field it is given, so the eight names cannot drift from the backend's body", () => {
-    const payload = buildSettingsPayload({
-      siteTitle: "t",
+    const payload = buildSettingsPayload(
+      {
+        siteTitle: "t",
+        siteLogo: "🗂️",
+        sitePassword: "pw",
+        streamMode: "proxy",
+        tenant: "consumers",
+        clientId: "cid",
+        clientSecret: "sec",
+        redirectUri: "https://x/api/auth/callback",
+      },
+      stored(),
+    );
+    expect(Object.keys(payload).sort()).toEqual([...SETTINGS_FIELDS].sort());
+  });
+});
+
+describe("buildSettingsPayload: an unchanged field is not a write", () => {
+  /**
+   * The rule that keeps the panel alive on an `http` instance.
+   *
+   * The panel prefills six of its eight fields from `GET /api/settings`, and `PUT /api/settings`
+   * *validates* what it is sent — including `redirectUri`, which must be `https`
+   * (`validate_redirect_uri` in `src/web/api.rs`). `POST /api/setup` has no such check, and the README
+   * tells a local trial to register `http://127.0.0.1:8080/api/auth/callback`. So an instance can
+   * legitimately hold a callback that the settings endpoint would refuse, and a panel that re-submits
+   * what it was handed answers 400 for a save of the *site title*: nothing on the form can be saved,
+   * ever, because the untouched field fails first. Blanking it does not help — a blank is omitted, so
+   * the stored value survives and the next save fails identically.
+   *
+   * The general rule that fixes it: a field whose value equals the stored one is a no-op write, so it
+   * does not go on the wire. That is true for every field the panel can prefill, and it makes the
+   * payload agree with `credentialChanges` by construction instead of by a test.
+   */
+  it("submits none of the six prefilled fields when only the title was edited", () => {
+    const view = stored({ redirectUri: "https://x/api/auth/callback" });
+    const payload = buildSettingsPayload(edited(view, { siteTitle: "新标题" }), view);
+    expect(payload).toEqual({ siteTitle: "新标题" });
+  });
+
+  it("does not submit a prefilled callback the owner never touched, even an http one", () => {
+    // The exact README local-trial state: an http callback stored by the wizard, which the settings
+    // endpoint would reject if it were sent. A title-only save must not send it.
+    const view = stored({ redirectUri: "http://127.0.0.1:8080/api/auth/callback" });
+    const payload = buildSettingsPayload(edited(view, { siteTitle: "新标题" }), view);
+    expect("redirectUri" in payload).toBe(false);
+    expect(payload.siteTitle).toBe("新标题");
+  });
+
+  it("still submits a callback that was rewritten, http included", () => {
+    // Omitting an *unchanged* value is not the same as refusing to change one: the backend still gets
+    // the new address and still answers 400 for a non-https one, which is the correct outcome.
+    const view = stored({ redirectUri: "https://old.example/api/auth/callback" });
+    const payload = buildSettingsPayload(
+      edited(view, { redirectUri: "http://127.0.0.1:8080/api/auth/callback" }),
+      view,
+    );
+    expect(payload.redirectUri).toBe("http://127.0.0.1:8080/api/auth/callback");
+  });
+
+  it("omits every prefilled field that still holds its stored value, one by one", () => {
+    const view = stored({
+      siteTitle: "我的网盘",
       siteLogo: "🗂️",
-      sitePassword: "pw",
       streamMode: "proxy",
       tenant: "consumers",
       clientId: "cid",
-      clientSecret: "sec",
       redirectUri: "https://x/api/auth/callback",
     });
-    expect(Object.keys(payload).sort()).toEqual([...SETTINGS_FIELDS].sort());
+    // The form as it opens: nothing edited. A save here writes nothing at all.
+    expect(buildSettingsPayload(settingsFormFromView(view), view)).toEqual({});
+    // Whitespace the payload would trim away is still the same value.
+    expect(
+      buildSettingsPayload(edited(view, { clientId: "  cid  ", redirectUri: " https://x/api/auth/callback " }), view),
+    ).toEqual({});
+  });
+
+  it("submits only the fields that actually moved", () => {
+    const view = stored({ tenant: "consumers", clientId: "cid", redirectUri: "https://x/cb" });
+    const payload = buildSettingsPayload(
+      edited(view, { tenant: "organizations", redirectUri: "https://y/cb" }),
+      view,
+    );
+    expect(payload).toEqual({ tenant: "organizations", redirectUri: "https://y/cb" });
+  });
+
+  it("cannot compare the two secrets, so a typed one is always submitted", () => {
+    // `hasClientSecret` is the only trace of the stored secret and the site password is not on the wire
+    // at all, so "unchanged" is unknowable for these two. Submitting a typed value is the safe side:
+    // writing the same secret twice is a no-op, while dropping one would be a logout.
+    const view = stored();
+    const payload = buildSettingsPayload(edited(view, { clientSecret: "s", sitePassword: "p" }), view);
+    expect(payload).toEqual({ clientSecret: "s", sitePassword: "p" });
+  });
+
+  it("treats a blank title as keep, not as a rename to nothing", () => {
+    // The one place where "" would be a real value (`site_title` is written literally), and the panel
+    // still omits it — so the unchanged rule cannot be mistaken for "send whatever differs from stored".
+    const view = stored({ siteTitle: "我的网盘" });
+    expect(buildSettingsPayload(edited(view, { siteTitle: "" }), view)).toEqual({});
   });
 });
 
@@ -305,20 +405,42 @@ describe("credentialChanges", () => {
     expect(credentialChanges(form, stored())).toEqual([]);
   });
 
-  it("agrees with the payload: what it calls unchanged is what the payload writes back unchanged", () => {
-    // The two functions read the same form for opposite purposes. A save that warned about a field it
-    // did not write — or wrote a field it did not warn about — would be a lie either way, so the rule
-    // has to hold in both: for every credential the payload does send, the value equals the stored one.
+  it("agrees with the payload: what it calls unchanged is what the payload does not send", () => {
+    // The two functions read the same form for opposite purposes, and the panel's warning rests on them
+    // agreeing. They do now by construction: a field whose value equals the stored one is omitted from
+    // the payload *and* not named as a change, so a save cannot warn about a field it left alone — nor
+    // rewrite a credential it did not warn about.
     const view = stored({ redirectUri: "https://old.example/api/auth/callback" });
     const form: SettingsForm = { ...settingsFormFromView(view), siteTitle: "新标题", clientSecret: "" };
     expect(credentialChanges(form, view)).toEqual([]);
-    const payload = buildSettingsPayload(form);
-    expect(payload.tenant).toBe(view.tenant);
-    expect(payload.clientId).toBe(view.clientId);
+    const payload = buildSettingsPayload(form, view);
+    // A prefilled tenant / client id / callback is *not* submitted: the backend's after-the-write
+    // comparison would see no change, and a non-https stored callback would have been rejected on the
+    // way there (see the "unchanged field is not a write" suite).
+    expect("tenant" in payload).toBe(false);
+    expect("clientId" in payload).toBe(false);
     expect("clientSecret" in payload).toBe(false);
-    // A prefilled field *is* submitted, but with the value already stored, so the backend's own
-    // after-the-write comparison (`settings.redirect_uri != current.redirect_uri`) sees no change.
-    expect(payload.redirectUri).toBe(view.redirectUri);
+    expect("redirectUri" in payload).toBe(false);
+    expect(payload).toEqual({ siteTitle: "新标题" });
+  });
+
+  it("agrees with the payload in the other direction too: every credential it names is submitted", () => {
+    const view = stored();
+    const form: SettingsForm = {
+      ...settingsFormFromView(view),
+      tenant: "consumers",
+      clientId: "other",
+      clientSecret: "new",
+      redirectUri: "https://new.example/api/auth/callback",
+    };
+    const changed = credentialChanges(form, view);
+    const payload = buildSettingsPayload(form, view);
+    expect(changed).toEqual(["tenant", "clientId", "clientSecret", "redirectUri"]);
+    for (const field of changed) {
+      expect(field in payload, `${field} named as changed but not submitted`).toBe(true);
+    }
+    // And nothing else was written, so the warning is complete rather than partial.
+    expect(Object.keys(payload).sort()).toEqual([...changed].sort());
   });
 });
 
@@ -355,7 +477,7 @@ describe("the settings endpoints", () => {
 
   it("puts exactly the payload it was handed, and nothing else", async () => {
     respondWith(stored());
-    await putSettings(buildSettingsPayload(blankForm({ siteTitle: "相册" })));
+    await putSettings(buildSettingsPayload(blankForm({ siteTitle: "相册" }), stored()));
     const { path, init } = lastCall();
     expect(path).toBe("/api/settings");
     expect(init.method).toBe("PUT");

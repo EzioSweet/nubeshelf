@@ -7,7 +7,7 @@ import {
   postSetup,
   setupFormFromPrefill,
   setupPayloadFromForm,
-  setupSubmitBlocker,
+  setupSubmitBlockers,
   splitTenant,
   type SetupForm,
 } from "./setup";
@@ -215,8 +215,8 @@ describe("setupPayloadFromForm", () => {
   });
 });
 
-describe("setupSubmitBlocker", () => {
-  /** A form as `setupFormFromPrefill` builds it: the secret field always starts empty. */
+describe("setupSubmitBlockers", () => {
+  /** A form as `setupFormFromPrefill` builds it: the secret and the password always start empty. */
   function form(overrides: Partial<SetupForm> = {}): SetupForm {
     return {
       tenant: { choice: "organizations", custom: "" },
@@ -245,31 +245,80 @@ describe("setupSubmitBlocker", () => {
   }
 
   it("says nothing on a virgin instance, where a blank secret has nothing to clear", () => {
-    expect(setupSubmitBlocker(form(), prefill())).toBeNull();
+    expect(setupSubmitBlockers(form(), prefill(), false)).toEqual([]);
   });
 
   it("blocks a blank secret when one is stored, because POST /api/setup writes it verbatim", () => {
     // `POST /api/setup` stores `client_secret` as sent — unlike `PUT /api/settings`, it has no
     // keep-if-empty rule — so submitting the untouched (blank) field clears the stored secret.
-    expect(setupSubmitBlocker(form(), prefill({ hasClientSecret: true }))).toBe("clearsClientSecret");
+    expect(setupSubmitBlockers(form(), prefill({ hasClientSecret: true }), false)).toEqual([
+      "clearsClientSecret",
+    ]);
   });
 
   it("lets a typed secret through", () => {
     expect(
-      setupSubmitBlocker(form({ clientSecret: "s3cret" }), prefill({ hasClientSecret: true })),
-    ).toBeNull();
+      setupSubmitBlockers(form({ clientSecret: "s3cret" }), prefill({ hasClientSecret: true }), false),
+    ).toEqual([]);
   });
 
   it("treats only a truly empty field as a clear, since the secret is submitted untrimmed", () => {
     // The backend compares emptiness on what it receives; a whitespace secret is stored as-is and so
     // does not clear anything. The blocker must not promise a wipe that will not happen.
-    expect(setupSubmitBlocker(form({ clientSecret: "  " }), prefill({ hasClientSecret: true }))).toBeNull();
+    expect(setupSubmitBlockers(form({ clientSecret: "  " }), prefill({ hasClientSecret: true }), false)).toEqual(
+      [],
+    );
   });
 
   it("agrees with the payload: what it calls a clear really sends an empty secret", () => {
     const blocked = form();
-    expect(setupSubmitBlocker(blocked, prefill({ hasClientSecret: true }))).toBe("clearsClientSecret");
+    expect(setupSubmitBlockers(blocked, prefill({ hasClientSecret: true }), false)).toEqual([
+      "clearsClientSecret",
+    ]);
     expect(setupPayloadFromForm(blocked).clientSecret).toBe("");
+  });
+
+  describe("the site password", () => {
+    /**
+     * The same destructive default, one field over — and the one that actually exposes the drive.
+     *
+     * `POST /api/setup` writes `site_password` verbatim too, and the field always starts empty because
+     * a password is never echoed back. So an owner bounced to the wizard after a credential change who
+     * presses 保存 to get on with their day silently turns a password-protected instance into a
+     * world-readable one. `Config.siteAuthRequired` (`!site_password.is_empty()` in `src/web/api.rs`)
+     * is exactly the flag needed to detect it, so the wizard asks for a tick rather than trusting the
+     * hint text — the same rule the secret already follows.
+     */
+    it("blocks a blank password on an instance that has one", () => {
+      expect(setupSubmitBlockers(form(), prefill(), true)).toEqual(["clearsSitePassword"]);
+    });
+
+    it("says nothing on a passwordless instance, where blank is not a change", () => {
+      expect(setupSubmitBlockers(form(), prefill(), false)).toEqual([]);
+    });
+
+    it("lets a typed password through", () => {
+      expect(setupSubmitBlockers(form({ sitePassword: "pw" }), prefill(), true)).toEqual([]);
+    });
+
+    it("treats only a truly empty field as a clear, since the password is submitted untrimmed", () => {
+      expect(setupSubmitBlockers(form({ sitePassword: " " }), prefill(), true)).toEqual([]);
+    });
+
+    it("names both clears at once, because both fields are blank on a returning owner's form", () => {
+      // The real case: a configured instance with a secret and a password. Reporting only the first
+      // would leave the password to be cleared behind a tick the owner already gave for the secret.
+      expect(setupSubmitBlockers(form(), prefill({ hasClientSecret: true }), true)).toEqual([
+        "clearsClientSecret",
+        "clearsSitePassword",
+      ]);
+    });
+
+    it("agrees with the payload: what it calls a clear really sends an empty password", () => {
+      const blocked = form();
+      expect(setupSubmitBlockers(blocked, prefill(), true)).toEqual(["clearsSitePassword"]);
+      expect(setupPayloadFromForm(blocked).sitePassword).toBe("");
+    });
   });
 });
 

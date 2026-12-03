@@ -5,9 +5,10 @@ import {
   AUTH_START_PATH,
   setupFormFromPrefill,
   setupPayloadFromForm,
-  setupSubmitBlocker,
+  setupSubmitBlockers,
   postSetup,
   type SetupForm,
+  type SetupSubmitBlocker,
   type TenantChoice,
 } from "../api/setup";
 import { ApiError } from "../api/client";
@@ -47,7 +48,7 @@ function toAuthorize(): void {
  * `setupPayloadFromForm`).
  *
  * Once saved, the wizard does not celebrate: if the drive is still unauthorised it offers the
- * Microsoft sign-in, which is the only way past `setupRequired`.
+ * Microsoft sign-in, which is the only way past `authorized: false`.
  */
 export function SetupView(props: SetupViewProps): JSX.Element {
   const [form, setForm] = createSignal<SetupForm>(
@@ -56,28 +57,59 @@ export function SetupView(props: SetupViewProps): JSX.Element {
   const [saving, setSaving] = createSignal(false);
   const [error, setError] = createSignal("");
   const [saved, setSaved] = createSignal(false);
-  /** The explicit tick that lets a submit which would clear the stored secret through. */
-  const [confirmClear, setConfirmClear] = createSignal(false);
+  /**
+   * One tick per destructive default, and both start unticked.
+   *
+   * A record rather than two booleans so `submit` can refuse on "any blocker left unticked" — a form
+   * that grew a third destructive field would fail closed instead of silently shipping it unguarded.
+   */
+  const [confirmed, setConfirmed] = createSignal<Record<SetupSubmitBlocker, boolean>>({
+    clearsClientSecret: false,
+    clearsSitePassword: false,
+  });
+
+  /** How the wizard names each clear, in the tick and in the refusal message. */
+  const BLOCKER_COPY: Record<SetupSubmitBlocker, { what: string; fix: string }> = {
+    clearsClientSecret: {
+      what: "已保存的 client_secret",
+      fix: "请勾选密钥下方的确认框，或先填入新密钥。",
+    },
+    clearsSitePassword: {
+      what: "已保存的站点口令（之后任何人都能访问本站点）",
+      fix: "请勾选口令下方的确认框，或先填入新口令。",
+    },
+  };
 
   /**
-   * True when saving right now would overwrite the stored `client_secret` with nothing.
+   * Which stored secrets saving right now would overwrite with nothing.
    *
-   * `POST /api/setup` writes the secret verbatim (unlike `PUT /api/settings`, which keeps a stored
-   * secret when the submitted one is empty), and the field is always blank on load because the secret
-   * is never echoed back. So the harmless-looking "edit the title, save" path is the destructive one,
-   * and it needs a tick rather than the user's guess. The decision itself is `setupSubmitBlocker`.
+   * `POST /api/setup` writes both verbatim (unlike `PUT /api/settings`, which keeps a stored value
+   * when the submitted one is empty), and both fields are always blank on load because neither is
+   * ever echoed back. So the harmless-looking "edit the title, save" path is the destructive one,
+   * and it needs a tick rather than the user's guess. The decision itself is `setupSubmitBlockers`;
+   * `siteAuthRequired` is the flag that makes the password case detectable at all.
    */
-  const clearsSecret = createMemo(
-    () => setupSubmitBlocker(form(), props.config.prefill) === "clearsClientSecret",
+  const blockers = createMemo(() =>
+    setupSubmitBlockers(form(), props.config.prefill, props.config.siteAuthRequired),
   );
+
+  /** True when saving would clear the stored `client_secret` and that has not been ticked. */
+  const clearsSecret = createMemo(() => blockers().includes("clearsClientSecret"));
+
+  /** True when saving would clear the stored site password. */
+  const clearsPassword = createMemo(() => blockers().includes("clearsSitePassword"));
 
   /** Patch one field; the form is small enough that a spread beats a per-field setter. */
   function patch<K extends keyof SetupForm>(key: K, value: SetupForm[K]): void {
     setForm((current) => ({ ...current, [key]: value }));
-    // Editing the secret changes what a submit would do, so the confirmation given for the previous
-    // state must not authorise the next one — including clearing the field back to blank.
+    // Editing one of the two secret fields changes what a submit would do, so the confirmation given
+    // for the previous state must not authorise the next one — including clearing the field back to
+    // blank. The title and the logo cannot clear anything, so they leave the ticks alone.
     if (key === "clientSecret") {
-      setConfirmClear(false);
+      setConfirmed((current) => ({ ...current, clearsClientSecret: false }));
+    }
+    if (key === "sitePassword") {
+      setConfirmed((current) => ({ ...current, clearsSitePassword: false }));
     }
   }
 
@@ -97,10 +129,14 @@ export function SetupView(props: SetupViewProps): JSX.Element {
       setError("Client ID 不能为空");
       return;
     }
-    // The one destructive default, refused until it is confirmed. Not a `window.confirm`: the message
+    // The destructive defaults, refused until each is confirmed. Not a `window.confirm`: the message
     // belongs in the same box as the backend's own copy, and the decision stays a tested function.
-    if (clearsSecret() && !confirmClear()) {
-      setError("留空保存会清除已保存的 client_secret：请勾选密钥下方的确认框，或先填入新密钥。");
+    const unconfirmed = blockers().filter((blocker) => !confirmed()[blocker]);
+    if (unconfirmed.length > 0) {
+      setError(
+        `留空保存会清除 ${unconfirmed.map((blocker) => BLOCKER_COPY[blocker].what).join("、")}：` +
+          unconfirmed.map((blocker) => BLOCKER_COPY[blocker].fix).join(""),
+      );
       return;
     }
     setSaving(true);
@@ -232,8 +268,10 @@ export function SetupView(props: SetupViewProps): JSX.Element {
                 <label class={styles.confirm}>
                   <input
                     type="checkbox"
-                    checked={confirmClear()}
-                    onChange={(event) => setConfirmClear(event.currentTarget.checked)}
+                    checked={confirmed().clearsClientSecret}
+                    onChange={(event) =>
+                      setConfirmed((current) => ({ ...current, clearsClientSecret: event.currentTarget.checked }))
+                    }
                   />
                   <span>我确认：本次保存将清除已保存的 client_secret</span>
                 </label>
@@ -288,6 +326,25 @@ export function SetupView(props: SetupViewProps): JSX.Element {
             <p class={styles.hint}>
               口令不会回显；留空将清除已保存的口令，即任何人都能访问本站点，填入新值则替换。公网部署强烈建议设置。
             </p>
+            {/*
+             * The same tick the secret gets, for the same reason: the field is always blank on load, and
+             * `POST /api/setup` writes `site_password` verbatim, so an untouched form clears the password
+             * and the instance goes world-readable. `props.config.siteAuthRequired` is the flag that makes
+             * it knowable (`!site_password.is_empty()` in `src/web/api.rs`), so the wizard does not rely on
+             * the hint above having been read.
+             */}
+            <Show when={clearsPassword()}>
+              <label class={styles.confirm}>
+                <input
+                  type="checkbox"
+                  checked={confirmed().clearsSitePassword}
+                  onChange={(event) =>
+                    setConfirmed((current) => ({ ...current, clearsSitePassword: event.currentTarget.checked }))
+                  }
+                />
+                <span>我确认：本次保存将清除已保存的站点口令，任何人都能访问本站点</span>
+              </label>
+            </Show>
           </div>
 
           <Show when={error() !== ""}>
@@ -297,11 +354,12 @@ export function SetupView(props: SetupViewProps): JSX.Element {
           </Show>
 
           {/*
-           * The door the guard's own escape hatch opens onto. A configured, password-protected and
-           * not-yet-authorised instance is parked here (`setupRequired` outranks the site password)
-           * while `/api/setup` answers 403 to anyone without a session — so without this link the only
-           * way to log in would be typing `/login` by hand. The wording states the rule rather than
-           * this browser's session state, which the wizard is not given, so it stays true after a login.
+           * The door the guard's own escape hatch opens onto. `/api/setup` answers 403 to anyone
+           * without a session once a client id exists, so a visitor who reaches this form on an
+           * instance that already has a site password — the state a `PUT /api/settings` on a virgin
+           * install leaves behind — would otherwise have no way to log in except typing `/login` by
+           * hand. The wording states the rule rather than this browser's session state, which the
+           * wizard is not given, so it stays true after a login.
            */}
           <Show when={props.config.siteAuthRequired && !props.config.authorized}>
             <p class={styles.notice}>

@@ -14,8 +14,10 @@ export type Landing = "setup" | "authorize" | "login" | "browser";
  * Resolves the landing screen.
  *
  * The order matters and is the spec's (§7.2):
- * 1. Nothing works before the drive is authorised once, so `setupRequired` wins outright — even over
- *    a site password the owner has already typed.
+ * 1. Nothing works before the drive is configured once, so `setupRequired` wins outright — even over
+ *    a site password the owner has already typed. `/api/config` reports it as "never configured"
+ *    (no `client_id`), not "no refresh token", so rule 3 below is reachable: a configured instance
+ *    with no token lands on the 授权引导页, which is what §7.2:265 and §6.3:158 enumerate.
  * 2. A site password guards the whole instance, so it is asked for before the drive is.
  * 3. Settings saved but no refresh token: the visitor needs the Microsoft sign-in.
  * 4. Otherwise the file browser.
@@ -56,9 +58,9 @@ const GATE_ROUTES: readonly string[] = Object.values(LANDING_ROUTES);
  *
  * Two, for two different traps:
  *
- * - `setup` leaves `/login` alone. `setupRequired` outranks the site password, so a configured,
- *   password-protected, not-yet-authorised instance reports `setup` — while `/api/setup` answers 403
- *   to anyone without a session. `/login` is the only way in, and bouncing it back to `/setup` would
+ * - `setup` leaves `/login` alone. `setupRequired` outranks the site password, so an instance that
+ *   has a password but has never been configured reports `setup` — while `/api/setup` answers 403 to
+ *   anyone without a session. `/login` is the only way in, and bouncing it back to `/setup` would
  *   seal the door. Logging in navigates to `/`, where the guard sends the visitor on to `/setup` with
  *   a session, so saving works again.
  * - `authorize` leaves `/setup` alone: the authorize page's "返回设置" link is how an owner fixes a

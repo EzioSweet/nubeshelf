@@ -86,7 +86,8 @@ interface Loaded {
  * whenever tenant, client id, secret or callback actually differs after the write (spec §6.3). Saving a
  * new site title must not silently bounce the owner back to the Microsoft sign-in, so `credentialChanges`
  * decides whether the save needs an explicit tick first — and it is empty in the ordinary case, because
- * prefilled fields are submitted with the value they already hold.
+ * a prefilled field that still holds its stored value is neither a change nor a write: `credentialChanges`
+ * does not name it and `buildSettingsPayload` does not send it.
  *
  * ### What is not here
  *
@@ -104,13 +105,15 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
   /**
    * Set once a save on this panel is known to have dropped the refresh token.
    *
-   * Two things it drives, both because of one backend fact: `/api/config` reports
-   * `setupRequired = !authorized`, so the moment the token is gone the instance looks *uninitialised* to
-   * Task 16's landing guard, and a `refreshConfig()` would bounce the visitor to `/setup` — the wizard,
-   * whose secret field starts blank and whose blank means *clear* (the opposite rule from this panel).
-   * So after a credential change the panel keeps its own answer (`authorized: false` here, and the
-   * re-authorize banner), does not re-read the config, and leaves the guard alone until the page actually
-   * reloads — which the 重新授权 click makes it do.
+   * What it drives: the 已连接 / 未连接 row and the re-authorize banner, and one deliberate omission.
+   * A credential change deletes `meta:refresh_token`, so `/api/config` now reports
+   * `authorized: false` while `setupRequired` stays false (it means *never configured* — see
+   * `client_id_is_empty` in `src/web/api.rs`). Task 16's guard would therefore send a visitor who
+   * reloads to the 授权引导页, which is the right answer for a page load but a bad one mid-save: it
+   * unmounts this panel, and the owner loses the form they were looking at along with the 重新授权
+   * button that fixes it. So after a credential change the panel keeps its own answer (`authorized:
+   * false` here, and the banner), does not re-read the config, and leaves the guard alone until the
+   * page actually reloads — which the 重新授权 click makes it do.
    *
    * It is deliberately never cleared, not even when the panel is reopened: `GET /api/settings` cannot
    * report `authorized` (that is a `/api/config` field), and the only way back to authorised is
@@ -206,7 +209,7 @@ export function SettingsPanel(props: SettingsPanelProps): JSX.Element {
     // new view and report "nothing changed" — the very fact this branch needs is only knowable beforehand.
     const wouldDropToken = changed().length > 0;
     try {
-      const next = await putSettings(buildSettingsPayload(current.form));
+      const next = await putSettings(buildSettingsPayload(current.form, current.view));
       // The response is the new view, so the form re-prefills from it: the secret field goes blank again,
       // and saving the same form twice is a no-op rather than a second credential change.
       setLoaded({ view: next, form: settingsFormFromView(next), tenant: splitTenant(next.tenant) });

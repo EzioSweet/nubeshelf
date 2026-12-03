@@ -138,6 +138,38 @@ describe("the settings panel asks the server rather than guessing", () => {
   });
 });
 
+describe("the heart button has one shape", () => {
+  /**
+   * M14: an `icon?: boolean` prop selected a labelled variant that no call site ever asked for, so half
+   * the stylesheet and one branch of the class expression were unreachable — a branch no test can cover.
+   */
+  const button = read(new URL("./components/FavoriteButton.tsx", import.meta.url));
+
+  it("takes no shape prop and picks one class", () => {
+    expect(button).not.toMatch(/icon\?:/);
+    expect(button).toMatch(/class=\{styles\.icon\}/);
+    expect(button).not.toContain("props.icon");
+  });
+});
+
+describe("a redacted saved row does not render as a blank line", () => {
+  /**
+   * The UI half of the favorites/recent lock probe (spec §10). The server blanks `name` and `path` for a
+   * row whose directory is locked; a panel that rendered that verbatim would show an empty row with a
+   * button that navigates nowhere.
+   */
+  const statePanel = read(new URL("./components/StatePanel.tsx", import.meta.url));
+
+  it("draws a locked placeholder instead of the open button", () => {
+    expect(statePanel).toMatch(/when=\{!isHiddenRow\(row\.name, row\.path\)\}/);
+    expect(statePanel).toContain("HIDDEN_ROW_LABEL");
+  });
+
+  it("does not leave the remove button announcing an empty name", () => {
+    expect(statePanel).toMatch(/row\.name === "" \? "取消收藏（文件名已加锁隐藏）"/);
+  });
+});
+
 describe("card thumbnails", () => {
   /**
    * Spec §7.3: 文件卡片按类型给图标/缩略图（图片与视频取 /api/thumb）. The endpoint was complete and

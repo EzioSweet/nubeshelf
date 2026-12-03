@@ -142,6 +142,21 @@
   outline-offset: -2px;
 }
 
+/*
+ * A row whose file is inside a locked directory: the server sends no name and no path for it, so there
+ * is nothing to open and the row is text, not a button. Same grid as `.open` so the two line up, minus
+ * the pointer affordance and the text colour a clickable row gets.
+ */
+.hidden {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2);
+  color: var(--muted);
+}
+
 .icon {
   flex: none;
   font-size: 1.2rem;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { formatDate, formatAgo, formatClock, formatSize, kindIcon, kindLabel, logoImage } from "./format";
+import { formatDate, formatAgo, formatClock, formatSize, HIDDEN_ROW_HINT, HIDDEN_ROW_LABEL, isHiddenRow, kindIcon, kindLabel, logoImage } from "./format";
 import type { ItemKind } from "../types";
 
 describe("formatSize", () => {
@@ -173,5 +173,21 @@ describe("logoImage", () => {
     ]) {
       expect(logoImage(hostile)).toBeNull();
     }
+  });
+});
+
+describe("isHiddenRow", () => {
+  it("fires only when both name and path are gone", () => {
+    // The server redacts the pair together (`hide` in `src/web/api.rs`); one alone is a different
+    // problem and must not be reported as a lock.
+    expect(isHiddenRow("", "")).toBe(true);
+    expect(isHiddenRow("a.mp4", "/相册/a.mp4")).toBe(false);
+    expect(isHiddenRow("", "/相册/a.mp4")).toBe(false);
+    expect(isHiddenRow("a.mp4", "")).toBe(false);
+  });
+
+  it("says what a hidden row is, in Chinese", () => {
+    expect(HIDDEN_ROW_LABEL).not.toBe("");
+    expect(HIDDEN_ROW_HINT).toContain("解锁");
   });
 });

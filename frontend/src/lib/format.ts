@@ -32,6 +32,24 @@ export function formatSize(bytes: number | null): string {
 }
 
 /**
+ * Whether a saved row (收藏 / 最近访问) came back with its name and path hidden.
+ *
+ * The server blanks both fields when the row's directory carries a `.password` this browser has not
+ * unlocked (spec §10: an ancestor lock intercepts every read endpoint, and these two endpoints serve
+ * stored snapshots rather than live listings). An empty name is therefore a fact about the lock, not a
+ * missing value — which is why it renders as a row that says so instead of a blank line.
+ */
+export function isHiddenRow(name: string, path: string): boolean {
+  return name === "" && path === "";
+}
+
+/** What a hidden row says instead of a name. */
+export const HIDDEN_ROW_LABEL = "已加锁目录中的文件";
+
+/** What a hidden row says instead of a path. */
+export const HIDDEN_ROW_HINT = "解锁所在目录后即可看到文件名";
+
+/**
  * The site logo as an image URL, or `null` when the value is not one.
  *
  * The setting is documented (README, the wizard and the panel) as accepting 一个 emoji，或图片地址, so the

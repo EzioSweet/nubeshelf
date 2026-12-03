@@ -288,6 +288,33 @@ async fn progress_with_an_empty_item_id_is_400() {
 }
 
 #[actix_web::test]
+async fn there_is_no_single_item_progress_read() {
+    // Spec §6.4 lists `GET /api/progress`; it is deliberately not implemented (see README §9). The
+    // listing carries `progress` for every media item, and a deep link has no item id to ask by, so the
+    // endpoint had no caller — and an unexercised read path in a security-sensitive API is the worst of
+    // the options. This pins that it stayed deleted: a re-added route would answer 200/404-with-a-message,
+    // not the unknown-route envelope.
+    let f = Fixture::new().await;
+    f.authorized("").await;
+    f.put_progress(json!({"itemId": "v1", "positionMs": 1, "durationMs": 2}))
+        .await;
+
+    let res = f.get("/api/progress?itemId=v1").await;
+
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    assert_eq!(res.error_code(), "not_found");
+    assert!(
+        res.json()["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("未找到接口"),
+        "must be the unknown-route envelope, not a handler's own answer"
+    );
+    // The write half is still there, and the listing is still how a position is read.
+    assert!(f.state.store.get_progress("v1").unwrap().is_some());
+}
+
+#[actix_web::test]
 async fn favorites_are_added_listed_newest_first_and_removed() {
     let f = Fixture::new().await;
     f.authorized("").await;

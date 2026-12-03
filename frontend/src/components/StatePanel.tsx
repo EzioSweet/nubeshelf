@@ -18,7 +18,7 @@
 
 import { For, Match, onCleanup, Show, Switch, type JSX } from "solid-js";
 
-import { formatAgo, kindIconFor } from "../lib/format";
+import { formatAgo, HIDDEN_ROW_HINT, HIDDEN_ROW_LABEL, isHiddenRow, kindIconFor } from "../lib/format";
 import { PANEL_LABELS, type PanelKind } from "../stores/panel";
 import styles from "./StatePanel.module.scss";
 
@@ -169,31 +169,51 @@ function Rows(props: StatePanelProps): JSX.Element {
           {(row) => (
             <li class={styles.row}>
               {/*
-               * A button, not a link: opening a row is two actions (navigate, then preview) that one
-               * `href` cannot express, and the target may be a stale snapshot whose directory 404s — a
-               * link the address bar commits to before the failure is known is worse than a click that
-               * stays put.
+               * A row whose directory is locked comes back with no name and no path (the server redacts
+               * both — see `locked_row_dirs` in `src/web/api.rs`). There is nothing to open and nothing
+               * to navigate to, so it is a line of text rather than a button: a click would have no
+               * destination, and a blank row would read as a broken one.
                */}
-              <button class={styles.open} type="button" title={row.path} onClick={() => props.onOpen(row)}>
-                <span class={styles.icon} aria-hidden="true">
-                  {kindIconFor(row.kind)}
-                </span>
-                <span class={styles.body}>
-                  {/* The snapshot's own name is the truth the row was saved with; the path is the address. */}
-                  <span class={styles.name}>{row.name}</span>
-                  <span class={styles.path}>{row.path}</span>
-                </span>
-                <span class={styles.when}>{formatAgo(row.at, now)}</span>
-              </button>
+              <Show
+                when={!isHiddenRow(row.name, row.path)}
+                fallback={
+                  <span class={styles.hidden}>
+                    <span class={styles.icon} aria-hidden="true">
+                      🔒
+                    </span>
+                    <span class={styles.body}>
+                      <span class={styles.name}>{HIDDEN_ROW_LABEL}</span>
+                      <span class={styles.path}>{HIDDEN_ROW_HINT}</span>
+                    </span>
+                    <span class={styles.when}>{formatAgo(row.at, now)}</span>
+                  </span>
+                }
+              >
+                <button class={styles.open} type="button" title={row.path} onClick={() => props.onOpen(row)}>
+                  <span class={styles.icon} aria-hidden="true">
+                    {kindIconFor(row.kind)}
+                  </span>
+                  <span class={styles.body}>
+                    {/* The snapshot's own name is the truth the row was saved with; the path is the address. */}
+                    <span class={styles.name}>{row.name}</span>
+                    <span class={styles.path}>{row.path}</span>
+                  </span>
+                  <span class={styles.when}>{formatAgo(row.at, now)}</span>
+                </button>
+              </Show>
 
-              {/* Only 收藏 has a per-row action; 最近访问 is a read-only history the server trims. */}
+              {/* Only 收藏 has a per-row action; 最近访问 is a read-only history the server trims. A
+                  redacted row can still be unfavourited — the id is known, only the name is not — so the
+                  accessible name falls back to the generic label rather than announcing "取消收藏 ". */}
               <Show when={props.onRemove} keyed>
                 {(remove) => (
                   <button
                     class={styles.remove}
                     type="button"
                     title="取消收藏"
-                    aria-label={`取消收藏 ${row.name}`}
+                    aria-label={
+                      row.name === "" ? "取消收藏（文件名已加锁隐藏）" : `取消收藏 ${row.name}`
+                    }
                     onClick={() => remove(row)}
                   >
                     ♥

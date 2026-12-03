@@ -20,6 +20,17 @@
   border-bottom: 1px solid var(--hairline);
   background: var(--surface);
   font-weight: 600;
+  /*
+   * Above the navbar panels' click-away layer (`.backdrop`, z-index 15 in StatePanel.module.scss), and
+   * that ordering is load-bearing rather than decorative. A fixed, inset-0 backdrop paints over a static
+   * element whatever the source order, so without a positioned navbar the layer swallows every click in
+   * the top bar: the 收藏 / 最近访问 toggles stop working (the first click only hits the backdrop and
+   * closes the open panel), switching between the two panels costs two clicks instead of one, and the
+   * theme toggle goes dead while a panel is open. `relative` + a higher z-index puts the bar itself back
+   * on top; the panel still closes on an outside click anywhere below it.
+   */
+  position: relative;
+  z-index: 16;
 }
 
 .brand {

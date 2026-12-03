@@ -1,13 +1,9 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
 import { describe, expect, it } from "vitest";
 
-import {
-  PANELS,
-  closePanel,
-  isPanel,
-  openPanel,
-  panelTarget,
-  type PanelKind,
-} from "./panel";
+import { PANELS, PANEL_LABELS, createPanelStore, openPanel, panelTarget } from "./panel";
 
 describe("openPanel", () => {
   it("opens the panel that was asked for", () => {
@@ -32,34 +28,69 @@ describe("openPanel", () => {
   });
 });
 
-describe("closePanel", () => {
-  it("closes whatever is open", () => {
-    expect(closePanel("favorites")).toBeNull();
-    expect(closePanel("recent")).toBeNull();
-    expect(closePanel(null)).toBeNull();
+describe("PANELS", () => {
+  /**
+   * The navbar is rendered by mapping over `PANELS`, which is what makes the constant load-bearing.
+   *
+   * Asserted against the source for the same reason `index.test.ts` does it: without a DOM there is no way
+   * to render `Shell`, but "the order on screen is the order of this list" is a fact a test can still hold
+   * — and it is the fact the constant exists to state. A hand-written pair of `entry(...)` calls would
+   * make `PANELS` a comment with a test that compared it to itself.
+   */
+  const shell = readFileSync(fileURLToPath(new URL("../App.tsx", import.meta.url)), "utf8");
+
+  it("is the list the navbar maps over, in the order the visitor reads it", () => {
+    expect(shell).toMatch(/<For\s+each=\{PANELS\}/);
+    expect(PANELS).toEqual(["favorites", "recent"]);
+  });
+
+  it("names exactly the panels that have a label", () => {
+    // A kind in `PANELS` with no label would render an empty button; a label with no kind is unreachable.
+    expect(Object.keys(PANEL_LABELS)).toEqual([...PANELS]);
+  });
+
+  it("holds only kinds the store can be asked to open", () => {
+    // `openPanel` is the only consumer of these values, and every entry must survive a toggle round trip.
+    for (const kind of PANELS) {
+      expect(openPanel(null, kind)).toBe(kind);
+      expect(openPanel(kind, kind)).toBeNull();
+    }
   });
 });
 
-describe("isPanel", () => {
-  it("accepts only the two names the app has panels for", () => {
-    expect(isPanel("favorites")).toBe(true);
-    expect(isPanel("recent")).toBe(true);
-    // 设置 is Task 20's; a panel the app does not have must not be openable by a stray string.
-    expect(isPanel("settings")).toBe(false);
-    expect(isPanel("")).toBe(false);
-    expect(isPanel(undefined)).toBe(false);
-    expect(isPanel(null)).toBe(false);
+describe("createPanelStore", () => {
+  it("toggles through the same rule the pure function states", () => {
+    const store = createPanelStore();
+    expect(store.current()).toBeNull();
+    store.toggle("favorites");
+    expect(store.isOpen("favorites")).toBe(true);
+    // Switching is one click, not two: the second entry replaces the first rather than stacking.
+    store.toggle("recent");
+    expect(store.isOpen("favorites")).toBe(false);
+    expect(store.isOpen("recent")).toBe(true);
+    store.toggle("recent");
+    expect(store.current()).toBeNull();
   });
 
-  it("agrees with the type it guards", () => {
-    const kinds: PanelKind[] = ["favorites", "recent"];
-    for (const kind of kinds) {
-      expect(isPanel(kind)).toBe(true);
-    }
+  it("closes whatever is open", () => {
+    const store = createPanelStore();
+    store.toggle("recent");
+    store.close();
+    expect(store.current()).toBeNull();
+    // Closing an already-closed panel is not an error, and changes nothing.
+    store.close();
+    expect(store.current()).toBeNull();
   });
 
-  it("covers the panels in the order the navbar lists them", () => {
-    expect(PANELS).toEqual(["favorites", "recent"]);
+  it("hands a row's navigation to the browser and closes in the same action", () => {
+    const store = createPanelStore();
+    store.toggle("favorites");
+    store.request({ dir: "/相册", preview: "/相册/clip.mp4" });
+    expect(store.current()).toBeNull();
+    expect(store.pending()).toEqual({ dir: "/相册", preview: "/相册/clip.mp4" });
+    // `consume` is what stops the view applying one navigation twice on a re-render.
+    store.consume();
+    expect(store.pending()).toBeNull();
   });
 });
 

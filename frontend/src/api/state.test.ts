@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { addFavorite, addRecent, getProgress, listFavorites, listRecent, putProgress, removeFavorite } from "./state";
+import { addFavorite, addRecent, listFavorites, listRecent, putProgress, removeFavorite } from "./state";
 
 /** Every suite here drives `fetch` through a stub, exactly as `api/browser.test.ts` does. */
 function stubFetch() {
@@ -34,27 +34,6 @@ function lastRequest(): { url: string; method: string; body: string } {
     body: String(options.body ?? ""),
   };
 }
-
-describe("getProgress", () => {
-  stubFetch();
-
-  it("asks for one item by id", () => {
-    respondWith({ status: 200, body: JSON.stringify({ positionMs: 1000, durationMs: 5000 }) });
-    return expect(getProgress("01ABC")).resolves.toEqual({ positionMs: 1000, durationMs: 5000 });
-  });
-
-  it("puts the id in the query, where the backend reads it", () => {
-    respondWith({ status: 200, body: "{}" });
-    void getProgress("01ABC");
-    expect(lastRequest().url).toBe("/api/progress?itemId=01ABC");
-    expect(lastRequest().method).toBe("GET");
-  });
-
-  it("keeps a missing row as a not_found ApiError, which is the caller's 'start from 0'", () => {
-    respondWith({ status: 404, body: JSON.stringify({ error: { code: "not_found", message: "该文件没有播放进度" } }) });
-    return expect(getProgress("01ABC")).rejects.toMatchObject({ code: "not_found" });
-  });
-});
 
 describe("putProgress", () => {
   stubFetch();

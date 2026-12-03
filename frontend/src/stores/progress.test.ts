@@ -3,10 +3,14 @@ import { describe, expect, it } from "vitest";
 import {
   finishedReport,
   isFinished,
+  playerResume,
   progressLabel,
   progressPercent,
   reportGate,
+  resumeLanded,
+  resumeSeekTargetSeconds,
   resumePosition,
+  resumeReleased,
   resumeSeconds,
   shouldReport,
   watchedLabel,
@@ -241,5 +245,111 @@ describe("watchedLabel", () => {
 
   it("is empty for an unknown duration", () => {
     expect(watchedLabel(at(30_000, 0))).toBe("");
+  });
+});
+
+describe("resumeLanded", () => {
+  it("is already landed when there was no resume to wait for", () => {
+    // A file with no saved row must not hold the guard: nothing was asked of the player.
+    expect(resumeLanded(0, null, 0)).toBe(true);
+    expect(resumeLanded(0, 0, 20_000)).toBe(true);
+  });
+
+  it("holds while the player still reports 0 at the saved position", () => {
+    // The data-loss window: xgplayer seeks to `startTime` only once the duration is known, so a
+    // `timeupdate` at 0:00 arrives first and would write 0 over the row the visitor came to continue.
+    expect(resumeLanded(30_000, 0, 60_000)).toBe(false);
+    expect(resumeLanded(30_000, null, 60_000)).toBe(false);
+  });
+
+  it("releases once the position reaches the target, within one frame of slack", () => {
+    expect(resumeLanded(30_000, 30_000, 60_000)).toBe(true);
+    expect(resumeLanded(30_000, 29_960, 60_000)).toBe(true);
+    expect(resumeLanded(30_000, 29_900, 60_000)).toBe(false);
+  });
+
+  it("compares against the real duration when it is shorter than the saved row", () => {
+    // The library clamps the seek to the duration, so a row from a longer version of the file must not
+    // hold the guard at a position the player can never reach.
+    expect(resumeLanded(90_000, 20_000, 20_000)).toBe(true);
+    expect(resumeLanded(90_000, 5_000, 20_000)).toBe(false);
+  });
+
+  it("holds when the duration has not arrived yet", () => {
+    // Nothing to compare against, and the safe answer is to wait rather than to write over the row.
+    expect(resumeLanded(30_000, 0, 0)).toBe(false);
+  });
+});
+
+describe("resumeReleased", () => {
+  it("releases on the library's own seeked event, wherever the position is", () => {
+    // xgplayer's resume seek fires `seeked`, so the event is the reliable answer. A guard held on
+    // position alone silently suppresses EVERY report for the session if that seek never lands.
+    expect(resumeReleased(30_000, 0, 60_000, true)).toBe(true);
+    expect(resumeReleased(30_000, 0, 60_000, false)).toBe(false);
+  });
+
+  it("still releases on the position when no event ever arrives", () => {
+    expect(resumeReleased(30_000, 30_000, 60_000, false)).toBe(true);
+  });
+
+  it("is released from the start when nothing was asked for", () => {
+    expect(resumeReleased(0, null, 0)).toBe(true);
+  });
+});
+
+describe("resumeSeekTargetSeconds", () => {
+  it("converts the saved position for a media element that has read its metadata", () => {
+    expect(resumeSeekTargetSeconds(20_000, 45)).toBe(20);
+  });
+
+  it("clamps to the real length when the row came from a longer version of the file", () => {
+    // Seeking past the end is how a media element ends up showing 0:00 and never firing `ended`, so the
+    // element is told the shorter of the saved position and the duration it actually reported.
+    expect(resumeSeekTargetSeconds(90_000, 20)).toBe(20);
+  });
+
+  it("leaves the target alone while the length is unknown", () => {
+    // A stream whose duration has not arrived (or never will: Infinity, NaN) has nothing to clamp against,
+    // and refusing the seek would drop the visitor at the start of a file they came to continue.
+    expect(resumeSeekTargetSeconds(30_000, Number.NaN)).toBe(30);
+    expect(resumeSeekTargetSeconds(30_000, Number.POSITIVE_INFINITY)).toBe(30);
+    expect(resumeSeekTargetSeconds(30_000, 0)).toBe(30);
+  });
+
+  it("is 0 when there was nothing to resume", () => {
+    expect(resumeSeekTargetSeconds(0, 45)).toBe(0);
+  });
+});
+
+describe("playerResume", () => {
+  it("treats the saved position as already reported, and waits for the seek", () => {
+    // Reopening a file at 12:34 must not immediately write 12:34 back over itself, and nothing may be
+    // reported until the opening seek lands. Both are decisions the players act on, so they are derived
+    // here rather than restated at each call site.
+    const resume = playerResume(at(754_000, 1_800_000));
+    expect(resume.startMs).toBe(754_000);
+    expect(resume.startSeconds).toBe(754);
+    expect(resume.lastReportedMs).toBe(754_000);
+    expect(resume.awaitingResume).toBe(true);
+  });
+
+  it("has nothing reported and nothing to wait for when no row was saved", () => {
+    // `null` is what lets a player's first real position through the gate; 0 would not, because 0 is a
+    // position rather than an absence.
+    const resume = playerResume(null);
+    expect(resume.startMs).toBe(0);
+    expect(resume.lastReportedMs).toBeNull();
+    expect(resume.awaitingResume).toBe(false);
+  });
+
+  it("waits for a resume seek only when there is one to wait for", () => {
+    // A row saved at 0 is a real position (the very start), not a resume target — holding the guard there
+    // would suppress every report for a file someone rewound to the beginning.
+    expect(playerResume(at(0, 20_000)).awaitingResume).toBe(false);
+  });
+
+  it("clamps a stale row to the duration it was saved against", () => {
+    expect(playerResume(at(90_000, 50_000)).startSeconds).toBe(50);
   });
 });

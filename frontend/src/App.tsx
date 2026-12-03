@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, onMount, For, Show, type JSX } from "solid-js";
 import { Route, Router, useLocation, useNavigate, type RouteSectionProps } from "@solidjs/router";
 
 import { ApiError, getConfig, getMe } from "./api/client";
@@ -13,6 +13,7 @@ import { ThemeToggle } from "./components/ThemeToggle";
 import type { StateRow } from "./components/StatePanel";
 import { FavoritesContext, createFavoritesStore } from "./stores/favorites";
 import {
+  PANELS,
   PANEL_LABELS,
   PanelContext,
   createPanelStore,
@@ -156,9 +157,13 @@ function Shell(props: ShellProps) {
           <span>{state.config()?.siteTitle || "one-go"}</span>
         </span>
         <Show when={onBrowser()}>
+          {/*
+           * The entries come from `PANELS`, so the order on screen is the order the constant declares and
+           * a test can pin the two together. Two hand-written `entry(...)` calls would have left `PANELS`
+           * a comment with a test that compared it to itself.
+           */}
           <nav class={styles.navGroup} aria-label="站点功能">
-            {entry("favorites")}
-            {entry("recent")}
+            <For each={PANELS}>{(kind) => entry(kind)}</For>
           </nav>
         </Show>
         <ThemeToggle />

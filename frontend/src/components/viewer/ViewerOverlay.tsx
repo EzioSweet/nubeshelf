@@ -9,6 +9,7 @@ import { TextPreview } from "./TextPreview";
 import { imageSequence, nextImage } from "./imageNav";
 import { findItem, itemPath, VIEWER_LABELS, viewerFor, viewerForPath, type ViewerKind } from "./preview";
 import { displayName, joinPath } from "../../lib/path";
+import { FavoritesContext } from "../../stores/favorites";
 import { PanelContext } from "../../stores/panel";
 import { touchRecent } from "../../stores/recent";
 import { watchedLabel } from "../../stores/progress";
@@ -142,6 +143,14 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
   const panels = useContext(PanelContext);
   const panelOpen = () => (panels ? panels.current() !== null : false);
 
+  /**
+   * The shared favourites list, if this overlay is rendered inside `App` (it always is).
+   *
+   * Read through the context rather than `useFavorites()` for the same reason as `PanelContext`: the
+   * overlay must not *require* a provider to render. Its job here is one call — see `favoriteTarget`.
+   */
+  const favorites = useContext(FavoritesContext);
+
   // A new query value wins over whatever was on screen: a folder change, a back/forward step and a
   // click on another card all arrive here as a different path.
   createEffect(
@@ -225,6 +234,20 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
       { id: "", name: name(), kind: "file", size: null, modified: null, progress: null },
       path(),
     );
+  });
+
+  /**
+   * Ask for the favourites list as soon as the overlay has a file to describe.
+   *
+   * Without this the heart would render on a page that never fetched 收藏 — a bookmarked `?preview=`, a
+   * refresh, a new tab — and would claim "not saved" for a file the server has. `ensureLoaded` fetches at
+   * most once per session and shares one request between callers, so opening twenty previews in a row
+   * costs one `GET`, and a panel that already fetched costs nothing.
+   */
+  createEffect(() => {
+    if (favorites !== undefined && favoriteTarget().itemId !== "") {
+      void favorites.ensureLoaded();
+    }
   });
 
   /**

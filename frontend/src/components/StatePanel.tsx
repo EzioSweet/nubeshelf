@@ -95,10 +95,13 @@ export function StatePanel(props: StatePanelProps): JSX.Element {
         </header>
 
         {/*
-         * A `Switch`, not nested `Show`s with `fallback`s: `fallback` is a *prop*, and Solid evaluates
-         * props eagerly, so `<Show fallback={<Rows …/>}>` would build the whole list — every row, every
-         * relative date — on a panel that is still loading. A `Match`'s children are a branch, and only
-         * the matched one runs. The three states are exclusive, which is what `Switch` is for.
+         * A `Switch`, because the three states are exclusive: a note while loading and a refusal on
+         * failure must never both be on screen, and `Match` branches read as one list of conditions
+         * rather than as nested `Show`s with `fallback`s.
+         *
+         * (Not a laziness trick, as an earlier note here claimed: the Solid compiler compiles JSX props to
+         * getters, so a `Show`'s `fallback` is already built only when its branch is taken. The shape is
+         * the reason, not the performance.)
          */}
         <Switch>
           <Match when={props.error !== ""}>
@@ -118,6 +121,14 @@ export function StatePanel(props: StatePanelProps): JSX.Element {
 
 /** The list, or the empty state. A refetch while rows are on screen keeps the rows rather than flashing. */
 function Rows(props: StatePanelProps): JSX.Element {
+  /**
+   * One "now" for the whole list, computed once per render of these rows.
+   *
+   * `formatAgo` takes its clock as a parameter for exactly this reason: a row that called `Date.now()`
+   * for itself would give every line a slightly different "just now", and a long list rendered across a
+   * minute boundary would disagree with itself about what 刚刚 means.
+   */
+  const now = Date.now();
   return (
     <Show when={props.rows.length > 0} fallback={<p class={styles.empty}>{props.emptyText}</p>}>
       <ul class={styles.list}>
@@ -139,7 +150,7 @@ function Rows(props: StatePanelProps): JSX.Element {
                   <span class={styles.name}>{row.name}</span>
                   <span class={styles.path}>{row.path}</span>
                 </span>
-                <span class={styles.when}>{formatAgo(row.at, Date.now())}</span>
+                <span class={styles.when}>{formatAgo(row.at, now)}</span>
               </button>
 
               {/* Only 收藏 has a per-row action; 最近访问 is a read-only history the server trims. */}

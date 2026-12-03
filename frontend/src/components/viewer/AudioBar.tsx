@@ -3,7 +3,7 @@ import { createEffect, createMemo, createSignal, on, onCleanup, Show, type JSX }
 import { streamUrl } from "../../api/preview";
 import { FavoriteButton } from "../FavoriteButton";
 import { formatClock } from "../../lib/format";
-import { finishedReport, reportGate, reportProgress, resumePosition } from "../../stores/progress";
+import { finishedReport, playerResume, reportGate, reportProgress, resumeSeekTargetSeconds } from "../../stores/progress";
 
 import type { ItemSnapshot, Progress } from "../../types";
 import styles from "./AudioBar.module.scss";
@@ -61,9 +61,9 @@ export function AudioBar(props: AudioBarProps): JSX.Element {
   /** The last position sent, in milliseconds; `null` until the first report goes out. */
   let lastReportedMs: number | null = null;
   /** Where this track starts, in milliseconds, from the saved row. */
-  let startMs = resumePosition(props.progress ?? null);
+  let startMs = 0;
   /** Whether the opening seek to `startMs` has been issued yet. See the resume note above. */
-  let awaitingResume = startMs > 0;
+  let awaitingResume = false;
 
   /**
    * Puts the reporting state back to "a fresh track".
@@ -71,12 +71,14 @@ export function AudioBar(props: AudioBarProps): JSX.Element {
    * The saved position counts as already reported, so reopening a track at 3:21 does not immediately write
    * 3:21 back over itself; the first *new* stretch of listening is what deserves a request. And nothing may
    * be reported until the opening seek has landed, or the element's first `timeupdate` at 0:00 would
-   * overwrite the position the listener came to continue.
+   * overwrite the position the listener came to continue. All three come from `playerResume`, which is
+   * what the video player is built from too, so the two players cannot disagree about the rule.
    */
   function resetForTrack(): void {
-    startMs = resumePosition(props.progress ?? null);
-    awaitingResume = startMs > 0;
-    lastReportedMs = props.progress === null || props.progress === undefined ? null : startMs;
+    const resume = playerResume(props.progress ?? null);
+    startMs = resume.startMs;
+    awaitingResume = resume.awaitingResume;
+    lastReportedMs = resume.lastReportedMs;
   }
 
   resetForTrack();
@@ -206,7 +208,8 @@ export function AudioBar(props: AudioBarProps): JSX.Element {
    * 续播: the first metadata read is the first moment a `currentTime` write is honoured.
    *
    * Guarded by `awaitingResume` so a later `loadedmetadata` — a reload, a codec fallback, a `src` change
-   * — cannot drag a listener back to where the track opened.
+   * — cannot drag a listener back to where the track opened. The target is clamped to the length the
+   * element just reported, not only to the length the saved row claims (`resumeSeekTargetSeconds`).
    */
   function onLoadedMetadata(event: Event): void {
     const element = event.currentTarget as HTMLAudioElement;
@@ -214,11 +217,7 @@ export function AudioBar(props: AudioBarProps): JSX.Element {
     if (!awaitingResume) {
       return;
     }
-    const seconds = startMs / 1000;
-    const end = Number.isFinite(element.duration) && element.duration > 0 ? element.duration : null;
-    // Clamped to the real length: a row saved against a longer version of this file must not seek off
-    // the end, which is how a media element ends up showing 0:00 and never firing `ended`.
-    element.currentTime = end === null ? seconds : Math.min(seconds, end);
+    element.currentTime = resumeSeekTargetSeconds(startMs, element.duration);
     setCurrent(element.currentTime);
     awaitingResume = false;
     // The opening position is already what the server has, so it counts as reported without a request.

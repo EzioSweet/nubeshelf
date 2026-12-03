@@ -5,25 +5,14 @@
  * implies for the UI (whether a position is worth sending, whether a revisit counts as a visit) lives
  * in `stores/progress.ts` and `stores/recent.ts`, which are the only callers of most of these.
  *
- * All seven require a site session when a site password is set, so all seven can answer 401
+ * All six require a site session when a site password is set, so all six can answer 401
  * `unauthorized`; the folder-lock check does not apply to them (they are keyed by item id, not path).
  * The ids are OneDrive item ids — never paths — which is what makes a rename keep its progress and its
  * favourite attached to the file rather than to its name.
  */
 
 import { apiUrl, request } from "./client";
-import type { Favorite, ItemSnapshot, Progress, Recent } from "../types";
-
-/**
- * `GET /api/progress?itemId=…` — a saved position, or a 404 `not_found` when there is none.
- *
- * Not used by the browser: the listing already carries `progress` on every media item (Task 13), so
- * asking again would be a second round trip for an answer already on screen. The endpoint stays
- * reachable for a deep link, where there is no listing to read.
- */
-export function getProgress(itemId: string): Promise<Progress> {
-  return request<Progress>(apiUrl("/api/progress", { itemId }));
-}
+import type { Favorite, ItemSnapshot, Recent } from "../types";
 
 /**
  * `PUT /api/progress {itemId, positionMs, durationMs}` — store a position, or clear one.
@@ -31,6 +20,11 @@ export function getProgress(itemId: string): Promise<Progress> {
  * The server deletes the row when `durationMs > 0 && positionMs >= durationMs` and stores it
  * otherwise, so `durationMs: 0` means "no completion signal" (a live stream) and *keeps* whatever was
  * there. Callers that mean "finished" must send a real duration; see `finishedReport`.
+ *
+ * There is no matching `GET` call in this module on purpose. `GET /api/progress` exists on the backend,
+ * but the frontend never needs it: the listing already carries `progress` on every media item (Task 13),
+ * and the one case with no listing to read — a deep link — has no item id to ask by, which is the flag
+ * both players read to skip reporting entirely. A helper here would be a round trip no caller can make.
  */
 export function putProgress(itemId: string, positionMs: number, durationMs: number): Promise<{ ok: boolean }> {
   return request<{ ok: boolean }>(apiUrl("/api/progress"), {

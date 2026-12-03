@@ -1,6 +1,6 @@
 import { createSignal, type JSX } from "solid-js";
 
-import { useFavorites } from "../stores/favorites";
+import { heartState, useFavorites } from "../stores/favorites";
 import type { ItemSnapshot } from "../types";
 import styles from "./FavoriteButton.module.scss";
 
@@ -29,15 +29,34 @@ export interface FavoriteButtonProps {
  *
  * An empty `itemId` disables the button rather than hiding it: the file is real, but it cannot be keyed on
  * the server, and a control that silently refuses is worse than one that visibly cannot be used.
+ *
+ * ### The third state: not yet known
+ *
+ * The store starts empty, and a preview opened on a fresh page load — a bookmarked `?preview=`, a refresh,
+ * a new tab — has no favourites list until something fetches it. Rendering ♡ there would assert "not
+ * saved" on no evidence, and the first click would re-add a row the server already holds, leaving the
+ * visitor unable to unfavourite. So while `loaded` is false the button shows `…`, is disabled, and says
+ * 收藏状态读取中; the overlay asks the store to load the list as it opens a file, so the wait is one request.
  */
 export function FavoriteButton(props: FavoriteButtonProps): JSX.Element {
   const favorites = useFavorites();
   const [busy, setBusy] = createSignal(false);
   const saved = () => favorites.has(props.snapshot.itemId);
-  const label = () => (saved() ? "取消收藏" : "收藏");
+  /** `unknown` until the list has been read, so the glyph never claims a negative it cannot support. */
+  const heart = () => heartState(favorites.state.loaded, saved());
+  const label = () => {
+    if (props.snapshot.itemId === "") {
+      return "这个文件还不能收藏";
+    }
+    const state = heart();
+    if (state === "unknown") {
+      return "收藏状态读取中";
+    }
+    return state === "saved" ? "取消收藏" : "收藏";
+  };
 
   async function toggle(): Promise<void> {
-    if (busy() || props.snapshot.itemId === "") {
+    if (busy() || props.snapshot.itemId === "" || heart() === "unknown") {
       return;
     }
     setBusy(true);
@@ -55,15 +74,22 @@ export function FavoriteButton(props: FavoriteButtonProps): JSX.Element {
       type="button"
       class={props.icon === false ? styles.button : styles.icon}
       // `aria-pressed` rather than a label swap alone: the glyph says the same thing visually, and a
-      // screen reader announcing "收藏, 已按下" is clearer than one announcing a word change.
-      aria-pressed={saved()}
+      // screen reader announcing "收藏, 已按下" is clearer than one announcing a word change. While the
+      // answer is unknown the attribute is dropped rather than set false — a `false` there would be the
+      // same false negative the glyph would be. A file with no id is unknown until the list arrives and
+      // unsaved after it, which is honest: the server has no row for something it cannot key.
+      aria-pressed={heart() === "unknown" ? undefined : heart() === "saved"}
       title={label()}
       aria-label={label()}
-      disabled={props.snapshot.itemId === "" || busy()}
+      disabled={props.snapshot.itemId === "" || busy() || heart() === "unknown"}
       onClick={() => void toggle()}
     >
-      {/* One glyph, two states: ♥ filled by --danger, ♡ an outline the theme already colours. */}
-      <span aria-hidden="true">{saved() ? "♥" : "♡"}</span>
+      {/* One glyph, three states: ♥ filled by --danger, ♡ an outline the theme already colours, and `…`
+       * while the list is still on its way. A file with no id is not "still loading" — it can never be
+       * saved — so it keeps the empty heart and the disabled control rather than a promise of an answer. */}
+      <span aria-hidden="true">
+        {props.snapshot.itemId === "" ? "♡" : heart() === "saved" ? "♥" : heart() === "unsaved" ? "♡" : "…"}
+      </span>
     </button>
   );
 }

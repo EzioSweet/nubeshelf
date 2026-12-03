@@ -7,6 +7,10 @@
  * The click-away layer. No background: this is a popover, not a modal, so the listing stays readable
  * while the list is open (spec §6.8 asks for a 浮层 off the navbar, not a dialog). It is `aria-hidden`
  * because it carries nothing a screen reader should hear.
+ *
+ * z-index 15, i.e. *below* the navbar (`.topbar`, 16 in App.module.scss): a fixed inset-0 layer would
+ * otherwise cover the top bar and eat the clicks meant for the panel toggles and the theme control.
+ * Closing on an outside click still works everywhere below the bar, which is where the page is.
  */
 .backdrop {
   position: fixed;

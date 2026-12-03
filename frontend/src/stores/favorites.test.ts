@@ -1,7 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 import {
+  createFavoritesStore,
   describeFavoritesFailure,
+  heartState,
   initialFavoritesState,
   isFavorited,
   withFavorite,
@@ -102,6 +106,167 @@ describe("withoutFavorite", () => {
     // An empty id is not a saved row (see `withFavorite`), so it must not match one either.
     const items = [favorite("a", 2)];
     expect(withoutFavorite(items, "")).toEqual(items);
+  });
+});
+
+/**
+ * The store, driven through a stubbed `fetch` exactly as `stores/browser.test.ts` drives its own.
+ *
+ * The answers are keyed by `method url` rather than by call order, because a toggle is a write followed
+ * by a read and a test has to be able to make *one* of those two fail. `route` is reassigned per test,
+ * so the stub itself is installed once for the whole suite.
+ */
+let route: (method: string, url: string) => { status: number; body?: unknown } = () => ({ status: 200, body: [] });
+
+const ok = { status: 200, body: { ok: true } };
+
+beforeEach(() => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const method = String(init?.method ?? "GET");
+    const answer = route(method, String(input));
+    return new Response(answer.body === undefined ? null : JSON.stringify(answer.body), {
+      status: answer.status,
+      headers: { "content-type": "application/json" },
+    });
+  }));
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+/** The favourites list every route below answers with, unless a test says otherwise. */function favorited(items: Favorite[]): void {
+  route = (method, url) => {
+    if (method === "GET" && url.startsWith("/api/favorites")) {
+      return { status: 200, body: items };
+    }
+    return ok;
+  };
+}
+
+describe("createFavoritesStore — ensureLoaded", () => {
+  it("fetches once, and never again for a second call", async () => {
+    favorited([favorite("a", 1)]);
+    const store = createFavoritesStore();
+    expect(store.state.loaded).toBe(false);
+    expect(store.has("a")).toBe(false);
+
+    await store.ensureLoaded();
+    expect(store.state.loaded).toBe(true);
+    expect(store.has("a")).toBe(true);
+
+    await store.ensureLoaded();
+    // The heart in a preview asks on every file opened; a refetch per preview would be a request per
+    // click for a list the panel already keeps current.
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not start a second request while one is in flight", async () => {
+    favorited([favorite("a", 1)]);
+    const store = createFavoritesStore();
+    await Promise.all([store.ensureLoaded(), store.ensureLoaded()]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not mark a failed load as loaded, so the next preview tries again", async () => {
+    favorited([favorite("a", 1)]);
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: { code: "unauthorized", message: "请先登录" } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const store = createFavoritesStore();
+    await store.ensureLoaded();
+    // A heart that cannot know the answer must stay indeterminate rather than claim "not saved".
+    expect(store.state.loaded).toBe(false);
+    expect(store.state.error).toBe("登录已过期，重新登录后可查看收藏。");
+    // The next preview gets a real answer rather than a permanent silence.
+    await store.ensureLoaded();
+    expect(store.state.loaded).toBe(true);
+  });
+});
+
+describe("createFavoritesStore — toggle", () => {
+  it("keeps the optimistic row when the write landed but the refetch failed", async () => {
+    // The rollback must cover the write, not the bookkeeping that follows it: a POST that returned 200
+    // has the row on the server, and a failing GET afterwards must not empty a heart the database says
+    // is filled.
+    route = (method, url) => {
+      if (method === "GET" && url.startsWith("/api/favorites")) {
+        return { status: 502, body: { error: { code: "upstream", message: "上游请求失败" } } };
+      }
+      return ok;
+    };
+
+    const store = createFavoritesStore();
+    await store.toggle(snapshot("a"));
+
+    expect(store.state.items.map((each) => each.itemId)).toEqual(["a"]);
+    expect(store.has("a")).toBe(true);
+  });
+
+  it("rolls back when the write itself fails", async () => {
+    route = (method, url) => {
+      if (method === "POST" && url.startsWith("/api/favorites")) {
+        return { status: 401, body: { error: { code: "unauthorized", message: "请先登录" } } };
+      }
+      return ok;
+    };
+
+    const store = createFavoritesStore();
+    await store.toggle(snapshot("a"));
+
+    expect(store.state.items).toEqual([]);
+    expect(store.state.error).toBe("登录已过期，重新登录后可查看收藏。");
+  });
+
+  it("refetches after a successful write, so the server's order wins", async () => {
+    favorited([favorite("b", 9), favorite("a", 1)]);
+    const store = createFavoritesStore();
+    await store.toggle(snapshot("a"));
+    expect(store.state.items.map((each) => each.itemId)).toEqual(["b", "a"]);
+    expect(store.state.loaded).toBe(true);
+  });
+});
+
+describe("heartState", () => {
+  it("refuses to answer before the list has been read", () => {
+    // The Critical case: a fresh page load has an empty list because nothing fetched it, and ♡ there is a
+    // claim about a file the server may well have saved.
+    expect(heartState(false, false)).toBe("unknown");
+    expect(heartState(false, true)).toBe("unknown");
+  });
+
+  it("answers once the list is known", () => {
+    expect(heartState(true, true)).toBe("saved");
+    expect(heartState(true, false)).toBe("unsaved");
+  });
+});
+
+/**
+ * The wiring a unit test cannot execute, pinned the way `index.test.ts` pins the splat boundary: by
+ * reading the source that has to say it. Each assertion is narrow on purpose — it fails if the line it
+ * names disappears, and nothing more.
+ */
+describe("the heart is fed before it renders", () => {
+  /** Strip comments, so a mention in prose cannot satisfy an assertion about the code. */
+  const strip = (text: string): string => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\/\/.*$/gm, "");
+
+  const overlay = strip(readFileSync(fileURLToPath(new URL("../components/viewer/ViewerOverlay.tsx", import.meta.url)), "utf8"));
+  const button = strip(readFileSync(fileURLToPath(new URL("../components/FavoriteButton.tsx", import.meta.url)), "utf8"));
+
+  it("the overlay asks the store for the list once it can name the file", () => {
+    expect(overlay).toMatch(/favorites\.ensureLoaded\(\)/);
+    // …and only for a file it can name, since an id-less deep link has nothing to look up.
+    expect(overlay).toMatch(/favoriteTarget\(\)\.itemId !== ""/);
+  });
+
+  it("the button will not assert a state it does not have", () => {
+    // `unknown` disables the control and drops `aria-pressed`: a false there is the same lie as a ♡.
+    expect(button).toMatch(/heart\(\) === "unknown"/);
+    expect(button).toMatch(/disabled=\{[^}]*heart\(\) === "unknown"\}/);
+    expect(button).toMatch(/aria-pressed=\{heart\(\) === "unknown" \? undefined/);
   });
 });
 

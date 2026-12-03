@@ -26,7 +26,13 @@ import { parentPath } from "../lib/path";
 /** The two panels the navbar offers. */
 export type PanelKind = "favorites" | "recent";
 
-/** The panels in navbar order — the order a reader meets them in. */
+/**
+ * The panels the navbar offers, in the order a reader meets them.
+ *
+ * Load-bearing, not documentation: `App.tsx` renders the navbar by mapping over this list, so the order
+ * here *is* the order on screen and a test can pin the two together. A third panel means a third label in
+ * `PANEL_LABELS` and a branch in the shell; the entries and their `aria-expanded` states follow from here.
+ */
 export const PANELS: readonly PanelKind[] = ["favorites", "recent"];
 
 /** The Chinese label per panel, so the button and the panel header cannot drift. */
@@ -45,11 +51,6 @@ export interface PanelTarget {
   preview: string | null;
 }
 
-/** Whether a string names a panel — the guard for anything read out of a URL or a dataset. */
-export function isPanel(value: unknown): value is PanelKind {
-  return value === "favorites" || value === "recent";
-}
-
 /**
  * The panel to show after the visitor asked for `next` while `current` was open.
  *
@@ -62,11 +63,6 @@ export function openPanel(current: PanelKind | null, next: PanelKind | null): Pa
     return null;
   }
   return current === next ? null : next;
-}
-
-/** The state after closing, whichever panel was open. */
-export function closePanel(_current: PanelKind | null): PanelKind | null {
-  return null;
 }
 
 /**
@@ -129,7 +125,9 @@ export function createPanelStore(): PanelStore {
     isOpen: (kind: PanelKind) => state.open === kind,
     current: () => state.open,
     toggle: (kind: PanelKind) => setState({ open: openPanel(state.open, kind) }),
-    close: () => setState({ open: closePanel(state.open) }),
+    // "Nothing open" is the whole answer; there is no second state to compute from what was open, so the
+    // store writes the constant rather than calling a function that ignored its argument.
+    close: () => setState({ open: null }),
     pending: () => state.pending,
     request: (target: PanelTarget) => setState({ open: null, pending: target }),
     consume: () => setState({ pending: null }),

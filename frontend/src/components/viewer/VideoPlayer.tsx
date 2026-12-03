@@ -1,7 +1,13 @@
 import { createSignal, onCleanup, onMount, Show, type JSX } from "solid-js";
 
-import { streamUrl } from "../../api/preview";
-import { finishedReport, reportGate, reportProgress, resumeSeconds } from "../../stores/progress";
+import { videoPlayerOptions } from "./playerOptions";
+import {
+  finishedReport,
+  playerResume,
+  reportGate,
+  reportProgress,
+  resumeReleased,
+} from "../../stores/progress";
 import type { Progress } from "../../types";
 import styles from "./VideoPlayer.module.scss";
 
@@ -87,45 +93,34 @@ function PlayerInstance(props: { path: string; itemId: string; progress: Progres
   const [failed, setFailed] = createSignal(false);
   let host: HTMLDivElement | undefined;
   let player: InstanceType<typeof Player> | undefined;
+  /** Where this file starts, how much of it counts as already saved, and whether to wait for the seek. */
+  const resume = playerResume(props.progress);
+  const { startMs } = resume;
+  /**
+   * Whether the resume seek has landed yet.
+   *
+   * The reason this exists is a data-loss window: xgplayer seeks to `startTime` only once the duration is
+   * known (on `loadeddata`, or `durationchange` after that), so for a moment after construction the player
+   * reports a position of 0 while the saved position is, say, 30 minutes. Without this flag the first
+   * `timeupdate` — or a visitor who closes the overlay immediately — would write 0 over the row they came
+   * to continue.
+   *
+   * It is cleared by an event rather than only by a position: the library's own resume seek fires `seeked`
+   * (`_seekToStartTime` assigns `currentTime`, the media element then emits `seeked`, and `MediaProxy`
+   * forwards every name in `VIDEO_EVENTS`, which includes it). A guard held on the position alone would
+   * suppress *every* report for the session if that seek never landed — a stream whose bytes stop
+   * arriving, an engine that drops a seek while paused — and the visitor would lose the whole stretch they
+   * came to continue watching, silently. `resumeReleased` takes both kinds of evidence.
+   */
+  let awaitingResume = resume.awaitingResume;
   /**
    * The last position sent, in milliseconds; `null` until the first report goes out.
    *
    * Closure state rather than a signal: nothing renders it, and a reactive read inside a `timeupdate`
-   * handler would rebuild the player's listener graph for a number no one displays.
+   * handler would rebuild the player's listener graph for a number no one displays. It starts at the
+   * resume point, which is what stops a reopened file from writing its own saved position back.
    */
-  let lastReportedMs: number | null = null;
-  /** Where this file starts, in milliseconds, from the saved row (clamped to the saved duration). */
-  const startSeconds = resumeSeconds(props.progress);
-  const startMs = Math.round(startSeconds * 1000);
-  /**
-   * Whether the resume seek has landed yet.
-   *
-   * The reason this exists is a data-loss window: xgplayer seeks to `startTime` only once the duration
-   * is known (on `loadeddata`, or `durationchange` after that), so for a moment after construction the
-   * player reports a position of 0 while the saved position is, say, 30 minutes. Without this flag the
-   * first `timeupdate` — or a visitor who closes the overlay immediately — would write 0 over the row
-   * they came to continue.
-   */
-  let awaitingResume = startMs > 0;
-
-  /** Whether the player has reached the position it was told to start from. */
-  function resumeLanded(): boolean {
-    if (!awaitingResume) {
-      return true;
-    }
-    const at = positionMs();
-    if (at === null) {
-      return false;
-    }
-    // The library clamps the seek to the real duration, so the target is the shorter of the two; with no
-    // duration yet there is nothing to compare against, and holding on is the safe answer.
-    const end = durationMs();
-    const target = end > 0 ? Math.min(startMs, end) : startMs;
-    if (at + 50 >= target) {
-      awaitingResume = false;
-    }
-    return !awaitingResume;
-  }
+  let lastReportedMs = resume.lastReportedMs;
 
   /** Milliseconds from the player, or `null` when it has nothing to give. */
   function positionMs(): number | null {
@@ -146,6 +141,30 @@ function PlayerInstance(props: { path: string; itemId: string; progress: Progres
   }
 
   /**
+   * Whether the resume guard is still up, given what the player reports now.
+   *
+   * `seeked` says a seek just completed. The library's own resume seek fires `seeked`, so the event is the
+   * reliable answer — but only when the element actually moved: a `seeked` that leaves the position at 0
+   * when we asked for 30:00 is a seek that did *not* land, and releasing there would write 0 over the very
+   * row the guard exists to protect. (A resume target of 0 never needs the guard at all, so this cannot
+   * mistake "landed at the start" for "failed".)
+   *
+   * Both kinds of evidence go through `resumeReleased`, which is tested; a guard held on the position alone
+   * would silently suppress **every** report for the session if the seek never landed.
+   */
+  function resumePending(seeked: boolean): boolean {
+    if (!awaitingResume) {
+      return false;
+    }
+    const at = positionMs();
+    const landed = resumeReleased(startMs, at, durationMs(), seeked && at !== 0);
+    if (landed) {
+      awaitingResume = false;
+    }
+    return !landed;
+  }
+
+  /**
    * One report, if `reportGate` says it is worth a request.
    *
    * `force` is the pause/close flag: those two moments always flush, however little time has passed,
@@ -157,9 +176,14 @@ function PlayerInstance(props: { path: string; itemId: string; progress: Progres
    * arrive after the first tick, and a report built from a stale 0 would be stored as "no completion
    * signal" instead of the position it means to save.
    */
-  function report(force: boolean): void {
+  function report(force: boolean, seeked: boolean = false): void {
     const at = positionMs();
-    if (props.itemId === "" || at === null || !resumeLanded()) {
+    if (props.itemId === "" || at === null) {
+      return;
+    }
+    // Still holding: the opening seek may not have landed, so this position could be the player's zero
+    // rather than the visitor's place in the file.
+    if (resumePending(seeked)) {
       return;
     }
     if (!reportGate(lastReportedMs, at, force)) {
@@ -198,55 +222,21 @@ function PlayerInstance(props: { path: string; itemId: string; progress: Progres
       return;
     }
     try {
-      player = new Player({
-        el: host,
-        url: streamUrl(props.path),
-        // Fills the overlay's stage; the stage owns the max size, so the video never pushes the page.
-        width: "100%",
-        height: "100%",
-        // No autoplay: the visitor clicked a card, not "play next". Resume still applies — xgplayer
-        // seeks to `startTime` as soon as the duration is known, whether or not playback ever starts.
-        autoplay: false,
-        // 续播 (spec §7.3). Seconds, which is what the option takes; `resumeSeconds` clamps the saved
-        // position to the saved duration so a stale row cannot seek past the end.
-        startTime: startSeconds,
-        // The stock skin's red progress bar and control colours are replaced by the tokens in the
-        // module stylesheet; `commonStyle` is the JS-side half of the same override, since xgplayer
-        // writes those three colours **inline** on the progress elements and CSS cannot beat an inline
-        // style. (A CSS custom property is legal here: the inline value is resolved by the browser.)
-        commonStyle: {
-          progressColor: "var(--track)",
-          playedColor: "var(--accent)",
-          cachedColor: "var(--surface-hover)",
-          volumeColor: "var(--accent)",
-        },
-        // The two stock extras this UI must not offer: a save button (the drive is read-only by design,
-        // and `/api/stream?download=1` is not wired to anything here) and a screenshot of someone's
-        // video. Picture-in-picture stays: it is the one control that helps a single-window drive.
-        download: false,
-        screenShot: false,
-        pip: true,
-        // The player keeps its own shortcuts (space, ← / to seek, volume) while it has focus. Escape is
-        // the exception: the overlay intercepts it in the capture phase before the player sees it, so
-        // Esc always closes the preview — including out of fullscreen, where the player would otherwise
-        // have tried to exit on its own.
-        keyShortcut: true,
-        lang: "zh-cn",
-      });
+      // Built by `playerOptions.ts` rather than written out here, so that the resume number a test can
+      // actually read is the same one the library is handed. See that file for what each option is for.
+      player = new Player(videoPlayerOptions(host, props.path, props.progress));
     } catch {
       // A browser without the media support xgplayer needs must not take the overlay down with it.
       setFailed(true);
       return;
     }
 
-    // The saved position counts as already reported: reopening a file at 12:34 must not immediately
-    // write 12:34 back over itself, and the first *new* stretch of watching is what deserves a request.
-    lastReportedMs = props.progress === null ? null : startMs;
-
     const events = Player.Events;
     player.on(events.TIME_UPDATE, () => report(false));
     player.on(events.PAUSE, () => report(true));
-    player.on(events.SEEKED, () => report(true));
+    // A seek is a position worth saving — and, for the library's own opening seek, the evidence that the
+    // resume landed. See `resumePending`.
+    player.on(events.SEEKED, () => report(true, true));
     player.on(events.ENDED, () => {
       reportFinished();
     });

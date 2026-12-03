@@ -173,6 +173,125 @@ export function resumeSeconds(progress: Progress | null): number {
 }
 
 /**
+ * The position to seek a media element to, in seconds, once it has reported a real length.
+ *
+ * `resumePosition` clamps against the duration **saved in the row**, which is all it has to go on. A plain
+ * media element — the audio bar — needs the second half of that clamp too, against the length the element
+ * actually reported: a row left by a longer version of the same file must not seek past the end, which is
+ * how a media element ends up showing 0:00 and never firing `ended`. xgplayer does this clamp itself
+ * (`_seekToStartTime`), which is one reason the video player hands it `startTime` rather than seeking by
+ * hand.
+ *
+ * An unknown length (0, NaN, Infinity — a stream) leaves the target alone: there is nothing to clamp
+ * against, and refusing the seek would drop the listener at the start of the track they came to continue.
+ */
+export function resumeSeekTargetSeconds(startMs: number, durationSeconds: number): number {
+  const seconds = startMs / 1000;
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+    return seconds;
+  }
+  return Math.min(seconds, durationSeconds);
+}
+
+/**
+ * The tolerance for "has the resume seek landed?", in milliseconds.
+ *
+ * A media element lands a seek on a frame boundary and a proxied stream reports a position a few
+ * milliseconds short of what it was asked for, so an exact comparison would hold the flag forever — and
+ * a flag held forever suppresses every report this session makes.
+ */
+export const RESUME_LANDING_TOLERANCE_MS = 50;
+
+/**
+ * Whether the player has reached the position it was told to start from.
+ *
+ * The reason a player holds a flag at all is a data-loss window: xgplayer seeks to `startTime` only once
+ * the duration is known, and a plain media element refuses a `currentTime` write before its metadata
+ * arrives. For a moment after construction the position is therefore 0 while the saved row says 30
+ * minutes, and the first `timeupdate` — or a visitor who closes the overlay immediately — would write 0
+ * over the row they came to continue.
+ *
+ * The clamping mirrors what the players do with the seek target: the library clamps the resume to the
+ * real duration, so the target is the shorter of the two, and with no duration yet there is nothing to
+ * compare against and holding on is the safe answer.
+ *
+ * ### Why a player should prefer `resumeReleased`
+ *
+ * This is a *position* comparison, so it can only say yes once the clock has actually moved. If a resume
+ * seek never lands — a stream whose bytes stop arriving, an engine that drops the seek — the position
+ * stays below the target and every report for the session is suppressed. `resumeReleased` is the
+ * event-shaped half of the same decision, and the video player uses both.
+ */
+export function resumeLanded(startMs: number, positionMs: number | null, durationMs: number): boolean {
+  if (startMs <= 0) {
+    // Nothing was asked for, so there is nothing to wait for.
+    return true;
+  }
+  if (positionMs === null || !Number.isFinite(positionMs)) {
+    return false;
+  }
+  const target = Number.isFinite(durationMs) && durationMs > 0 ? Math.min(startMs, durationMs) : startMs;
+  return positionMs + RESUME_LANDING_TOLERANCE_MS >= target;
+}
+
+/**
+ * Whether the resume guard may come off, whichever way the evidence arrives.
+ *
+ * Two kinds of evidence end the wait, and a player passes them in as it sees them:
+ *
+ * - the position reached the target (`resumeLanded`, the fallback for a seek that landed silently);
+ * - the element or library reported a `seeked` for the opening seek — the library's own resume seek
+ *   fires it, so this is the reliable answer where a position comparison is a guess. A caller should only
+ *   count a `seeked` that actually moved the clock: a seek that left the position at 0 when 30:00 was
+ *   asked for is a seek that failed, and releasing there is exactly the write this guard exists to stop.
+ *
+ * A deliberate seek by the visitor is neither: it is not a resume, so the caller clears its flag outright.
+ *
+ * The `seeked` arm matters because of what the alternative costs: if a resume seek never lands, a guard
+ * held on position alone silently suppresses **every** progress report for that session, and the
+ * visitor loses the whole stretch they came to continue watching.
+ */
+export function resumeReleased(
+  startMs: number,
+  positionMs: number | null,
+  durationMs: number,
+  seeked: boolean = false,
+): boolean {
+  return seeked || resumeLanded(startMs, positionMs, durationMs);
+}
+
+/**
+ * Everything one player needs to know about resuming, before any media element exists.
+ *
+ * The three numbers come from the same saved row, and getting one of them wrong is a silent data-loss bug
+ * rather than a visible one — which is the reason they are derived together here instead of being written
+ * out at each call site:
+ *
+ * - `startMs` / `startSeconds`: where the file opens (the library or the element is told);
+ * - `lastReportedMs`: the position to treat as already saved, so reopening a file at 12:34 does not
+ *   immediately write 12:34 back over itself — the first *new* stretch of watching is what earns a
+ *   request. `null` means nothing has been reported, which is not the same as 0;
+ * - `awaitingResume`: whether a report must wait for the opening seek to land at all.
+ */
+export interface PlayerResume {
+  startMs: number;
+  startSeconds: number;
+  lastReportedMs: number | null;
+  awaitingResume: boolean;
+}
+
+/** The resume state for a freshly opened file. See {@link PlayerResume}. */
+export function playerResume(progress: Progress | null): PlayerResume {
+  const startMs = resumePosition(progress);
+  return {
+    startMs,
+    startSeconds: startMs / 1000,
+    lastReportedMs: progress === null ? null : startMs,
+    awaitingResume: startMs > 0,
+  };
+}
+
+/**
  * The short label for a card's progress bar: `已看 42%`, or `""` for nothing to show.
  *
  * Empty rather than `已看 0%` for a file with no saved row, and for one whose duration the drive does

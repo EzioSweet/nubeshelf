@@ -33,8 +33,10 @@ export interface FavoritesPanelProps {
  *
  * The list is fetched when the panel opens rather than on every page load: 收藏 is a handful of rows nobody
  * reads on the way to a folder, and a request for it on every navigation would be a request almost always
- * thrown away. A heart ticked while the panel is open updates it through the store — `toggle` refetches when
- * its write lands — so the two never need to be refreshed in the same order.
+ * thrown away. The one other reader — the heart in a preview — asks through `ensureLoaded`, which fetches
+ * at most once and shares a single request with this one, so a preview opened on a fresh page load still
+ * knows whether the file is saved. A heart ticked while the panel is open updates it through the store —
+ * `toggle` refetches when its write lands — so the two never need to be refreshed in the same order.
  */
 export function FavoritesPanel(props: FavoritesPanelProps): JSX.Element {
   const favorites = useFavorites();

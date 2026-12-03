@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -47,7 +48,7 @@ impl StreamMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Settings {
     pub site_title: String,
     pub site_password: String,
@@ -57,6 +58,34 @@ pub struct Settings {
     pub client_id: String,
     pub client_secret: String,
     pub redirect_uri: String,
+}
+
+/// Written by hand rather than derived, because `Settings` holds two secrets.
+///
+/// A derived `Debug` prints the site password and the Azure client secret into any `{:?}` — including
+/// the message of an `unwrap()`/`assert_eq!` failure, which is exactly how a credential ends up in a
+/// terminal, a CI log, or an issue report. Both fields are replaced by whether one is set, which is
+/// all a diagnostic ever needs to know (and is the same shape `/api/settings` exposes as
+/// `hasClientSecret`).
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Settings")
+            .field("site_title", &self.site_title)
+            .field(
+                "site_password",
+                &format_args!("<set:{}>", !self.site_password.is_empty()),
+            )
+            .field("stream_mode", &self.stream_mode)
+            .field("site_logo", &self.site_logo)
+            .field("tenant", &self.tenant)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &format_args!("<set:{}>", !self.client_secret.is_empty()),
+            )
+            .field("redirect_uri", &self.redirect_uri)
+            .finish()
+    }
 }
 
 impl Default for Settings {
@@ -394,6 +423,42 @@ mod tests {
 
     fn store(dir: &Path) -> Store {
         Store::open(dir).unwrap()
+    }
+
+    #[test]
+    fn debug_never_prints_a_secret() {
+        // A derived `Debug` would put both secrets into any `{:?}` — an `unwrap_err()` message, a
+        // failed `assert_eq!`, a stray log line. The hand-written impl replaces each with "is it set".
+        let settings = Settings {
+            site_password: "hunter2".to_string(),
+            client_secret: "azure-secret".to_string(),
+            client_id: "client-id-visible".to_string(),
+            ..Settings::default()
+        };
+        let printed = format!("{settings:?}");
+        assert!(
+            !printed.contains("hunter2"),
+            "the site password leaked: {printed}"
+        );
+        assert!(
+            !printed.contains("azure-secret"),
+            "the secret leaked: {printed}"
+        );
+        // The non-secrets are still there, or the impl would be a black box instead of a diagnostic.
+        assert!(
+            printed.contains("client-id-visible"),
+            "client id missing: {printed}"
+        );
+        assert!(
+            printed.contains("set:true"),
+            "the set-ness flag missing: {printed}"
+        );
+        // And an empty secret reads as unset, not as a blank string that could be mistaken for one.
+        let bare = format!("{:?}", Settings::default());
+        assert!(
+            bare.contains("set:false"),
+            "empty secret not marked unset: {bare}"
+        );
     }
 
     #[test]

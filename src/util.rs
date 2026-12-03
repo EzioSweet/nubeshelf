@@ -68,17 +68,6 @@ pub fn parent_dirs(path: &str) -> Vec<String> {
     parents
 }
 
-/// `true` when `path` is `ancestor` itself or a descendant of it; `/` covers every path.
-pub fn is_under(path: &str, ancestor: &str) -> bool {
-    if ancestor == "/" {
-        return true;
-    }
-    path == ancestor
-        || path
-            .strip_prefix(ancestor)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,20 +182,5 @@ mod tests {
             parent_dirs("/a/b/c"),
             vec!["/".to_string(), "/a".to_string(), "/a/b".to_string()]
         );
-    }
-
-    #[test]
-    fn under_boundaries() {
-        assert!(is_under("/a/b", "/a"));
-        assert!(!is_under("/ab", "/a"));
-        assert!(is_under("/x", "/"));
-    }
-
-    #[test]
-    fn under_includes_self_and_excludes_descendants_of_self() {
-        assert!(is_under("/a", "/a"));
-        assert!(is_under("/", "/"));
-        assert!(!is_under("/", "/a"));
-        assert!(!is_under("/a/b/c", "/a/b/c/d"));
     }
 }

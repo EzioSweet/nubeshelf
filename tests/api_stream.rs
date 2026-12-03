@@ -762,6 +762,33 @@ async fn raw_returns_utf8_text() {
 }
 
 #[actix_web::test]
+async fn raw_declares_binary_bytes_as_binary_and_refuses_sniffing() {
+    let f = Fixture::new().await;
+    f.authorized("", StreamMode::Proxy).await;
+    // A PNG header: not text, however it got routed here (the frontend sends unknown types to the
+    // text viewer by default, so this is reachable by clicking a file the drive did not classify).
+    f.mount_content(
+        "/mystery",
+        vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+        1,
+    )
+    .await;
+
+    let res = f.get("/api/raw?path=/mystery").await;
+
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.header("content-type"), "application/octet-stream");
+    assert_eq!(res.header("x-content-type-options"), "nosniff");
+
+    // The text case keeps its charset, and gets the same refusal — the proxy path has always set
+    // `nosniff`; the raw path building its own response used to skip both.
+    f.mount_content("/notes2.txt", b"hello".to_vec(), 1).await;
+    let text = f.get("/api/raw?path=/notes2.txt").await;
+    assert_eq!(text.header("content-type"), "text/plain; charset=utf-8");
+    assert_eq!(text.header("x-content-type-options"), "nosniff");
+}
+
+#[actix_web::test]
 async fn raw_over_one_mebibyte_is_413_too_large() {
     let f = Fixture::new().await;
     f.authorized("", StreamMode::Proxy).await;

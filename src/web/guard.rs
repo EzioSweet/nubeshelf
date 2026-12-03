@@ -41,9 +41,9 @@ impl Guard {
         self.first_lock(path, None).await
     }
 
-    /// The single C1 rule: probe a directory, then treat it as open when it is exactly unlocked.
-    /// The probe comes first so an unlocked directory is still known to be locked (and its cache
-    /// entry warm) for callers that pass no unlock set.
+    /// The rule both public walks share: probe a directory, then treat it as open when it is exactly
+    /// unlocked. The probe comes first so an unlocked directory is still known to be locked (and its
+    /// cache entry warm) for callers that pass no unlock set.
     async fn first_lock(
         &self,
         path: &str,

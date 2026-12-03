@@ -386,6 +386,38 @@ async fn an_empty_password_file_is_never_satisfiable() {
 }
 
 #[actix_web::test]
+async fn an_oversized_password_file_says_so_in_chinese() {
+    let f = Fixture::new().await;
+    f.authorized("").await;
+    f.mount_probe(
+        "/a",
+        ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})),
+    )
+    .await;
+    // One byte past the 4096 limit, so `fetch_content` refuses with its internal `too_large` marker.
+    f.mount_content(
+        "/a",
+        ResponseTemplate::new(200).set_body_bytes(vec![b'p'; 4097]),
+    )
+    .await;
+
+    let res = f.unlock("/a", "pw").await;
+
+    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(res.error_code(), "upstream");
+    // The internal sentinel must never reach the user: it is the one place a marker string used to leak
+    // into Chinese copy as `上游请求失败：too_large`.
+    let body = res.json();
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        !message.contains("too_large"),
+        "the internal sentinel leaked into the message: {message}"
+    );
+    assert_eq!(message, "口令文件过大，无法读取");
+    assert!(res.unlock_cookie().is_none());
+}
+
+#[actix_web::test]
 async fn a_missing_password_file_after_a_locked_probe_is_404() {
     let f = Fixture::new().await;
     f.authorized("").await;

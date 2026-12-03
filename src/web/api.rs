@@ -20,7 +20,7 @@ use crate::web::cookies::{
 };
 use crate::web::guard::filter_hidden;
 use crate::web::stream::{
-    content_disposition, download_name, fetch, inline_view, preview_csp, preview_mime, proxy,
+    content_disposition, download_name, fetch, inline_view, preview_view, proxy,
 };
 use crate::AppState;
 
@@ -168,45 +168,56 @@ pub fn connection_is_https(req: &HttpRequest) -> bool {
     req.connection_info().scheme().eq_ignore_ascii_case("https")
 }
 
-fn session_cookie(state: &AppState, req: &HttpRequest) -> Cookie<'static> {
-    CookieBuilder::new(
-        SESSION_COOKIE,
-        sign_session(&state.secret, unix_now().saturating_add(COOKIE_TTL_SECS)),
-    )
-    .path("/")
-    .http_only(true)
-    .same_site(SameSite::Lax)
-    .secure(connection_is_https(req))
-    .max_age(time::Duration::seconds(COOKIE_TTL_SECS))
-    .finish()
-}
-
-fn cleared_session_cookie(req: &HttpRequest) -> Cookie<'static> {
-    CookieBuilder::new(SESSION_COOKIE, "")
+/// Builds a cookie with the flags every cookie in this app shares.
+///
+/// One place, because the flag set is a security decision and restating it is how a future change
+/// (`Partitioned`, a different `SameSite`, a narrower path) gets applied to three of five copies.
+/// All three cookie *types* — `session`, `unlocked`, `oauth_state` — are HttpOnly, `path=/`,
+/// `SameSite=Lax`, and `Secure` exactly when the request arrived over https (directly, or through a
+/// TLS-terminating proxy that sets `X-Forwarded-Proto`).
+///
+/// `max_age` of 0 is how a cookie is cleared, which is why the cleared variants pass it rather than
+/// building their own.
+fn cookie_builder(
+    name: &'static str,
+    value: String,
+    req: &HttpRequest,
+    max_age: i64,
+) -> Cookie<'static> {
+    CookieBuilder::new(name, value)
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(connection_is_https(req))
-        .max_age(time::Duration::seconds(0))
+        .max_age(time::Duration::seconds(max_age))
         .finish()
+}
+
+fn session_cookie(state: &AppState, req: &HttpRequest) -> Cookie<'static> {
+    cookie_builder(
+        SESSION_COOKIE,
+        sign_session(&state.secret, unix_now().saturating_add(COOKIE_TTL_SECS)),
+        req,
+        COOKIE_TTL_SECS,
+    )
+}
+
+fn cleared_session_cookie(req: &HttpRequest) -> Cookie<'static> {
+    cookie_builder(SESSION_COOKIE, String::new(), req, 0)
 }
 
 /// The signed `unlocked` cookie for `paths`, sharing the session cookie's lifetime and flags.
 fn unlock_cookie(state: &AppState, req: &HttpRequest, paths: &[String]) -> Cookie<'static> {
-    CookieBuilder::new(
+    cookie_builder(
         UNLOCK_COOKIE,
         sign_unlock(
             &state.secret,
             unix_now().saturating_add(COOKIE_TTL_SECS),
             paths,
         ),
+        req,
+        COOKIE_TTL_SECS,
     )
-    .path("/")
-    .http_only(true)
-    .same_site(SameSite::Lax)
-    .secure(connection_is_https(req))
-    .max_age(time::Duration::seconds(COOKIE_TTL_SECS))
-    .finish()
 }
 
 /// A valid, unexpired `session` cookie signed with the current session secret.
@@ -510,23 +521,16 @@ fn redirect_uri(req: &HttpRequest, settings: &Settings) -> String {
 }
 
 fn oauth_state_cookie(req: &HttpRequest, state: &str) -> Cookie<'static> {
-    CookieBuilder::new(OAUTH_STATE_COOKIE, state.to_string())
-        .path("/")
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .secure(connection_is_https(req))
-        .max_age(time::Duration::seconds(OAUTH_STATE_TTL_SECS))
-        .finish()
+    cookie_builder(
+        OAUTH_STATE_COOKIE,
+        state.to_string(),
+        req,
+        OAUTH_STATE_TTL_SECS,
+    )
 }
 
 fn cleared_oauth_state_cookie(req: &HttpRequest) -> Cookie<'static> {
-    CookieBuilder::new(OAUTH_STATE_COOKIE, "")
-        .path("/")
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .secure(connection_is_https(req))
-        .max_age(time::Duration::seconds(0))
-        .finish()
+    cookie_builder(OAUTH_STATE_COOKIE, String::new(), req, 0)
 }
 
 /// `GET /api/auth/start`: mints the `state`, remembers it in a cookie and points at Microsoft.
@@ -862,10 +866,15 @@ pub async fn unlock(
         .fetch_content(&password_file, PASSWORD_FILE_LIMIT)
         .await
         // A locked probe followed by a vanished `.password` means the directory no longer has a
-        // lock; reporting "资源不存在" would name the wrong cause. Other Graph failures keep the
-        // shared mapping.
+        // lock; reporting "资源不存在" would name the wrong cause. An oversized lock file arrives as
+        // the shared `too_large` upstream marker, which must be turned into copy before it reaches a
+        // person — otherwise the internal sentinel shows up as `上游请求失败：too_large`. Other Graph
+        // failures keep the shared mapping.
         .map_err(|error| match error {
             GraphError::NotFound => ApiError::not_found("该目录没有设置密码"),
+            GraphError::Upstream(detail) if detail == TOO_LARGE => {
+                ApiError::upstream("口令文件过大，无法读取")
+            }
             other => graph_error(other),
         })?;
     // Both malformed-file cases below are data faults, not credential faults: they must answer 502,
@@ -1251,7 +1260,8 @@ pub async fn preview_file(
     let path = file_path(&req, &state, &query.path).await?;
     let url = download_url(&state, &path).await?;
     let disposition = content_disposition("inline", download_name(&query.path, &path));
-    let content_type = preview_mime(&path);
+    // One extension lookup for both the type and the policy; they are decided from the same suffix.
+    let (content_type, csp) = preview_view(&path);
 
     let range = request_range(&req);
     let upstream = fetch(&state.stream_http, &url, range.as_deref()).await?;
@@ -1261,7 +1271,7 @@ pub async fn preview_file(
         Some(&content_type),
         // Only a downgraded document gets `sandbox`; a PDF keeps the policy without it, since
         // browsers implement the sandbox by disallowing plugin content and would stop rendering.
-        Some(preview_csp(&path)),
+        Some(csp),
     ))
 }
 
@@ -1269,6 +1279,11 @@ pub async fn preview_file(
 const RAW_LIMIT: usize = 1024 * 1024;
 
 /// `GET /api/raw`: the file body as UTF-8 text, at most 1 MiB.
+///
+/// The declared type follows what the bytes actually are. The frontend routes anything it does not
+/// recognise to the text viewer, so a binary file can reach here, and promising `charset=utf-8` for a
+/// PNG is a claim the response cannot keep. `X-Content-Type-Options: nosniff` is set on every answer,
+/// matching the proxy path — without it a browser could sniff a body we deliberately typed loosely.
 #[get("/api/raw")]
 pub async fn raw_text(
     req: HttpRequest,
@@ -1287,8 +1302,14 @@ pub async fn raw_text(
             }
             other => graph_error(other),
         })?;
+    let content_type = if std::str::from_utf8(&content).is_ok() {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    };
     Ok(HttpResponse::Ok()
-        .insert_header((header::CONTENT_TYPE, "text/plain; charset=utf-8"))
+        .insert_header((header::CONTENT_TYPE, content_type))
+        .insert_header((header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
         .body(content))
 }
 

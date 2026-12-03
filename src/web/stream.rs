@@ -78,11 +78,16 @@ fn is_scriptable(mime: &str) -> bool {
 /// PDF and text, so markup and script are downgraded to `text/plain`: the user still sees the
 /// source, nothing executes.
 pub fn preview_mime(path: &str) -> String {
-    let mime = mime_for(path);
-    if is_scriptable(&mime) {
+    preview_mime_from(&mime_for(path))
+}
+
+/// The downgrade rule, split from the extension lookup so a caller that needs both the type and the
+/// policy can resolve the extension once (see `preview_view`).
+fn preview_mime_from(mime: &str) -> String {
+    if is_scriptable(mime) {
         PLAIN_TEXT.to_string()
     } else {
-        mime
+        mime.to_string()
     }
 }
 
@@ -100,11 +105,25 @@ pub const INERT_CSP: &str = "default-src 'none'";
 
 /// The CSP a **preview** of `path` carries. Only the downgraded (scriptable) types are sandboxed.
 pub fn preview_csp(path: &str) -> &'static str {
-    if is_scriptable(&mime_for(path)) {
+    csp_from(&mime_for(path))
+}
+
+fn csp_from(mime: &str) -> &'static str {
+    if is_scriptable(mime) {
         SANDBOX_CSP
     } else {
         INERT_CSP
     }
+}
+
+/// The type and the policy for one preview, from **one** extension lookup.
+///
+/// `preview_mime` and `preview_csp` each resolve the extension through `mime_guess`, so calling both
+/// — which every `/api/preview` request must — parsed the same path suffix twice for no reason. The
+/// two single-purpose functions stay exported because they are what the unit tests name.
+pub fn preview_view(path: &str) -> (String, &'static str) {
+    let mime = mime_for(path);
+    (preview_mime_from(&mime), csp_from(&mime))
 }
 
 /// The upstream's own `Content-Type`, when it is present and printable.
@@ -423,6 +442,24 @@ mod tests {
         ] {
             assert_eq!(preview_csp(name), INERT_CSP, "{name}");
             assert!(!preview_csp(name).contains("sandbox"), "{name}");
+        }
+    }
+
+    #[test]
+    fn preview_view_agrees_with_the_two_single_purpose_functions() {
+        // The handler calls the combined form; the tests above name the split ones. If the shared
+        // internals ever drift apart, the handler would be shipping a type/policy pair nothing tests.
+        for name in [
+            "/docs/x.html",
+            "/docs/x.svg",
+            "/docs/report.pdf",
+            "/notes.txt",
+            "/a/clip.mp4",
+            "/a/unknown.zzz",
+        ] {
+            let (mime, csp) = preview_view(name);
+            assert_eq!(mime, preview_mime(name), "{name} mime");
+            assert_eq!(csp, preview_csp(name), "{name} csp");
         }
     }
 

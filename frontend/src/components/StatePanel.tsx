@@ -1,11 +1,15 @@
 /**
- * The shared shell for the two navbar panels, 收藏 and 最近访问 (spec §6.8).
+ * The shared shell for the navbar panels — 收藏, 最近访问 (spec §6.8) and 设置 (spec §7.2).
  *
- * They are the same thing — a floating list of saved snapshots, each row an icon, a name, a path and a
- * relative date — so they share one component and one stylesheet rather than two files that would drift
- * the first time one of them gains a row. What differs is the data, the empty copy, and the extra control
- * a favourite offers (remove it); all three are props. `FavoritesPanel` and `RecentPanel` are those three
- * differences and nothing else.
+ * `PanelShell` is the chrome: the click-away layer, the anchored card, the header with its title and close
+ * button, and Escape. Everything that hangs off the navbar lives in it, so the app has exactly one panel
+ * style and exactly one place where a panel's width, z-index and way out are decided.
+ *
+ * `StatePanel` is what the two list panels put inside that shell. They are the same thing — a floating list
+ * of saved snapshots, each row an icon, a name, a path and a relative date — so they share one component
+ * and one stylesheet rather than two files that would drift the first time one of them gains a row. What
+ * differs is the data, the empty copy, and the extra control a favourite offers (remove it); all three are
+ * props. `FavoritesPanel` and `RecentPanel` are those three differences and nothing else.
  *
  * A panel is an overlay anchored under the navbar, not a modal: it has no dark scrim, and clicking
  * anywhere else closes it. That is the shape the spec asks for (导航栏入口 + 浮层), and it is what lets a
@@ -55,7 +59,7 @@ export interface StatePanelProps {
  * flag), for the reason the preview overlay learned the same lesson: nothing inside a freshly opened panel
  * has focus, so an element-scoped listener would miss the first press and every one after it.
  *
- * The panel is only ever mounted while it is open (both wrappers put it in a `Show`), so there is no "while
+ * The panel is only ever mounted while it is open (every wrapper puts it in a `Show`), so there is no "while
  * active" condition to track here — the component's existence is the condition.
  *
  * When a preview is open behind the panel, the overlay's own capture listener on `window` was bound first
@@ -74,48 +78,77 @@ function useEscapeClose(close: () => void): void {
   onCleanup(() => window.removeEventListener("keydown", onKeyDown, true));
 }
 
-export function StatePanel(props: StatePanelProps): JSX.Element {
+export interface PanelShellProps {
+  /** The header text, and the dialog's accessible name. */
+  title: string;
+  /** Closes the panel; also bound to Escape. */
+  onClose: () => void;
+  /** Widens the card, for a body that is a form rather than a list of rows. */
+  wide?: boolean;
+  children?: JSX.Element;
+}
+
+/**
+ * The panel chrome: click-away layer, anchored card, header, Escape.
+ *
+ * The shell takes no opinion on what goes inside it — `StatePanel` puts a list here and `SettingsPanel`
+ * puts a form — which is the whole reason it is a separate export: a third panel style would be a third
+ * place to get the z-index wrong. `layers.test.ts` reads the stylesheet this component uses, so both
+ * shapes inherit the layering it pins.
+ */
+export function PanelShell(props: PanelShellProps): JSX.Element {
   useEscapeClose(() => props.onClose());
 
   return (
     <>
       {/*
        * A transparent full-screen layer behind the panel, so a click anywhere else closes it. It carries
-       * no background and sits under the panel, which is what makes this a popover rather than a modal:
-       * the listing stays visible and readable while the list is open.
+       * no background and sits under the panel, which is what makes this a popover rather than a modal: the
+       * listing stays visible and readable while the list is open.
        */}
       <div class={styles.backdrop} onClick={() => props.onClose()} aria-hidden="true" />
 
-      <section class={styles.panel} role="dialog" aria-label={PANEL_LABELS[props.kind]}>
+      <section
+        class={props.wide ? `${styles.panel} ${styles.wide}` : styles.panel}
+        role="dialog"
+        aria-label={props.title}
+      >
         <header class={styles.head}>
-          <span class={styles.title}>{PANEL_LABELS[props.kind]}</span>
+          <span class={styles.title}>{props.title}</span>
           <button class={styles.close} type="button" onClick={() => props.onClose()} title="关闭（Esc）">
             关闭
           </button>
         </header>
-
-        {/*
-         * A `Switch`, because the three states are exclusive: a note while loading and a refusal on
-         * failure must never both be on screen, and `Match` branches read as one list of conditions
-         * rather than as nested `Show`s with `fallback`s.
-         *
-         * (Not a laziness trick, as an earlier note here claimed: the Solid compiler compiles JSX props to
-         * getters, so a `Show`'s `fallback` is already built only when its branch is taken. The shape is
-         * the reason, not the performance.)
-         */}
-        <Switch>
-          <Match when={props.error !== ""}>
-            <p class={styles.error}>{props.error}</p>
-          </Match>
-          <Match when={props.loading && !props.loaded}>
-            <p class={styles.note}>加载中…</p>
-          </Match>
-          <Match when>
-            <Rows {...props} />
-          </Match>
-        </Switch>
+        {props.children}
       </section>
     </>
+  );
+}
+
+export function StatePanel(props: StatePanelProps): JSX.Element {
+  return (
+    <PanelShell title={PANEL_LABELS[props.kind]} onClose={() => props.onClose()}>
+      {/*
+       * A `Switch`, because the three states are exclusive: a note while loading and a refusal on
+       * failure must never both be on screen, and `Match` branches read as one list of conditions
+       * rather than as nested `Show`s with `fallback`s.
+       *
+       * (Not a laziness trick, as an earlier note here claimed: the Solid compiler compiles JSX props to
+       * getters, so a `Show`'s `fallback` is already built only when its branch is taken. The shape is
+       * the reason, not the performance.)
+       */}
+      <Switch>
+        <Match when={props.error !== ""}>
+          <p class={styles.error}>{props.error}</p>
+        </Match>
+        <Match when={props.loading && !props.loaded}>
+          <p class={styles.note}>加载中…</p>
+        </Match>
+        <Match when>
+          <Rows {...props} />
+        </Match>
+      </Switch>
+    </PanelShell>
   );
 }
 

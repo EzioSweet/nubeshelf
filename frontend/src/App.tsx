@@ -9,11 +9,13 @@ import { LoginView } from "./views/LoginView";
 import { SetupView } from "./views/SetupView";
 import { FavoritesPanel } from "./components/FavoritesPanel";
 import { RecentPanel } from "./components/RecentPanel";
+import { SettingsPanel } from "./components/SettingsPanel";
 import { ThemeToggle } from "./components/ThemeToggle";
 import type { StateRow } from "./components/StatePanel";
 import { FavoritesContext, createFavoritesStore } from "./stores/favorites";
 import {
   PANELS,
+  PANEL_GLYPHS,
   PANEL_LABELS,
   PanelContext,
   createPanelStore,
@@ -60,15 +62,16 @@ interface SiteState {
  * Nothing renders until the guard has run once: the catch-all route is the file browser, and
  * mounting it before the guard has spoken would fire API calls the instance is not ready to answer.
  *
- * ### 收藏 / 最近访问
+ * ### 收藏 / 最近访问 / 设置
  *
- * The two navbar entries and their panels live here rather than in `BrowserView` for one reason: a panel
+ * The three navbar entries and their panels live here rather than in `BrowserView` for one reason: a panel
  * is shell furniture — it hangs off the top bar and outlives the route — while the navigation it triggers
  * belongs to the browser. The split is `PanelStore`'s `pending` handoff: a panel row writes "show this
  * directory, preview this file", and `BrowserView`, the only thing that owns the router and a listing,
- * picks it up.
+ * picks it up. 设置 does not use the handoff — it navigates nowhere — but it shares the one open slot, so
+ * opening it closes a list rather than stacking over it.
  *
- * Both panels are mounted only on the browser landing. On a gate route (setup / login / authorize) the
+ * All three are mounted only on the browser landing. On a gate route (setup / login / authorize) the
  * state endpoints answer 401, so an entry there would be a button that can only fail — and the guard is
  * otherwise untouched: `resolveLanding` / `landingRedirect` still decide every redirect exactly as Task 16
  * wrote them, from the same two inputs.
@@ -132,6 +135,9 @@ function Shell(props: ShellProps) {
 
   /** One navbar entry. The button is a toggle, and `PanelStore` is what makes that true. */
   function entry(kind: PanelKind): JSX.Element {
+    // 设置 shows a gear and keeps its label as the accessible name; the two lists show their words. The
+    // glyph lives in `PANEL_GLYPHS` rather than in a branch here so the navbar stays one map over PANELS.
+    const glyph = PANEL_GLYPHS[kind];
     return (
       <button
         type="button"
@@ -139,9 +145,11 @@ function Shell(props: ShellProps) {
         // `aria-expanded` because the button opens a disclosure rather than a dialog: the list appears
         // under the bar and the page behind stays usable.
         aria-expanded={panels.isOpen(kind)}
+        aria-label={glyph === undefined ? undefined : PANEL_LABELS[kind]}
+        title={glyph === undefined ? undefined : PANEL_LABELS[kind]}
         onClick={() => panels.toggle(kind)}
       >
-        {PANEL_LABELS[kind]}
+        {glyph ?? PANEL_LABELS[kind]}
       </button>
     );
   }
@@ -175,13 +183,26 @@ function Shell(props: ShellProps) {
       </Show>
 
       {/*
-       * The two panels, mounted in the shell so they float over the route rather than inside it. Only one
+       * The three panels, mounted in the shell so they float over the route rather than inside it. Only one
        * is ever open — `PanelStore` holds a single slot, so opening 最近访问 while 收藏 is open switches
        * rather than stacks.
        */}
       <Show when={onBrowser()}>
         <FavoritesPanel open={panels.isOpen("favorites")} onClose={() => panels.close()} onOpen={openRow} />
         <RecentPanel open={panels.isOpen("recent")} onClose={() => panels.close()} onOpen={openRow} />
+        {/*
+         * The third panel is a form, not a list, and it is the only one that writes anything back: the top
+         * bar's title comes from `/api/config`, so the shell hands it the same `refreshConfig` the wizard
+         * and the login page use — otherwise a saved title would appear only after a refresh.
+         * `authorized` is the same flag the landing guard reads, so the panel's 已连接 / 未连接 can never
+         * disagree with the screen the guard would show.
+         */}
+        <SettingsPanel
+          open={panels.isOpen("settings")}
+          onClose={() => panels.close()}
+          authorized={state.config()?.authorized ?? false}
+          refreshConfig={state.refreshConfig}
+        />
       </Show>
     </div>
   );

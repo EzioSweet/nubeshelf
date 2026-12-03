@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import { PANELS, PANEL_LABELS, createPanelStore, openPanel, panelTarget } from "./panel";
+import { PANELS, PANEL_GLYPHS, PANEL_LABELS, createPanelStore, openPanel, panelTarget } from "./panel";
 
 describe("openPanel", () => {
   it("opens the panel that was asked for", () => {
@@ -41,7 +41,15 @@ describe("PANELS", () => {
 
   it("is the list the navbar maps over, in the order the visitor reads it", () => {
     expect(shell).toMatch(/<For\s+each=\{PANELS\}/);
-    expect(PANELS).toEqual(["favorites", "recent"]);
+    // 设置 last: the two lists are the visitor's own things, and the gear is the owner's controls.
+    expect(PANELS).toEqual(["favorites", "recent", "settings"]);
+  });
+
+  it("gives every panel a label, and only 设置 a glyph to show instead of it", () => {
+    // The glyph is what the button renders, so a kind listed in `PANELS` with neither a label nor a
+    // glyph would be an empty button; a glyph with no label would be a button nothing names.
+    expect(Object.keys(PANEL_GLYPHS)).toEqual(["settings"]);
+    expect(PANEL_GLYPHS.settings).toBe("⚙");
   });
 
   it("names exactly the panels that have a label", () => {
@@ -54,6 +62,15 @@ describe("PANELS", () => {
     for (const kind of PANELS) {
       expect(openPanel(null, kind)).toBe(kind);
       expect(openPanel(kind, kind)).toBeNull();
+    }
+  });
+
+  it("mounts a panel for every kind it lists", () => {
+    // The load-bearing half of `PANELS` that the entry test above cannot see: a kind with a navbar button
+    // but no mounted panel is a button that opens nothing, and it fails silently — the toggle flips,
+    // `aria-expanded` says true, and the screen does not change.
+    for (const kind of PANELS) {
+      expect(shell, `App.tsx must mount the "${kind}" panel`).toContain(`panels.isOpen("${kind}")`);
     }
   });
 });

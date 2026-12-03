@@ -47,7 +47,15 @@ describe("index.tsx — the splat boundary", () => {
   it("binds a popstate listener, so back/forward into a malformed entry is repaired too", () => {
     expect(body).toMatch(/addEventListener\(\s*"popstate"\s*,\s*canonicalizeLocation\s*\)/);
     // Bound before `render()`, which is where `<Router>` binds its own listener; ours must run first.
-    expect(body.indexOf('addEventListener("popstate"')).toBeLessThan(body.indexOf("render("));
+    //
+    // Both indexes are checked for presence before they are compared. A bare `indexOf(a) < indexOf(b)`
+    // passes when `a` is missing — `-1` is less than anything — so deleting the listener would have left
+    // this half of the assertion green and the failure to the regex above alone.
+    const bound = body.indexOf('addEventListener("popstate"');
+    const rendered = body.indexOf("render(");
+    expect(bound, "the popstate listener must be present").toBeGreaterThanOrEqual(0);
+    expect(rendered, "render() must be present").toBeGreaterThanOrEqual(0);
+    expect(bound, "the rewrite must run before render()").toBeLessThan(rendered);
   });
 
   it("rewrites with replaceState, never pushState, so a spelling fix adds no history entry", () => {

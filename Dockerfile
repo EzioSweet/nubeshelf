@@ -1,0 +1,94 @@
+# one-go — single-binary OneDrive drive: frontend built by Node, backend by Rust, shipped on a
+# slim Debian runtime (spec §8).
+#
+# THE ORDER IS THE CONTRACT. `rust-embed` reads `frontend/dist/` at *compile time* of the backend
+# crate, so the frontend stage must have produced a real bundle before `cargo build --release`
+# starts. Copy the dist in first, then build. Build the backend first and you get a binary that
+# serves 503 "前端尚未构建" forever, with no build error to tell you so — the same trap `cargo test`
+# falls into on a fresh clone (see README 构建顺序).
+#
+# syntax is left at the default (no BuildKit-only features): this file builds with plain `docker build`.
+
+# ----------------------------------------------------------------------------------------------
+# 1/3 前端 — SolidJS + Rsbuild → frontend/dist
+# ----------------------------------------------------------------------------------------------
+FROM node:22-alpine AS frontend
+
+WORKDIR /app/frontend
+
+# Dependencies first, so a source-only change reuses the npm install layer. `npm ci` needs the
+# lockfile; without it the build would silently resolve a different tree than the one tested.
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+
+# The bundle itself. `rsbuild build` writes dist/ next to the sources, which is exactly the path
+# the backend stage copies and exactly the path rust-embed's `frontend/dist/` literal expects.
+COPY frontend/ ./
+RUN npm run build
+
+# ----------------------------------------------------------------------------------------------
+# 2/3 后端 — Rust + Actix → target/release/one-go
+# ----------------------------------------------------------------------------------------------
+FROM rust:slim-bookworm AS backend
+
+WORKDIR /app
+
+# No apt-get: the dependency tree is pure Rust on the TLS side (reqwest with `rustls-tls`, no
+# native-tls/openssl), and `rust:slim-bookworm` already carries the C toolchain the few crates that
+# need one (ring, zstd) require. Verified against the linked binary: it needs only libc, libm and
+# libgcc, so nothing has to be installed to build it and nothing to run it.
+
+# -- Layer-cached dependency build ---------------------------------------------------------------
+# Cargo can't fetch-and-build dependencies without a crate to build them for, so a stub crate with
+# the real manifest compiles the whole dependency graph into target/. When the real sources land
+# below, only `one-go` itself recompiles. The stub must satisfy both targets Cargo.toml declares
+# (a lib and a bin), or the build fails before it has compiled anything.
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src && \
+    echo "// stub for the dependency layer; replaced by the real sources below" > src/lib.rs && \
+    echo "fn main() {}" > src/main.rs && \
+    cargo build --release && \
+    rm -rf src
+
+# The embedded bundle, BEFORE the backend compiles. rust-embed's folder literal is resolved relative
+# to the workspace root, i.e. this WORKDIR.
+COPY --from=frontend /app/frontend/dist ./frontend/dist
+
+# The real sources, then the rebuild.
+#
+# `touch` is not decoration. `COPY` preserves the mtimes of the files in the build context, which are
+# *older* than the artefacts the stub layer just produced, so cargo's mtime fingerprint would call the
+# crate fresh and re-link the stub — a 400 KB `fn main() {}` shipped as if it were the server. Updating
+# the mtimes (and dropping the crate's own fingerprints and outputs) is what forces the real compile.
+# Without this the image builds green and the container exits 0 in silence.
+COPY src ./src
+COPY tests ./tests
+RUN find src tests -type f -exec touch {} + && \
+    rm -rf target/release/one-go target/release/.fingerprint/one-go-* target/release/deps/one_go-* && \
+    cargo build --release --bin one-go && \
+    # Fail the build rather than ship a stub: the real server is tens of megabytes once the SPA is
+    # embedded, and it must answer --help with clap's usage text.
+    test "$(stat -c %s target/release/one-go)" -gt 4000000 && \
+    ./target/release/one-go --help | grep -q -- --data-dir
+
+# ----------------------------------------------------------------------------------------------
+# 3/3 运行时 — the shipped image
+# ----------------------------------------------------------------------------------------------
+FROM debian:bookworm-slim AS runtime
+
+# ca-certificates is not needed by the binary itself (rustls ships webpki-roots), but a slim image
+# without any CA store makes every later debugging step — curl, wget — fail, and it costs one layer.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=backend /app/target/release/one-go /usr/local/bin/one-go
+
+# The only writable directory: sled's data dir lives here (spec §3 — no config file, no env vars,
+# the CLI takes only --listen and --data-dir).
+VOLUME /data
+
+EXPOSE 8080
+
+# Exec form, so the binary is PID 1 and receives SIGTERM from `docker stop` (sled flushes on drop).
+CMD ["one-go", "--listen", "0.0.0.0:8080", "--data-dir", "/data"]

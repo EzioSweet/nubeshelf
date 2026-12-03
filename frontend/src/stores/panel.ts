@@ -23,22 +23,40 @@ import { createStore } from "solid-js/store";
 
 import { parentPath } from "../lib/path";
 
-/** The two panels the navbar offers. */
-export type PanelKind = "favorites" | "recent";
+/** The three panels the navbar offers. */
+export type PanelKind = "favorites" | "recent" | "settings";
 
 /**
  * The panels the navbar offers, in the order a reader meets them.
  *
  * Load-bearing, not documentation: `App.tsx` renders the navbar by mapping over this list, so the order
- * here *is* the order on screen and a test can pin the two together. A third panel means a third label in
- * `PANEL_LABELS` and a branch in the shell; the entries and their `aria-expanded` states follow from here.
+ * here *is* the order on screen and a test can pin the two together. A new panel means a new label in
+ * `PANEL_LABELS` and a mount in the shell; the entries and their `aria-expanded` states follow from here.
  */
-export const PANELS: readonly PanelKind[] = ["favorites", "recent"];
+export const PANELS: readonly PanelKind[] = ["favorites", "recent", "settings"];
 
-/** The Chinese label per panel, so the button and the panel header cannot drift. */
+/**
+ * The Chinese label per panel, so the button and the panel header cannot drift.
+ *
+ * 设置 is the odd one: the other two name a list of the visitor's own things, while this one names the
+ * owner's controls. It sits last for that reason, and the shell renders it as ⚙ rather than as a word —
+ * `PANEL_LABELS.settings` is the accessible name and the panel's own header, not the button's glyph.
+ */
 export const PANEL_LABELS: Record<PanelKind, string> = {
   favorites: "收藏",
   recent: "最近访问",
+  settings: "设置",
+};
+
+/**
+ * The navbar glyph for a panel, for the entries that show an icon rather than a word.
+ *
+ * Only 设置 does. The two lists are labelled in words because their entries are the visitor's own stuff
+ * and "♥ 收藏" reads as one thing; a gear for the settings entry matches the spec's own navbar sketch
+ * (♥收藏 ⏱最近 ⚙设置) and keeps the owner's controls visually apart from the visitor's lists.
+ */
+export const PANEL_GLYPHS: Partial<Record<PanelKind, string>> = {
+  settings: "⚙",
 };
 
 /**

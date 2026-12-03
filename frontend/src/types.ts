@@ -47,6 +47,17 @@ export interface Prefill {
   streamMode: StreamMode;
 }
 
+/**
+ * `GET /api/settings` — the stored settings, for the settings panel.
+ *
+ * The wizard's prefill plus one flag: `siteAuthRequired` says a site password is set, which is all the
+ * panel can know about it — the password itself, like the Azure secret, is never on the wire. That
+ * absence is what makes "blank means keep" the only workable rule for both fields.
+ */
+export interface SettingsView extends Prefill {
+  siteAuthRequired: boolean;
+}
+
 /** `GET /api/config` — the landing state machine's whole input. */
 export interface Config {
   siteTitle: string;

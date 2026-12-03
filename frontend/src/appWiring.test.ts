@@ -152,6 +152,31 @@ describe("the heart button has one shape", () => {
   });
 });
 
+describe("Escape leaves fullscreen before it closes the preview", () => {
+  /**
+   * M17. The overlay's keydown listener is capture-phase on `window`, so it runs *before* xgplayer's own
+   * `document` listener and calls `stopPropagation()` — the player never gets to exit fullscreen itself.
+   * Without this branch, Esc on a fullscreen video tore the whole overlay down: the visitor loses the
+   * file they were watching on the way out of a mode they could have left with the same key.
+   */
+  it("asks the document to leave fullscreen, and only then closes", () => {
+    expect(overlay).toMatch(/document\.fullscreenElement/);
+    expect(overlay).toMatch(/document\.exitFullscreen/);
+    // The Escape arm of the switch, sliced between its own case label and the next one, so the ordering
+    // is checked inside the arm rather than somewhere in the file.
+    const start = overlay.indexOf('case "Escape":');
+    const end = overlay.indexOf('case "ArrowRight"');
+    expect(start, "the Escape arm must exist").toBeGreaterThanOrEqual(0);
+    expect(end, "the ArrowRight arm must exist").toBeGreaterThan(start);
+    const arm = overlay.slice(start, end);
+    const guard = arm.indexOf("exitFullscreenIfActive()");
+    const close = arm.indexOf("props.onClose()");
+    expect(guard, "the fullscreen check must be in the Escape arm").toBeGreaterThanOrEqual(0);
+    expect(close, "the close call must be in the Escape arm").toBeGreaterThanOrEqual(0);
+    expect(guard, "fullscreen must be exited before the overlay closes").toBeLessThan(close);
+  });
+});
+
 describe("a redacted saved row does not render as a blank line", () => {
   /**
    * The UI half of the favorites/recent lock probe (spec §10). The server blanks `name` and `path` for a

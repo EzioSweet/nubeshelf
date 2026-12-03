@@ -218,7 +218,7 @@ function Shell(props: ShellProps) {
           <BrandLogo value={state.config()?.siteLogo ?? ""} />
           <span>{state.config()?.siteTitle || "one-go"}</span>
         </span>
-        <Show when={onSettings() || onBrowser()}>
+        <Show when={onSettings()}>
           {/*
            * The entries come from `PANELS`, so the order on screen is the order the constant declares and
            * a test can pin the two together. Two hand-written `entry(...)` calls would have left `PANELS`
@@ -290,14 +290,13 @@ function BrandLogo(props: { value: string }): JSX.Element {
   return (
     <Show
       when={src() !== null && !broken()}
-      fallback={<Show when={props.value !== ""}><span class={styles.logo}>{props.value}</span></Show>}
+      fallback={
+        <Show when={props.value !== ""}>
+          <span class={styles.logo}>{props.value}</span>
+        </Show>
+      }
     >
-        <img
-          class={styles.logoImg}
-          src={src() ?? ""}
-          alt=""
-          onError={() => setBroken(true)}
-        />
+      <img class={styles.logoImg} src={src() ?? ""} alt="" onError={() => setBroken(true)} />
     </Show>
   );
 }

@@ -22,6 +22,16 @@ use crate::web::guard::Guard;
 /// Everything the HTTP handlers share: local state, the OAuth client and the in-process caches.
 pub struct AppState {
     pub settings: Arc<RwLock<Settings>>,
+    /// Serialises the whole settings mutation — read the snapshot, write sled, publish the in-memory
+    /// copy — so two concurrent `PUT /api/settings` calls cannot interleave.
+    ///
+    /// `Settings::save` writes eight sled keys with no transaction, and the handler computes
+    /// `credentials_changed` from a snapshot taken before it writes. Without this lock, two writes
+    /// that overlap can land as a hybrid (a title change and a credential change each computed from
+    /// the pre-other snapshot), and the refresh-token delete can be decided from a stale view — the
+    /// worst failure mode in the app, since it leaves credentials and token out of step. Held for
+    /// the duration of `put_settings` and `setup` only.
+    pub settings_write: tokio::sync::Mutex<()>,
     pub store: Arc<Store>,
     pub secret: Vec<u8>,
     pub http: reqwest::Client,
@@ -77,6 +87,20 @@ fn json_error_handler(
     api_error.into()
 }
 
+/// Turns every `Query` extractor rejection into the shared error envelope.
+///
+/// Without this, actix answers a query it cannot deserialize — a repeated `path=` key from a
+/// hand-typed or bookmarked URL is the reachable case — as `text/plain` "Query deserialize error",
+/// which is the one hole left in the envelope contract: the frontend would then show a status-derived
+/// 请求失败（400） instead of the reason. A rejected query is always the caller's mistake, so every
+/// variant is a 400 `bad_request`.
+fn query_error_handler(
+    error: actix_web::error::QueryPayloadError,
+    _req: &actix_web::HttpRequest,
+) -> actix_web::Error {
+    ApiError::bad_request(format!("查询参数无效：{error}")).into()
+}
+
 pub fn build_app_state(data_dir: &Path) -> Result<AppState> {
     build_app_state_with(
         data_dir,
@@ -120,6 +144,7 @@ pub fn build_app_state_with(
     let guard = Arc::new(Guard::new(Arc::clone(&graph)));
     Ok(AppState {
         settings,
+        settings_write: tokio::sync::Mutex::new(()),
         store,
         secret,
         http,
@@ -141,6 +166,7 @@ pub fn configure_app(
             .limit(JSON_BODY_LIMIT)
             .error_handler(json_error_handler),
     );
+    cfg.app_data(actix_web::web::QueryConfig::default().error_handler(query_error_handler));
     cfg.service(health);
     web::configure_routes(cfg);
     // Registered last so the router gets first refusal on every real route; whatever it does not

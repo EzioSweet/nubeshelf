@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use tokio::sync::RwLockReadGuard;
 
 use crate::graph::{GraphError, Item, ItemKind, ListResult, REFRESH_TOKEN_KEY, TOO_LARGE};
 use crate::store::{now_millis, Favorite, Progress, Recent, Settings, StreamMode};
-use crate::util::normalize_path;
+use crate::util::{normalize_path, parent_dirs};
 use crate::web::cookies::{
     hmac_sha256, sign_session, sign_unlock, verify_session, verify_unlock, COOKIE_TTL_SECS,
     SESSION_COOKIE, UNLOCK_COOKIE,
@@ -392,9 +392,25 @@ pub async fn setup(
     }
 
     let stream_mode = StreamMode::parse(&body.stream_mode).unwrap_or(StreamMode::Redirect);
+    // Same serialisation as `put_settings`: setup writes the whole struct, so it must not interleave
+    // with a concurrent settings write.
+    let _write_guard = state.settings_write.lock().await;
+    // Neither secret is ever echoed back, so on a re-run both wizard fields are blank. Blank means
+    // *keep* here, exactly as in `put_settings` — the two writes now share one rule. The alternative
+    // (writing verbatim) made "open the wizard, change the title, save" wipe the Azure secret and,
+    // worse, the site password, silently turning a protected instance world-readable; the UI ticks
+    // that used to stand in for this rule are gone because the write itself is no longer destructive.
+    let current = settings_snapshot(&state).await;
+    let keep_if_empty = |stored: String, submitted: String| {
+        if submitted.is_empty() {
+            stored
+        } else {
+            submitted
+        }
+    };
     let settings = Settings {
         site_title: body.site_title,
-        site_password: body.site_password,
+        site_password: keep_if_empty(current.site_password.clone(), body.site_password),
         stream_mode,
         site_logo: body.site_logo,
         tenant: if body.tenant.is_empty() {
@@ -403,7 +419,7 @@ pub async fn setup(
             body.tenant
         },
         client_id: body.client_id,
-        client_secret: body.client_secret,
+        client_secret: keep_if_empty(current.client_secret.clone(), body.client_secret),
         redirect_uri: body.redirect_uri,
     };
     settings
@@ -709,6 +725,11 @@ pub async fn put_settings(
         validate_redirect_uri(value)?;
     }
 
+    // From here to the end of the handler the mutation is serialised: the snapshot below, the sled
+    // writes, the refresh-token delete and the in-memory publish must all belong to one writer, or
+    // two concurrent PUTs can each compute `credentials_changed` from a view the other has already
+    // changed. See `AppState::settings_write`.
+    let _write_guard = state.settings_write.lock().await;
     let current = settings_snapshot(&state).await;
     let mut settings = current.clone();
     if let Some(value) = body.site_title {
@@ -783,12 +804,31 @@ pub struct UnlockBody {
     pub password: String,
 }
 
-/// The `unlocked` cookie path list, extended by `path`, deduplicated and sorted for a stable token.
+/// How many directories the `unlocked` cookie may name at once.
+///
+/// The list is otherwise unbounded: one entry per locked directory the visitor unlocks, and every
+/// successful unlock slides the whole list to a fresh 7 days (`unlock_cookie`). Past the browser's
+/// ~4 KB cookie ceiling the cookie is silently dropped and *every* lock in the tree reappears at
+/// once, which reads as a lock bug rather than a size bug. 64 paths is a few hundred bytes signed.
+pub const UNLOCK_LIST_LIMIT: usize = 64;
+
+/// The `unlocked` cookie path list, extended by `path`, deduplicated, and bounded to
+/// [`UNLOCK_LIST_LIMIT`] entries by dropping the least recently unlocked.
+///
+/// Order is recency: oldest first, newest last. Re-unlocking a directory moves it to the end, so
+/// eviction from the front drops what was unlocked longest ago. The guard compares the list as a
+/// set, so the order is only ever the eviction policy.
 fn merged_unlocks(existing: Vec<String>, path: &str) -> Vec<String> {
-    let mut paths = existing;
+    let mut paths: Vec<String> = existing
+        .into_iter()
+        // `path` is appended below, so drop any earlier copy: re-unlocking refreshes its recency
+        // rather than duplicating the entry.
+        .filter(|entry| entry != path)
+        .collect();
     paths.push(path.to_string());
-    paths.sort();
-    paths.dedup();
+    if paths.len() > UNLOCK_LIST_LIMIT {
+        paths.drain(0..paths.len() - UNLOCK_LIST_LIMIT);
+    }
     paths
 }
 
@@ -1272,37 +1312,12 @@ pub async fn thumb_url(
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProgressQuery {
-    #[serde(default)]
-    item_id: String,
-}
-
 /// A non-empty item id, or the shared 400 envelope: every state endpoint is keyed by it.
 fn required_item_id(item_id: &str) -> Result<&str, ApiError> {
     if item_id.is_empty() {
         return Err(ApiError::bad_request("itemId 不能为空"));
     }
     Ok(item_id)
-}
-
-#[get("/api/progress")]
-pub async fn get_progress(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-    query: web::Query<ProgressQuery>,
-) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
-    let item_id = required_item_id(&query.item_id)?;
-    let progress = state
-        .store
-        .get_progress(item_id)
-        .map_err(|error| ApiError::internal(format!("读取播放进度失败：{error}")))?
-        .ok_or_else(|| ApiError::not_found("该文件没有播放进度"))?;
-    Ok(HttpResponse::Ok().json(ProgressDto::from(progress)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1344,6 +1359,73 @@ pub async fn put_progress(
     Ok(HttpResponse::Ok().json(json!({ "ok": true })))
 }
 
+/// The directories whose lock decides whether a saved row may name its file.
+///
+/// Favorites and recent rows are snapshots (spec §6.8): name and path were captured when the row was
+/// written, so a folder locked *after* that would otherwise keep naming its contents to whoever holds
+/// the site session. Spec §10 requires an ancestor lock to intercept 全部读端点, so each row's parent
+/// directory gets the same check a listing gets, and a row whose directory is locked is redacted.
+///
+/// Redacted rather than dropped: the row is still a pointer, and the panel that shows it can navigate to
+/// the directory and answer the lock there. One probe per distinct parent (the guard caches probes for
+/// five minutes), and a path that cannot be normalised fails closed — an unprovable directory is a locked
+/// one.
+async fn locked_row_dirs(
+    state: &AppState,
+    unlocked: &[String],
+    paths: &[String],
+) -> Result<HashSet<String>, ApiError> {
+    let mut locked = HashSet::new();
+    // Parent → the stored paths that sit in it, so one probe answers every row in the same folder.
+    let mut by_parent: HashMap<String, Vec<String>> = HashMap::new();
+    for path in paths {
+        if path.is_empty() {
+            // Nothing was stored, so nothing can leak.
+            continue;
+        }
+        match normalize_path(path) {
+            Ok(normalized) => {
+                let parent = parent_dirs(&normalized)
+                    .pop()
+                    .unwrap_or_else(|| "/".to_string());
+                by_parent.entry(parent).or_default().push(path.clone());
+            }
+            Err(_) => {
+                locked.insert(path.clone());
+            }
+        }
+    }
+    for (parent, rows) in by_parent {
+        if state
+            .guard
+            .locked_at(&parent, unlocked)
+            .await
+            .map_err(graph_error)?
+            .is_some()
+        {
+            locked.extend(rows);
+        }
+    }
+    Ok(locked)
+}
+
+/// What the two saved-row wire types have in common, so the lock redaction is written once.
+trait SavedRow {
+    /// The stored path, i.e. the key the lock probe was resolved against.
+    fn stored_path(&self) -> &str;
+    /// Blanks the fields that name the file; the id and the date stay, so the row is still a pointer
+    /// the panel can navigate with (which is what answers the lock).
+    fn hide(&mut self);
+}
+
+fn hide_locked<T: SavedRow>(rows: &mut [T], locked: &HashSet<String>) {
+    for row in rows {
+        if locked.contains(row.stored_path()) {
+            row.hide();
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FavoriteDto {
@@ -1352,6 +1434,17 @@ struct FavoriteDto {
     path: String,
     kind: String,
     added_at: i64,
+}
+
+impl SavedRow for FavoriteDto {
+    fn stored_path(&self) -> &str {
+        &self.path
+    }
+
+    fn hide(&mut self) {
+        self.name.clear();
+        self.path.clear();
+    }
 }
 
 impl From<Favorite> for FavoriteDto {
@@ -1374,6 +1467,17 @@ struct RecentDto {
     path: String,
     kind: String,
     opened_at: i64,
+}
+
+impl SavedRow for RecentDto {
+    fn stored_path(&self) -> &str {
+        &self.path
+    }
+
+    fn hide(&mut self) {
+        self.name.clear();
+        self.path.clear();
+    }
 }
 
 impl From<Recent> for RecentDto {
@@ -1421,12 +1525,15 @@ pub async fn list_favorites(
         .store
         .list_favorites()
         .map_err(|error| ApiError::internal(format!("读取收藏失败：{error}")))?;
-    Ok(HttpResponse::Ok().json(
-        favorites
-            .into_iter()
-            .map(FavoriteDto::from)
-            .collect::<Vec<_>>(),
-    ))
+    let mut rows: Vec<FavoriteDto> = favorites.into_iter().map(FavoriteDto::from).collect();
+    let locked = locked_row_dirs(
+        &state,
+        &unlocked_paths(&req, &state),
+        &rows.iter().map(|row| row.path.clone()).collect::<Vec<_>>(),
+    )
+    .await?;
+    hide_locked(&mut rows, &locked);
+    Ok(HttpResponse::Ok().json(rows))
 }
 
 /// Idempotent: re-adding an existing favorite only refreshes the snapshot, and the store keeps the
@@ -1484,7 +1591,15 @@ pub async fn list_recent(
         .store
         .list_recent()
         .map_err(|error| ApiError::internal(format!("读取最近访问失败：{error}")))?;
-    Ok(HttpResponse::Ok().json(recents.into_iter().map(RecentDto::from).collect::<Vec<_>>()))
+    let mut rows: Vec<RecentDto> = recents.into_iter().map(RecentDto::from).collect();
+    let locked = locked_row_dirs(
+        &state,
+        &unlocked_paths(&req, &state),
+        &rows.iter().map(|row| row.path.clone()).collect::<Vec<_>>(),
+    )
+    .await?;
+    hide_locked(&mut rows, &locked);
+    Ok(HttpResponse::Ok().json(rows))
 }
 
 /// Upserts on the item id, so revisiting a file moves its single entry to the top instead of

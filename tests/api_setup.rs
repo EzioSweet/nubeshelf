@@ -411,6 +411,70 @@ async fn setup_stays_closed_on_a_passwordless_instance_once_configured() {
 }
 
 #[actix_web::test]
+async fn setup_keeps_a_stored_secret_and_password_when_the_field_is_blank() {
+    let f = Fixture::new().await;
+    let first = f.configure(SITE_PASSWORD).await;
+    assert_eq!(first.status, StatusCode::OK);
+    let session = first.cookie_value(SESSION_COOKIE);
+
+    // The wizard always renders both secret fields blank (neither is ever echoed back), so a
+    // "change the title and save" pass used to wipe both credentials — the site password included,
+    // which silently made a protected instance world-readable. `PUT /api/settings` has never done
+    // this; the two writes now share one rule so the wizard needs no confirmation tick to be safe.
+    let mut again = setup_body();
+    again["siteTitle"] = json!("改过的标题");
+    // Both secret fields as the wizard actually sends them: blank, because neither is ever echoed.
+    again["clientSecret"] = json!("");
+    again["sitePassword"] = json!("");
+    let res = send(
+        &f.state,
+        with_session(
+            test::TestRequest::post().uri("/api/setup").set_json(again),
+            &session,
+        ),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK);
+
+    let stored = Settings::load(&f.state.store).unwrap();
+    assert_eq!(stored.client_secret, CLIENT_SECRET, "a blank secret keeps");
+    assert_eq!(
+        stored.site_password, SITE_PASSWORD,
+        "a blank password keeps"
+    );
+    assert_eq!(stored.site_title, "改过的标题");
+
+    // The stored password still guards the site, and the old session still works.
+    assert_eq!(f.login(SITE_PASSWORD).await.status, StatusCode::OK);
+    assert_eq!(f.login("wrong").await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[actix_web::test]
+async fn setup_replaces_a_secret_when_a_new_one_is_typed() {
+    let f = Fixture::new().await;
+    let first = f.configure(SITE_PASSWORD).await;
+    let session = first.cookie_value(SESSION_COOKIE);
+
+    let mut again = setup_body();
+    again["clientSecret"] = json!("rotated-secret");
+    again["sitePassword"] = json!("new-pw");
+    let res = send(
+        &f.state,
+        with_session(
+            test::TestRequest::post().uri("/api/setup").set_json(again),
+            &session,
+        ),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK);
+
+    let stored = Settings::load(&f.state.store).unwrap();
+    assert_eq!(stored.client_secret, "rotated-secret");
+    assert_eq!(stored.site_password, "new-pw");
+    assert_eq!(f.login("new-pw").await.status, StatusCode::OK);
+}
+
+#[actix_web::test]
 async fn malformed_json_is_reported_as_a_json_envelope() {
     let f = Fixture::new().await;
     let res = send(
@@ -487,6 +551,29 @@ async fn oversized_body_is_reported_as_a_json_envelope() {
         res.content_type()
     );
     assert_eq!(res.error_code(), "too_large");
+}
+
+#[actix_web::test]
+async fn a_rejected_query_is_reported_as_a_json_envelope() {
+    let f = Fixture::new().await;
+    // A hand-typed or bookmarked URL can repeat a key; `serde` rejects the duplicate, and without a
+    // `QueryConfig` error handler actix answers `text/plain` — the last hole in the envelope contract.
+    let res = send(
+        &f.state,
+        test::TestRequest::get().uri("/api/list?path=/a&path=/b"),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert!(
+        res.content_type().starts_with("application/json"),
+        "content type was {:?}",
+        res.content_type()
+    );
+    assert_eq!(res.error_code(), "bad_request");
+    assert!(!res.json()["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .is_empty());
 }
 
 #[actix_web::test]

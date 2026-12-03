@@ -608,6 +608,40 @@ async fn settings_put_keeps_every_omitted_field() {
 }
 
 #[actix_web::test]
+async fn a_settings_write_is_serialised_against_a_concurrent_writer() {
+    let f = Fixture::new().await;
+    f.configured("", "").await;
+
+    // Take the write lock the handler is supposed to hold for its whole mutation. While it is held
+    // elsewhere, a `PUT /api/settings` must not run its write phase — that is what stops two
+    // concurrent PUTs from each computing `credentials_changed` from a snapshot the other already
+    // changed (sled has no transaction across the eight `meta:*` keys).
+    let guard = f.state.settings_write.lock().await;
+    let put = send(
+        &f.state,
+        test::TestRequest::put()
+            .uri(SETTINGS)
+            .set_json(json!({ "siteTitle": "另一个标题" })),
+    );
+    futures_util::pin_mut!(put);
+
+    // Driven for a moment: with the lock held elsewhere the handler must still be waiting.
+    let stalled = tokio::time::timeout(std::time::Duration::from_millis(300), &mut put).await;
+    assert!(
+        stalled.is_err(),
+        "the write completed while another writer held the lock"
+    );
+
+    // Released, the same in-flight write goes through.
+    drop(guard);
+    let res = tokio::time::timeout(std::time::Duration::from_secs(5), put)
+        .await
+        .expect("the write completes once the lock is free");
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(f.stored_settings().site_title, "另一个标题");
+}
+
+#[actix_web::test]
 async fn settings_put_with_a_new_secret_replaces_it_and_forces_reauthorization() {
     let f = Fixture::new().await;
     f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;

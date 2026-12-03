@@ -501,8 +501,57 @@ async fn sequential_unlocks_keep_every_directory_in_the_cookie() {
         one_go::web::api::unix_now(),
     )
     .expect("valid unlock cookie");
-    assert_eq!(payload.paths, vec!["/a".to_string(), "/b".to_string()]);
+    // Both directories stay listed, and the one just unlocked moves to the end of the list — the
+    // order is recency, which is what `merged_unlocks` evicts from when the list hits its cap.
+    assert_eq!(payload.paths, vec!["/b".to_string(), "/a".to_string()]);
     assert!(payload.exp > one_go::web::api::unix_now() + 6 * 24 * 3600);
+}
+
+#[actix_web::test]
+async fn an_unlock_beyond_the_cap_drops_the_oldest_entries() {
+    let f = Fixture::new().await;
+    f.authorized("").await;
+    f.mount_locked("/new", "pw").await;
+
+    // A cookie already at the cap: the newest unlock must not push it past the limit, and the entry
+    // that goes is the one unlocked longest ago.
+    let existing: Vec<String> = (1..=one_go::web::api::UNLOCK_LIST_LIMIT)
+        .map(|index| format!("/d{index:02}"))
+        .collect();
+    let token = one_go::web::cookies::sign_unlock(
+        &f.state.secret,
+        one_go::web::api::unix_now() + 60,
+        &existing,
+    );
+
+    let res = f.unlock_with_cookie("/new", "pw", &token).await;
+
+    assert_eq!(res.status, StatusCode::OK);
+    let payload = one_go::web::cookies::verify_unlock(
+        &f.state.secret,
+        &res.unlock_token(),
+        one_go::web::api::unix_now(),
+    )
+    .expect("valid unlock cookie");
+    assert_eq!(
+        payload.paths.len(),
+        one_go::web::api::UNLOCK_LIST_LIMIT,
+        "the list stays bounded, so the cookie cannot grow past the browser's ~4 KB ceiling"
+    );
+    assert!(
+        payload.paths.contains(&"/new".to_string()),
+        "the directory just unlocked is always kept: {:?}",
+        payload.paths
+    );
+    assert!(
+        payload.paths.contains(&"/d64".to_string()),
+        "the newest of the previous entries is kept"
+    );
+    assert!(
+        !payload.paths.contains(&"/d01".to_string()),
+        "the oldest entry is evicted, not the newest: {:?}",
+        payload.paths
+    );
 }
 
 #[actix_web::test]

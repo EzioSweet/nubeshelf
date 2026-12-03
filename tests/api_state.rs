@@ -5,7 +5,7 @@ use actix_web::{test, App};
 use one_go::store::Settings;
 use one_go::{build_app_state_with, AppState};
 use serde_json::{json, Value};
-use wiremock::matchers::{method, path as request_path};
+use wiremock::matchers::{method, path as request_path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TENANT: &str = "contoso-tenant";
@@ -71,6 +71,38 @@ impl Fixture {
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .mount(&self.server)
             .await;
+    }
+
+    /// Marks `dir` as carrying a `.password`, so the lock probe finds it.
+    async fn mount_locked(&self, dir: &str) {
+        Mock::given(method("GET"))
+            .and(request_path(probe_path(dir)))
+            .and(query_param("$select", "id"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "pwd" })))
+            .mount(&self.server)
+            .await;
+    }
+
+    /// Marks `dir` as carrying no `.password` (the drive answers 404 for the probe).
+    async fn mount_unlocked(&self, dir: &str) {
+        Mock::given(method("GET"))
+            .and(request_path(probe_path(dir)))
+            .and(query_param("$select", "id"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(json!({"error": {"code": "itemNotFound"}})),
+            )
+            .mount(&self.server)
+            .await;
+    }
+
+    async fn get_with_unlock(&self, uri: &str, unlock: &str) -> Res {
+        self.send(
+            test::TestRequest::get()
+                .uri(uri)
+                .cookie(Cookie::new("unlocked", unlock.to_string())),
+        )
+        .await
     }
 
     async fn send(&self, req: test::TestRequest) -> Res {
@@ -152,6 +184,15 @@ fn children_path(dir: &str) -> String {
     }
 }
 
+/// The `.password` existence probe for `dir`, i.e. what `Guard::locked_at` asks the drive.
+fn probe_path(dir: &str) -> String {
+    if dir == "/" {
+        "/v1.0/root/.password".to_string()
+    } else {
+        format!("/v1.0/root:{}:/.password", one_go::util::graph_escape(dir))
+    }
+}
+
 fn media(id: &str, name: &str, facet: &str) -> Value {
     let mut value = json!({"id": id, "name": name, "file": {"mimeType": "video/mp4"}, "size": 10});
     value[facet] = json!({"height": 1});
@@ -179,23 +220,13 @@ async fn progress_is_written_and_read_back() {
     let f = Fixture::new().await;
     f.authorized("").await;
 
-    let missing = f.get("/api/progress?itemId=v1").await;
-    assert_eq!(missing.status, StatusCode::NOT_FOUND);
-    assert_eq!(missing.error_code(), "not_found");
-
     let put = f
         .put_progress(json!({"itemId": "v1", "positionMs": 1_000, "durationMs": 5_000}))
         .await;
     assert_eq!(put.status, StatusCode::OK);
 
-    let read = f.get("/api/progress?itemId=v1").await;
-    assert_eq!(read.status, StatusCode::OK);
-    assert_eq!(
-        read.json(),
-        json!({"positionMs": 1_000, "durationMs": 5_000})
-    );
-
-    // The persisted record carries `updatedAt` (§6.8); the wire shape above deliberately does not.
+    // The listing is the only reader of a saved position (spec §7.3: the list carries `progress`);
+    // there is no single-item read endpoint — see the note in README §5.
     let stored = f
         .state
         .store
@@ -221,10 +252,6 @@ async fn playing_to_the_end_deletes_the_progress_record() {
     assert_eq!(finished.json(), json!({"ok": true}));
 
     assert_eq!(f.state.store.get_progress("v1").unwrap(), None);
-    assert_eq!(
-        f.get("/api/progress?itemId=v1").await.status,
-        StatusCode::NOT_FOUND
-    );
 }
 
 #[actix_web::test]
@@ -257,10 +284,6 @@ async fn progress_with_an_empty_item_id_is_400() {
         .await;
     assert_eq!(put.status, StatusCode::BAD_REQUEST);
     assert_eq!(put.error_code(), "bad_request");
-
-    let get = f.get("/api/progress?itemId=").await;
-    assert_eq!(get.status, StatusCode::BAD_REQUEST);
-    assert_eq!(get.error_code(), "bad_request");
     assert!(f.state.store.scan_prefix("progress:").unwrap().is_empty());
 }
 
@@ -500,20 +523,68 @@ async fn a_corrupt_progress_row_degrades_the_listing_instead_of_failing_it() {
     );
 }
 
-/// The same rule on the single-item read, so both progress paths degrade alike: a corrupt row is
-/// "no progress" (404), never a 500.
 #[actix_web::test]
-async fn a_corrupt_progress_row_is_reported_as_no_progress_by_the_single_item_read() {
+async fn a_favorite_inside_a_locked_folder_has_its_name_and_path_redacted() {
     let f = Fixture::new().await;
     f.authorized("").await;
-    f.state
-        .store
-        .set_str("progress:v1", "not json at all")
-        .expect("seed corrupt row");
+    // `/videos` carries a `.password`; the root does not.
+    f.mount_locked("/videos").await;
+    f.mount_unlocked("/").await;
 
-    let res = f.get("/api/progress?itemId=v1").await;
-    assert_eq!(res.status, StatusCode::NOT_FOUND);
-    assert_eq!(res.error_code(), "not_found");
+    f.post("/api/favorites", favorite_body("a", "a.mp4")).await;
+
+    let listed = f.get("/api/favorites").await;
+    assert_eq!(listed.status, StatusCode::OK);
+    let entry = &listed.json()[0];
+    assert_eq!(entry["itemId"], "a");
+    assert_eq!(
+        entry["name"], "",
+        "the name inside a locked subtree must not be shown to an unlocked session"
+    );
+    assert_eq!(
+        entry["path"], "",
+        "the path is the same leak in another costume"
+    );
+
+    // With the folder unlocked, the row says what it says.
+    let token = one_go::web::cookies::sign_unlock(
+        &f.state.secret,
+        one_go::web::api::unix_now() + 60,
+        &["/videos".to_string()],
+    );
+    let opened = f.get_with_unlock("/api/favorites", &token).await;
+    assert_eq!(opened.json()[0]["name"], "a.mp4");
+    assert_eq!(opened.json()[0]["path"], "/videos/a.mp4");
+}
+
+#[actix_web::test]
+async fn a_recent_visit_inside_a_locked_folder_has_its_name_and_path_redacted() {
+    let f = Fixture::new().await;
+    f.authorized("").await;
+    f.mount_locked("/videos").await;
+    f.mount_unlocked("/").await;
+
+    f.post("/api/recent", recent_body("a", "a.mp4")).await;
+
+    let listed = f.get("/api/recent").await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(listed.json()[0]["name"], "");
+    assert_eq!(listed.json()[0]["path"], "");
+    assert_eq!(listed.json()[0]["itemId"], "a");
+}
+
+#[actix_web::test]
+async fn a_state_row_whose_folder_is_not_locked_is_untouched() {
+    let f = Fixture::new().await;
+    f.authorized("").await;
+    f.mount_unlocked("/videos").await;
+    f.mount_unlocked("/").await;
+
+    f.post("/api/favorites", favorite_body("a", "a.mp4")).await;
+    f.post("/api/recent", recent_body("b", "b.mp4")).await;
+
+    assert_eq!(f.get("/api/favorites").await.json()[0]["name"], "a.mp4");
+    assert_eq!(f.get("/api/recent").await.json()[0]["name"], "b.mp4");
 }
 
 #[actix_web::test]
@@ -522,10 +593,6 @@ async fn every_state_endpoint_requires_a_session_once_a_site_password_is_set() {
     f.authorized(SITE_PASSWORD).await;
 
     let requests = [
-        (
-            "GET /api/progress",
-            test::TestRequest::get().uri("/api/progress?itemId=v1"),
-        ),
         (
             "PUT /api/progress",
             test::TestRequest::put()
@@ -572,7 +639,7 @@ async fn every_state_endpoint_requires_a_session_once_a_site_password_is_set() {
     assert!(f.state.store.scan_prefix("recent:").unwrap().is_empty());
 
     let session = f.session();
-    for uri in ["/api/progress?itemId=v1", "/api/favorites", "/api/recent"] {
+    for uri in ["/api/favorites", "/api/recent"] {
         let res = f.session_get(uri, &session).await;
         assert_ne!(
             res.status,

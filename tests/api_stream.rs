@@ -265,9 +265,9 @@ async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
 
 fn drive(path: &str) -> String {
     if path == "/" {
-        "/v1.0/root".to_string()
+        "/v1.0/me/drive/root".to_string()
     } else {
-        format!("/v1.0/root:{}:", graph_escape(path))
+        format!("/v1.0/me/drive/root:{}:", graph_escape(path))
     }
 }
 

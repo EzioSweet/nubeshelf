@@ -178,18 +178,24 @@ async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
 
 fn children_path(dir: &str) -> String {
     if dir == "/" {
-        "/v1.0/root/children".to_string()
+        "/v1.0/me/drive/root/children".to_string()
     } else {
-        format!("/v1.0/root:{}:/children", one_go::util::graph_escape(dir))
+        format!(
+            "/v1.0/me/drive/root:{}:/children",
+            one_go::util::graph_escape(dir)
+        )
     }
 }
 
 /// The `.password` existence probe for `dir`, i.e. what `Guard::locked_at` asks the drive.
 fn probe_path(dir: &str) -> String {
     if dir == "/" {
-        "/v1.0/root/.password".to_string()
+        "/v1.0/me/drive/root/.password".to_string()
     } else {
-        format!("/v1.0/root:{}:/.password", one_go::util::graph_escape(dir))
+        format!(
+            "/v1.0/me/drive/root:{}:/.password",
+            one_go::util::graph_escape(dir)
+        )
     }
 }
 

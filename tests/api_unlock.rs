@@ -220,9 +220,9 @@ async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
 
 fn probe_path(dir: &str) -> String {
     if dir == "/" {
-        "/v1.0/root/.password".to_string()
+        "/v1.0/me/drive/root/.password".to_string()
     } else {
-        format!("/v1.0/root:{}:/.password", graph_escape(dir))
+        format!("/v1.0/me/drive/root:{}:/.password", graph_escape(dir))
     }
 }
 
@@ -233,14 +233,14 @@ fn content_path(dir: &str) -> String {
     } else {
         format!("{dir}/.password")
     };
-    format!("/v1.0/root:{}:/content", graph_escape(&file))
+    format!("/v1.0/me/drive/root:{}:/content", graph_escape(&file))
 }
 
 fn children_path(dir: &str) -> String {
     if dir == "/" {
-        "/v1.0/root/children".to_string()
+        "/v1.0/me/drive/root/children".to_string()
     } else {
-        format!("/v1.0/root:{}:/children", graph_escape(dir))
+        format!("/v1.0/me/drive/root:{}:/children", graph_escape(dir))
     }
 }
 

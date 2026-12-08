@@ -12,6 +12,8 @@ use crate::util::graph_escape;
 use super::{GraphError, TokenManager};
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
+/// The drive selector Graph requires before any `root:` path expression (see [`Graph::drive_path`]).
+const DRIVE: &str = "/me/drive";
 pub const DEFAULT_MAX_ITEMS: usize = 2000;
 /// Marker carried in `GraphError::Upstream` when a body exceeded the caller's limit; callers map it
 /// to 413 rather than to a 502, since the drive did nothing wrong.
@@ -201,13 +203,22 @@ impl Graph {
         }
     }
 
-    /// `{base}/root` for the drive root, `{base}/root:{escaped}:` for anything below it.
+    /// `{base}/me/drive/root` for the drive root, `{base}/me/drive/root:{escaped}:` below it.
+    ///
+    /// The `/me/drive` selector is not decoration: Graph resolves `root` only relative to a drive, so
+    /// `{base}/root:/x:/children` — which looks like the documented path syntax — fails with
+    /// `BadRequest: Resource not found for the segment 'root'`. Spec §6.3 writes the template as
+    /// `{drive}/root:/{path}:/…`; `DRIVE` is that `{drive}`.
+    ///
+    /// `/me/drive` is the signed-in user's own drive for both account kinds (personal OneDrive and
+    /// OneDrive for Business under `organizations`), which is exactly the single-account model this app
+    /// targets.
     fn drive_path(&self, path: &str) -> String {
         let trimmed = path.trim_end_matches('/');
         if trimmed.is_empty() {
-            format!("{}/root", self.base)
+            format!("{}{DRIVE}/root", self.base)
         } else {
-            format!("{}/root:{}:", self.base, graph_escape(trimmed))
+            format!("{}{DRIVE}/root:{}:", self.base, graph_escape(trimmed))
         }
     }
 

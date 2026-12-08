@@ -57,6 +57,9 @@ pub struct ListResult {
 
 pub struct Graph {
     http: Client,
+    /// Same transport as `http`, but never follows a redirect: `/content`'s 302 `Location` *is* the
+    /// answer when a tenant omits `downloadUrl`, and following it would fetch the whole file to discard.
+    no_redirect: Client,
     tokens: Arc<TokenManager>,
     base: String,
     base_origin: Option<Url>,
@@ -66,6 +69,14 @@ pub struct Graph {
 impl Graph {
     pub fn new(http: Client, tokens: Arc<TokenManager>, base: String, max_items: usize) -> Self {
         Self {
+            // A separate client because redirect policy is per-client, not per-request. `expect` is
+            // deliberate: falling back to `http` would keep compiling and keep passing tests while
+            // silently following the redirect — downloading the entire file to read a header.
+            no_redirect: Client::builder()
+                .use_rustls_tls()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("build the no-redirect graph client"),
             http,
             tokens,
             base_origin: Url::parse(&base).ok(),
@@ -141,16 +152,54 @@ impl Graph {
     }
 
     pub async fn download_url(&self, path: &str) -> Result<String, GraphError> {
-        // `item_path`, not `drive_path`: `@microsoft.graph.downloadUrl` is a property *of the item*, so
-        // the URL must address the item. With the trailing-colon form Graph answers 200 with an ordinary
-        // driveItem and silently omits the field — which surfaced as "download url missing from response"
-        // on every download, preview and media stream.
         let url = format!("{}?$select={}", self.item_path(path), DOWNLOAD_SELECT);
         let page = self.get_json(&url).await?;
-        page.get("@microsoft.graph.downloadUrl")
+        match page
+            .get("@microsoft.graph.downloadUrl")
             .and_then(Value::as_str)
+        {
+            Some(found) => Ok(found.to_string()),
+            // Observed on a real `organizations` (work/school) drive: Graph answers 200 with
+            // `["@odata.context","@odata.etag","size"]` and no `downloadUrl` at all — a tenant
+            // data-protection policy, not a malformed request. `/content` still works on the same
+            // account and 302s to the same preauthenticated CDN URL, so take it from there.
+            None => self.content_redirect(path).await,
+        }
+    }
+
+    /// The preauthenticated CDN URL `/content` redirects to, without downloading the body.
+    async fn content_redirect(&self, path: &str) -> Result<String, GraphError> {
+        let url = format!("{}/content", self.drive_path(path));
+        let token = self.tokens.access_token().await?;
+        // The shared client follows redirects to fetch bodies; here the Location header *is* the
+        // answer, so following would fetch the file just to throw it away.
+        let response = self
+            .no_redirect
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|error| GraphError::Upstream(error.to_string()))?;
+        let status = response.status();
+        if !(status.is_redirection() || status.is_success()) {
+            let body = response.text().await.unwrap_or_default();
+            return Err(match status.as_u16() {
+                401 => GraphError::Unauthorized,
+                404 => GraphError::NotFound,
+                _ => GraphError::Upstream(format!("graph returned {status}: {}", excerpt(&body))),
+            });
+        }
+        response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
             .map(str::to_string)
-            .ok_or_else(|| GraphError::Upstream("download url missing from response".to_string()))
+            .ok_or_else(|| {
+                GraphError::Upstream(
+                    "drive refused a download link (no downloadUrl and no content redirect)"
+                        .to_string(),
+                )
+            })
     }
 
     /// Reads the body, refusing anything over `limit` without ever holding it in memory.

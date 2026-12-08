@@ -695,6 +695,72 @@ async fn download_url_returns_the_presigned_url() {
 }
 
 #[tokio::test]
+async fn a_tenant_that_omits_download_url_falls_back_to_the_content_redirect() {
+    // A real `organizations` drive answers the metadata request 200 with
+    // ["@odata.context","@odata.etag","size"] and no downloadUrl — a tenant data-protection policy.
+    // The presigned link must come from /content's 302 instead.
+    let fixture = Fixture::new(100).await;
+    let cdn = format!("{}/cdn/elysia.mp3", fixture.server.uri());
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/drive/root:/galgame/elysia.mp3"))
+        .and(query_param("$select", "@microsoft.graph.downloadUrl,size"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#drives/root/item",
+            "@odata.etag": "\"{tag},1\"",
+            "size": 284160,
+        })))
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+    // The redirect must be *read*, not followed: following would fetch the whole file to discard it.
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/drive/root:/galgame/elysia.mp3:/content"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", cdn.as_str()))
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/cdn/elysia.mp3"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"never fetched"))
+        .expect(0)
+        .mount(&fixture.server)
+        .await;
+
+    assert_eq!(
+        fixture
+            .graph
+            .download_url("/galgame/elysia.mp3")
+            .await
+            .unwrap(),
+        cdn
+    );
+}
+
+#[tokio::test]
+async fn a_drive_refusing_both_links_says_so() {
+    let fixture = Fixture::new(100).await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/drive/root:/secret.bin"))
+        .and(query_param("$select", "@microsoft.graph.downloadUrl,size"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"size": 1})))
+        .mount(&fixture.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/drive/root:/secret.bin:/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"inline, no redirect"))
+        .mount(&fixture.server)
+        .await;
+
+    let error = fixture.graph.download_url("/secret.bin").await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no downloadUrl and no content redirect"),
+        "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
 async fn password_file_probe_maps_200_to_true_and_404_to_false() {
     let fixture = Fixture::new(100).await;
     Mock::given(method("GET"))

@@ -12,12 +12,17 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use totp_rs::{Algorithm, Secret, TOTP};
 
+use crate::store::{now_secs, Settings, Store};
 use crate::web::cookies::hmac_sha256;
 
 /// How long a pending enrollment (setup, migration, recovery, reset) stays confirmable.
 pub const ENROLLMENT_TTL_SECS: i64 = 900;
 /// How long a CLI-issued recovery token stays redeemable.
 pub const RECOVERY_TTL_SECS: i64 = 900;
+
+/// The one key holding the pending enrollment (spec §5.1). One key, one record: the instance never
+/// holds two enrollments at once, which is what makes `409 enrollment_in_progress` a single check.
+pub const PENDING_ENROLLMENT_KEY: &str = "meta:pending_enrollment";
 
 /// RFC 6238 period in seconds; the test vectors and the authenticator apps all assume 30.
 /// Private on purpose: callers pass absolute timestamps to [`verify_code`], which owns the step
@@ -63,6 +68,128 @@ pub enum AdminError {
 pub struct RecoveryTicket {
     pub token_hash: String,
     pub expires_at: i64,
+}
+
+/// Which flow a pending enrollment belongs to. The record shape is shared by all four on purpose:
+/// setup, migration, reset and recovery differ only in *who was allowed to start them*, not in what
+/// confirming one does (commit a secret, record the spent step, drop the record).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnrollmentKind {
+    /// First-run wizard: stages a whole `Settings` alongside the secret.
+    Setup,
+    /// An old site-password instance moving to TOTP (Task 5).
+    Migration,
+    /// An enrolled admin replacing a lost authenticator with a CLI ticket (Task 5).
+    Reset,
+    /// Recovery from a CLI-issued local token (Task 5).
+    Recovery,
+}
+
+/// A staged, not-yet-confirmed enrollment: everything needed to commit the change later, and nothing
+/// that would make the change already in effect.
+///
+/// The three fields that make this safe to persist are:
+///
+/// - `token_hash`, never the cookie token itself. The browser holds the raw random token; the store
+///   holds only its HMAC under the session secret, so a database dump cannot be replayed as a cookie
+///   and the hash cannot be compared across instances.
+/// - `expires_at`, an absolute deadline. Expiry is checked on every read, and an expired record is
+///   removed rather than ignored, so an abandoned enrollment cannot be revived later.
+/// - `settings`, `Some` only for [`EnrollmentKind::Setup`]: the wizard's Azure credentials are
+///   staged here instead of written, so nothing is configured until the code checks out. This is why
+///   `Settings` carries serde derives (persistence only — it holds plaintext secrets).
+///
+/// `session_version` records the admin session version the enrollment was started under; the commit
+/// writes it, so a session minted at confirm time is versioned against the version the instance had
+/// when a human was actually shown a QR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingEnrollment {
+    pub kind: EnrollmentKind,
+    /// Base32 TOTP secret, generated for this enrollment and never returned to a caller.
+    pub secret: String,
+    /// HMAC-SHA256 of the enrollment cookie token, keyed by the session secret.
+    pub token_hash: String,
+    /// Absolute unix deadline; past it the record is refused and removed.
+    pub expires_at: i64,
+    pub session_version: u64,
+    pub settings: Option<Settings>,
+}
+
+impl PendingEnrollment {
+    /// Whether the record is still confirmable at `now`. Exactly-at-deadline is expired, matching the
+    /// `exp > now` rule every cookie in this app already uses.
+    pub fn is_expired(&self, now: i64) -> bool {
+        self.expires_at <= now
+    }
+}
+
+/// What the store holds for the pending-enrollment key, with expiry as a first-class answer.
+///
+/// The handlers need `Expired` and `Absent` to be distinguishable — an expired enrollment is a 401
+/// `enrollment_expired` ("start again"), while no enrollment at all is a plain 401 — but both must
+/// clean up, so the cleanup lives in one place rather than in each caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingStatus {
+    /// No record, or one too corrupt to use. Either way the instance is not mid-enrollment.
+    Absent,
+    /// A record past its deadline. It has been removed by the read.
+    Expired,
+    /// A record still inside its window. Boxed because the record carries a whole staged `Settings`,
+    /// and the two empty answers are just as common as this one (clippy's `large_enum_variant`).
+    Live(Box<PendingEnrollment>),
+}
+
+/// Reads the pending enrollment and reports which of the three states the key is in, removing an
+/// expired or undecodable record on the way past (spec §5.1: expired records are cleaned up by the
+/// read/write paths).
+///
+/// A value that does not decode is reported as `Absent`, not as an error: the enrollment route has to
+/// stay reachable so the owner can start again, and a corrupt byte must not wedge the install.
+pub fn read_pending(store: &Store) -> anyhow::Result<PendingStatus> {
+    let Some(raw) = store.get_str(PENDING_ENROLLMENT_KEY)? else {
+        return Ok(PendingStatus::Absent);
+    };
+    let Ok(record) = serde_json::from_str::<PendingEnrollment>(&raw) else {
+        // Undecodable: drop it so the key does not block a fresh enrollment forever.
+        store.del(PENDING_ENROLLMENT_KEY)?;
+        return Ok(PendingStatus::Absent);
+    };
+    if record.is_expired(now_secs()) {
+        store.del(PENDING_ENROLLMENT_KEY)?;
+        return Ok(PendingStatus::Expired);
+    }
+    Ok(PendingStatus::Live(Box::new(record)))
+}
+
+/// The live pending enrollment, if there is one; an expired record reads as absent here.
+pub fn load_pending(store: &Store) -> anyhow::Result<Option<PendingEnrollment>> {
+    match read_pending(store)? {
+        PendingStatus::Live(record) => Ok(Some(*record)),
+        PendingStatus::Absent | PendingStatus::Expired => Ok(None),
+    }
+}
+
+/// Writes the pending enrollment as one value, so a half-written record is not observable.
+pub fn store_pending(store: &Store, record: &PendingEnrollment) -> anyhow::Result<()> {
+    store.set_str(PENDING_ENROLLMENT_KEY, &serde_json::to_string(record)?)
+}
+
+/// Removes the pending enrollment, whether it is being committed, cancelled, or replaced after expiry.
+pub fn delete_pending(store: &Store) -> anyhow::Result<()> {
+    store.del(PENDING_ENROLLMENT_KEY)
+}
+
+/// Drops the pending record if it exists and has expired, reporting whether anything was removed.
+///
+/// Called on the *write* path too: a start must not be refused with `409` by a record nobody can
+/// confirm any more, and a caller that only checks `load_pending` would keep that record until some
+/// other read happened to remove it.
+pub fn clear_expired_pending(store: &Store) -> anyhow::Result<bool> {
+    match read_pending(store)? {
+        PendingStatus::Expired => Ok(true),
+        PendingStatus::Absent | PendingStatus::Live(_) => Ok(false),
+    }
 }
 
 /// A fresh 20-byte secret, Base32-encoded (RFC 4648, unpadded) as authenticator apps expect.

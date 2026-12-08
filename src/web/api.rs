@@ -2,23 +2,29 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use actix_web::cookie::{time, Cookie, CookieBuilder, SameSite};
 use actix_web::http::header;
-use actix_web::{delete, get, post, put, web, HttpRequest, HttpResponse, ResponseError};
+use actix_web::{
+    delete, get, post, put, web, HttpRequest, HttpResponse, HttpResponseBuilder, ResponseError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLockReadGuard;
 
+use crate::admin;
 use crate::graph::{GraphError, Item, ItemKind, ListResult, REFRESH_TOKEN_KEY, TOO_LARGE};
-use crate::store::{now_millis, Favorite, Progress, Recent, Settings, StreamMode};
+use crate::store::{
+    now_millis, now_secs, Favorite, Progress, Recent, Settings, StreamMode,
+    ADMIN_LAST_TOTP_STEP_KEY, ADMIN_SESSION_VERSION_KEY, ADMIN_TOTP_SECRET_KEY, SITE_PASSWORD_KEY,
+};
 use crate::util::{normalize_path, parent_dirs};
 use crate::web::cookies::{
     hmac_sha256, sign_session, sign_unlock, verify_session, verify_unlock, COOKIE_TTL_SECS,
     SESSION_COOKIE, UNLOCK_COOKIE,
 };
 use crate::web::guard::filter_hidden;
+use crate::web::rate_limit::GLOBAL_SCOPE;
 use crate::web::stream::{
     content_disposition, download_name, fetch, inline_view, preview_view, proxy,
 };
@@ -128,6 +134,55 @@ impl ApiError {
             message,
         )
     }
+
+    /// 401: an enrollment existed but its deadline has passed, so it can no longer be confirmed.
+    ///
+    /// Distinct from `unauthorized` because the caller *did* hold a valid enrollment cookie: the UI
+    /// can say "the code expired, start again" instead of "you are not allowed here", and the two
+    /// need different recovery steps.
+    pub fn enrollment_expired(message: impl Into<String>) -> Self {
+        Self::new(
+            actix_web::http::StatusCode::UNAUTHORIZED,
+            "enrollment_expired",
+            message,
+        )
+    }
+
+    /// 409: another enrollment is already pending, and it is not this caller's to replace.
+    ///
+    /// The status says what a 401 could not: the request was legitimate, but the instance already has
+    /// one live enrollment and silently swapping its secret would strand the browser holding the QR.
+    pub fn enrollment_in_progress(message: impl Into<String>) -> Self {
+        Self::new(
+            actix_web::http::StatusCode::CONFLICT,
+            "enrollment_in_progress",
+            message,
+        )
+    }
+
+    /// 429: too many failed authentication attempts inside the window, for this address or instance-wide.
+    ///
+    /// The client is told to back off rather than to re-check the credential, and the handler refuses
+    /// before looking at the code at all — that is the point of asking the limiter first.
+    pub fn rate_limited(message: impl Into<String>) -> Self {
+        Self::new(
+            actix_web::http::StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            message,
+        )
+    }
+
+    /// 401 with the `otp_replayed` code: the code is correct but its time step was already spent.
+    ///
+    /// Kept separate from a plain wrong code so the UI can say "that one has been used, wait for a new
+    /// one" instead of "wrong password", which would send a confident user back to typing it again.
+    pub fn otp_replayed(message: impl Into<String>) -> Self {
+        Self::new(
+            actix_web::http::StatusCode::UNAUTHORIZED,
+            "otp_replayed",
+            message,
+        )
+    }
 }
 
 impl fmt::Display for ApiError {
@@ -151,10 +206,7 @@ impl ResponseError for ApiError {
 }
 
 pub fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or_default()
+    now_secs()
 }
 
 /// Trusts `X-Forwarded-Proto` from a TLS-terminating proxy, else the scheme of the connection.
@@ -267,10 +319,10 @@ pub fn session_ok(req: &HttpRequest, state: &AppState) -> bool {
     settings.site_password.is_empty() || session_cookie_valid(req, state)
 }
 
-/// True only while the in-memory settings still carry no `clientId`, i.e. the install is virgin.
+/// Whether the instance is still virgin, i.e. the in-memory settings carry no `clientId`.
 ///
-/// Fails closed: if a settings write is in flight we report "configured", so setup demands a
-/// session rather than briefly reopening itself.
+/// Fails closed: if a settings write is in flight we report "configured", so setup stays closed
+/// rather than briefly reopening itself.
 fn client_id_is_empty(state: &AppState) -> bool {
     match state.settings.try_read() {
         Ok(settings) => settings.client_id.trim().is_empty(),
@@ -278,19 +330,7 @@ fn client_id_is_empty(state: &AppState) -> bool {
     }
 }
 
-/// Setup is open while the instance is unconfigured (no `clientId` yet), and beyond that only to a
-/// caller holding a valid session cookie.
-///
-/// `session_ok` cannot be reused directly here: it reports `true` for a passwordless site, which
-/// would leave setup — and therefore the Azure credentials — open forever to anonymous callers. The
-/// credential half is the right predicate once a `clientId` exists, so a configured-but-passwordless
-/// instance is still closed to *setup* until its owner sets a site password (`PUT /api/settings`,
-/// which has a wider gate on purpose — see `settings_writable`).
-fn setup_is_open(req: &HttpRequest, state: &AppState) -> bool {
-    client_id_is_empty(state) || session_cookie_valid(req, state)
-}
-
-/// The settings gate: `setup_is_open`, plus "the instance has no site password yet".
+/// The settings gate: a valid session, or "the instance has no site password yet".
 ///
 /// Rationale: a passwordless instance is open by documented design — `session_ok` already lets
 /// anyone read the whole drive — so refusing configuration writes there buys nothing and costs
@@ -300,8 +340,11 @@ fn setup_is_open(req: &HttpRequest, state: &AppState) -> bool {
 /// `site_password` is empty, so no session cookie can be minted, and an empty `sitePassword` means
 /// "keep", so the password can never be added either. A configured-but-passwordless instance (the
 /// state a pre-gate anonymous PUT left behind) would be permanently unreachable for
-/// `PUT /api/settings` *and* `POST /api/setup`. The first write that sets a password closes the door
-/// behind it, because `session_ok` then demands a session for everyone.
+/// `PUT /api/settings`. The first write that sets a password closes the door behind it, because
+/// `session_ok` then demands a session for everyone.
+///
+/// `POST /api/setup` deliberately does *not* use this gate: it is a first-run route, closed for good
+/// once an enrollment has been committed (see `setup`).
 fn settings_writable(req: &HttpRequest, state: &AppState) -> bool {
     session_ok(req, state) || client_id_is_empty(state)
 }
@@ -373,8 +416,8 @@ pub async fn config(state: web::Data<AppState>) -> Result<HttpResponse, ApiError
         site_logo: settings.site_logo.clone(),
         site_auth_required: !settings.site_password.is_empty(),
         authorized,
-        // "Needs setup" means *never configured*, which is the same predicate `setup_is_open` and
-        // `settings_writable` already use — not "no refresh token". Spec §7.2 lists four landings and
+        // "Needs setup" means *never configured*, which is the same predicate `settings_writable`
+        // already uses — not "no refresh token". Spec §7.2 lists four landings and
         // calls `/setup` the 首次 wizard, reachable 仅 `setupRequired`; §6.3:158 then describes a
         // separate 授权引导页 for `authorized: false`. Keying this on `!authorized` collapsed the two:
         // the authorize page became unreachable, a configured-but-unauthorised owner was dumped into the
@@ -394,6 +437,25 @@ pub async fn config(state: web::Data<AppState>) -> Result<HttpResponse, ApiError
     }))
 }
 
+// ---- first-run enrollment ---------------------------------------------------------------------
+//
+// `POST /api/setup` no longer configures anything. It stages a pending enrollment — the wizard's
+// settings, a fresh TOTP secret and the hash of a cookie token — and hands back a QR code. Only
+// `POST /api/setup/confirm`, holding a 6-digit code from that QR, commits the whole thing in one sled
+// batch. That ordering is the fix for the first-run exposure window: between opening the wizard and
+// binding an authenticator the instance used to be fully configured and reachable with the owner's own
+// Azure credentials, and a wizard abandoned halfway left the instance half-configured with no way back.
+
+/// The enrollment cookie: it proves the caller is the browser that was shown the QR.
+const SETUP_COOKIE: &str = "onego_setup";
+/// Its lifetime matches the pending record's: past the record's deadline the cookie can unlock
+/// nothing, so there is nothing to keep it around for.
+const SETUP_COOKIE_TTL_SECS: i64 = admin::ENROLLMENT_TTL_SECS;
+
+/// The body of `POST /api/setup`: the wizard's Azure and site fields, and *no* site password.
+///
+/// The site password is gone from the product; access is `Settings::public_access` (Task 4 exposes the
+/// switch), so setup stages `public_access = true` and an empty password unconditionally.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupBody {
@@ -408,54 +470,115 @@ pub struct SetupBody {
     #[serde(default)]
     pub site_title: String,
     #[serde(default)]
-    pub site_password: String,
-    #[serde(default)]
     pub site_logo: String,
     #[serde(default)]
     pub stream_mode: String,
 }
 
-#[post("/api/setup")]
-pub async fn setup(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-    body: web::Json<SetupBody>,
-) -> Result<HttpResponse, ApiError> {
-    let body = body.into_inner();
-    // Setup stays open only while the instance has never been configured (no stored `clientId`);
-    // once one exists the caller must hold a valid session cookie, or a passwordless instance would
-    // let anyone rewrite the Azure credentials.
-    if !setup_is_open(&req, &state) {
-        return Err(ApiError::forbidden("请先登录后再修改初始化设置"));
-    }
-    if body.client_id.trim().is_empty() {
-        return Err(ApiError::bad_request("Client ID 不能为空"));
-    }
+/// The body of `POST /api/setup/confirm`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmBody {
+    #[serde(default)]
+    pub code: String,
+}
 
-    let stream_mode = StreamMode::parse(&body.stream_mode).unwrap_or(StreamMode::Redirect);
-    // Same serialisation as `put_settings`: setup writes the whole struct, so it must not interleave
-    // with a concurrent settings write.
-    let _write_guard = state.settings_write.lock().await;
-    // Neither secret is ever echoed back, so on a re-run both wizard fields are blank. Blank means
-    // *keep* here, exactly as in `put_settings` — the two writes now share one rule. The alternative
-    // (writing verbatim) made "open the wizard, change the title, save" wipe the Azure secret and,
-    // worse, the site password, silently turning a protected instance world-readable; the UI ticks
-    // that used to stand in for this rule are gone because the write itself is no longer destructive.
-    let current = settings_snapshot(&state).await;
-    let keep_if_empty = |stored: String, submitted: String| {
+/// The only two fields an enrollment ever returns. The secret and the `otpauth://` URI stay server-side:
+/// the QR is rendered from the URI and the URI is then dropped, so there is no field a future handler
+/// can serialise by accident.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrollmentResponse {
+    qr_data_url: String,
+    expires_at: i64,
+}
+
+/// Never cache an enrollment artifact: a QR on a shared proxy or a browser's history is a code generator
+/// handed to whoever uses that machine next.
+fn no_store(mut response: HttpResponseBuilder) -> HttpResponseBuilder {
+    response.insert_header((header::CACHE_CONTROL, "no-store"));
+    response
+}
+
+fn setup_cookie(req: &HttpRequest, token: &str) -> Cookie<'static> {
+    cookie_builder(SETUP_COOKIE, token.to_string(), req, SETUP_COOKIE_TTL_SECS)
+}
+
+fn cleared_setup_cookie(req: &HttpRequest) -> Cookie<'static> {
+    cookie_builder(SETUP_COOKIE, String::new(), req, 0)
+}
+
+/// The raw enrollment token the browser holds, or `None` when there is no usable one.
+///
+/// An empty value counts as absent: a cleared cookie is still *sent* until it expires, and hashing `""`
+/// and comparing it against a record would treat "no enrollment" and "a cleared cookie" alike.
+fn setup_token(req: &HttpRequest) -> Option<String> {
+    req.cookie(SETUP_COOKIE)
+        .map(|cookie| cookie.value().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// The pending enrollment this request's cookie unlocks.
+///
+/// Three things must all hold, and each failure says something different:
+/// - a cookie whose hash matches the record (else 401: this caller is not the enrolled browser),
+/// - a record that still exists and is not expired (expired is its own code, 401 `enrollment_expired`,
+///   because the caller *was* legitimate and simply ran out of time — the recovery is to start again),
+/// - the kind this route owns (`Setup`; a migration/reset/recovery record belongs to the Task 4/5 routes
+///   and must not be confirmable through the first-run door).
+///
+/// The comparison hashes the *presented* token and compares it to the stored hash, so the token itself
+/// is never needed server-side beyond this moment.
+fn enrollment_for(
+    req: &HttpRequest,
+    state: &AppState,
+) -> Result<admin::PendingEnrollment, ApiError> {
+    let presented = setup_token(req).ok_or_else(|| ApiError::unauthorized("没有进行中的绑定"))?;
+    let record = match admin::read_pending(&state.store)
+        .map_err(internal_store("读取绑定状态失败"))?
+    {
+        admin::PendingStatus::Live(record) => *record,
+        admin::PendingStatus::Expired => {
+            return Err(ApiError::enrollment_expired("绑定已过期，请重新开始"))
+        }
+        admin::PendingStatus::Absent => return Err(ApiError::unauthorized("没有进行中的绑定")),
+    };
+    // Both sides are already fixed-width digests, so the comparison cannot leak the token's length.
+    let presented_hash = admin::hash_token(&state.secret, &presented);
+    if !constant_time_eq(&state.secret, &presented_hash, &record.token_hash) {
+        return Err(ApiError::unauthorized("绑定凭据无效"));
+    }
+    if record.kind != admin::EnrollmentKind::Setup {
+        return Err(ApiError::unauthorized("该绑定不属于初始化流程"));
+    }
+    Ok(record)
+}
+
+/// Maps a store failure onto the shared 500 envelope with a fixed prefix.
+fn internal_store(prefix: &'static str) -> impl Fn(anyhow::Error) -> ApiError {
+    move |error| ApiError::internal(format!("{prefix}：{error}"))
+}
+
+/// The settings a setup start stages, without writing them anywhere.
+///
+/// The "blank means keep" rule for the client secret is unchanged from the old single-phase setup: the
+/// wizard renders both secret fields blank because neither is ever echoed back, so a re-run must not
+/// wipe a stored credential. On a virgin install there is nothing to keep, which is the common case.
+fn staged_settings(body: SetupBody, current: &Settings) -> Settings {
+    let keep_if_empty = |stored: &str, submitted: String| {
         if submitted.is_empty() {
-            stored
+            stored.to_string()
         } else {
             submitted
         }
     };
-    let settings = Settings {
+    Settings {
         site_title: body.site_title,
-        site_password: keep_if_empty(current.site_password.clone(), body.site_password),
-        // Setup does not own the access flag; leave whatever the instance already had (on a fresh
-        // install that is the default, public). Task 3 moves this write behind TOTP enrollment.
-        public_access: current.public_access,
-        stream_mode,
+        // Setup no longer owns a password: the site is public until the admin says otherwise, and the
+        // legacy key is deleted by the commit.
+        site_password: String::new(),
+        public_access: true,
+        stream_mode: StreamMode::parse(&body.stream_mode).unwrap_or(StreamMode::Redirect),
         site_logo: body.site_logo,
         tenant: if body.tenant.is_empty() {
             DEFAULT_TENANT.to_string()
@@ -463,27 +586,235 @@ pub async fn setup(
             body.tenant
         },
         client_id: body.client_id,
-        client_secret: keep_if_empty(current.client_secret.clone(), body.client_secret),
+        client_secret: keep_if_empty(&current.client_secret, body.client_secret),
         redirect_uri: body.redirect_uri,
+    }
+}
+
+/// `POST /api/setup`: stage an enrollment and return its QR. **Nothing is committed here.**
+///
+/// Open only while the instance has never been configured (no stored `clientId`). Unlike the old gate,
+/// a session cookie no longer opens it: after the first successful enrollment the wizard is closed,
+/// full stop, which is what keeps a configured instance's Azure credentials unwritable from outside.
+#[post("/api/setup")]
+pub async fn setup(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<SetupBody>,
+) -> Result<HttpResponse, ApiError> {
+    if !client_id_is_empty(&state) {
+        return Err(ApiError::forbidden("实例已初始化，无法重新绑定"));
+    }
+    let body = body.into_inner();
+    if body.client_id.trim().is_empty() {
+        return Err(ApiError::bad_request("Client ID 不能为空"));
+    }
+    // Validated before anything is staged, so a rejected body leaves the store untouched — the same
+    // rule `put_settings` applies.
+    if !body.redirect_uri.is_empty() {
+        validate_redirect_uri(&body.redirect_uri)?;
+    }
+
+    // Serialised with the settings writes so a start and a commit cannot interleave.
+    let _write_guard = state.settings_write.lock().await;
+    // An expired record is dropped first: it cannot be confirmed, so it must not hold the slot.
+    admin::clear_expired_pending(&state.store).map_err(internal_store("读取绑定状态失败"))?;
+    if admin::load_pending(&state.store)
+        .map_err(internal_store("读取绑定状态失败"))?
+        .is_some()
+    {
+        // One enrollment at a time. Replacing it would strand the first browser in front of a QR whose
+        // secret no longer exists, so the newcomer is told to wait (or the first browser cancels).
+        return Err(ApiError::enrollment_in_progress(
+            "已有进行中的绑定，请先完成或取消",
+        ));
+    }
+
+    let current = settings_snapshot(&state).await;
+    let settings = staged_settings(body, &current);
+    let secret = admin::new_secret();
+    let token = admin::random_token();
+    // The version is read now, not at commit time: it is the version a human was shown a QR against,
+    // and a corrupt counter must fail the start rather than mint a doomed enrollment.
+    let session_version = session_version(&state)?;
+    let expires_at = unix_now().saturating_add(SETUP_COOKIE_TTL_SECS);
+    let record = admin::PendingEnrollment {
+        kind: admin::EnrollmentKind::Setup,
+        secret: secret.clone(),
+        token_hash: admin::hash_token(&state.secret, &token),
+        expires_at,
+        session_version,
+        settings: Some(settings),
     };
-    // The session cookie is minted *before* the write: a corrupt session version must fail the
-    // request outright, and it must not leave the settings applied with a 500 on top.
-    let session = if settings.site_password.is_empty() {
-        None
-    } else {
-        Some(session_cookie(&state, &req)?)
+    admin::store_pending(&state.store, &record).map_err(internal_store("保存绑定状态失败"))?;
+
+    let qr_data_url =
+        admin::qr_data_url(&secret).map_err(|_| ApiError::internal("生成二维码失败"))?;
+    Ok(no_store(HttpResponse::Ok())
+        .cookie(setup_cookie(&req, &token))
+        .json(EnrollmentResponse {
+            qr_data_url,
+            expires_at,
+        }))
+}
+
+/// `GET /api/setup/qr`: re-read the QR of the enrollment this browser started.
+///
+/// Exists because the wizard's only other copy of the code is on screen: a page refresh, or a second
+/// tab, would otherwise leave the user with an enrollment they cannot complete and no way to see it.
+#[get("/api/setup/qr")]
+pub async fn setup_qr(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, ApiError> {
+    let record = enrollment_for(&req, &state)?;
+    let qr_data_url =
+        admin::qr_data_url(&record.secret).map_err(|_| ApiError::internal("生成二维码失败"))?;
+    Ok(no_store(HttpResponse::Ok()).json(EnrollmentResponse {
+        qr_data_url,
+        expires_at: record.expires_at,
+    }))
+}
+
+/// `POST /api/setup/confirm`: check the code, then commit everything at once.
+///
+/// The commit is a single sled batch — settings, TOTP secret, session version, spent step, and the
+/// removal of the pending record and the legacy site password — followed by a flush. Either every key
+/// is on disk or none is, so there is no window in which the instance is configured but unenrolled, or
+/// enrolled but still holding a pending record. The session cookie is minted only after the batch is
+/// durable, at the version the batch just wrote.
+#[post("/api/setup/confirm")]
+pub async fn setup_confirm(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<ConfirmBody>,
+) -> Result<HttpResponse, ApiError> {
+    // The directly-connected address, never `X-Forwarded-For`: a header the caller writes cannot be the
+    // identity a brute-force budget is measured against.
+    let scope = peer_scope(&req);
+    let now = unix_now();
+    if !state.auth_rate_limiter.allow_attempt(&scope, now) {
+        return Err(ApiError::rate_limited("尝试次数过多，请稍后再试"));
+    }
+    let record = enrollment_for(&req, &state)?;
+    let settings = record
+        .settings
+        .clone()
+        .ok_or_else(|| ApiError::internal("绑定记录缺少待写入的设置"))?;
+
+    // From here the whole check-and-commit is serialised with every other settings write. Two confirms
+    // that raced each other would both read the same `last_totp_step`, both accept the same code, and
+    // both commit — spending one code twice, which is exactly what the persisted step exists to prevent.
+    // The lock is held across the batch so the step that decides acceptance is the step on disk.
+    let write_guard = state.settings_write.lock().await;
+    let last_step = state
+        .store
+        .last_totp_step()
+        .map_err(internal_store("读取动态码状态失败"))?;
+    let step = match admin::verify_code(&record.secret, &body.code, now, last_step) {
+        Ok(step) => step,
+        // Both refusals count as a failed attempt, on the address *and* against the instance-wide
+        // budget, so a caller spread across many addresses cannot out-type the shared limit.
+        Err(admin::AdminError::ReplayedCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::otp_replayed("该动态码已使用，请稍后再试"));
+        }
+        Err(admin::AdminError::InvalidCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::unauthorized("动态码错误"));
+        }
+        // The staged secret is one we generated, so this is a server fault, not the caller's.
+        Err(admin::AdminError::InvalidSecret) | Err(admin::AdminError::QrEncoding) => {
+            return Err(ApiError::internal("绑定状态无效"))
+        }
     };
-    settings
-        .save(&state.store)
-        .map_err(|error| ApiError::internal(format!("保存设置失败：{error}")))?;
+
+    // One batch, one atomic write: settings + admin material in, pending record and legacy password out.
+    let mut batch = sled::Batch::default();
+    settings.write_batch(&mut batch);
+    batch.insert(ADMIN_TOTP_SECRET_KEY.as_bytes(), record.secret.as_bytes());
+    batch.insert(
+        ADMIN_SESSION_VERSION_KEY.as_bytes(),
+        record.session_version.to_string().as_bytes(),
+    );
+    batch.insert(
+        ADMIN_LAST_TOTP_STEP_KEY.as_bytes(),
+        step.to_string().as_bytes(),
+    );
+    batch.remove(admin::PENDING_ENROLLMENT_KEY.as_bytes());
+    // Ordered after `write_batch`, which inserts an empty `meta:site_password`: a sled batch keeps one
+    // operation per key, so the remove wins and the legacy key is *gone* rather than present-but-empty.
+    // Gone matters because `Settings::load` migrates a missing key differently from an empty value, and
+    // Task 5's migration flow keys off "a legacy password exists".
+    batch.remove(SITE_PASSWORD_KEY.as_bytes());
+    state
+        .store
+        .apply_batch(&batch)
+        .map_err(internal_store("提交初始化设置失败"))?;
+    // Durable before it is acknowledged: a commit reported as done must survive a crash, or the browser
+    // moves on holding a session for an instance that is still unconfigured.
+    state
+        .store
+        .flush()
+        .map_err(internal_store("提交初始化设置失败"))?;
+
+    // Only now does the process agree with the disk, and the write lock is released with it: the
+    // published settings and the committed batch belong to the same writer.
     *state.settings.write().await = settings.clone();
     state.tokens.update_settings(&settings);
+    drop(write_guard);
+    // A correct code is a successful authentication for this address, so its failures stop counting.
+    state.auth_rate_limiter.record_success(&scope);
+    state.auth_rate_limiter.record_success(GLOBAL_SCOPE);
 
-    let mut response = HttpResponse::Ok();
-    if let Some(cookie) = session {
-        response.cookie(cookie);
+    let session = sign_session(
+        &state.secret,
+        now.saturating_add(COOKIE_TTL_SECS),
+        record.session_version,
+    );
+    Ok(no_store(HttpResponse::Ok())
+        .cookie(cookie_builder(
+            SESSION_COOKIE,
+            session,
+            &req,
+            COOKIE_TTL_SECS,
+        ))
+        .cookie(cleared_setup_cookie(&req))
+        .json(json!({ "ok": true })))
+}
+
+/// `DELETE /api/setup`: cancel the enrollment this browser started and start over.
+///
+/// This is the only escape for a user who lost their cookie *and* their QR — and the only way a
+/// legitimate owner can replace a live enrollment, which is why `409` is not a dead end.
+#[delete("/api/setup")]
+pub async fn setup_cancel(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, ApiError> {
+    let _record = enrollment_for(&req, &state)?;
+    admin::delete_pending(&state.store).map_err(internal_store("清除绑定状态失败"))?;
+    Ok(no_store(HttpResponse::Ok())
+        .cookie(cleared_setup_cookie(&req))
+        .json(json!({ "ok": true })))
+}
+
+/// The rate-limit scope for a request: its directly-connected peer address, or a marker when the
+/// transport does not report one (tests, unix sockets).
+///
+/// The fallback is deliberately a *single* shared bucket rather than "no limit": an environment where
+/// `peer_addr` is unavailable must not become an unlimited path through the limiter.
+fn peer_scope(req: &HttpRequest) -> String {
+    match req.peer_addr() {
+        Some(addr) => addr.ip().to_string(),
+        None => "peer-unknown".to_string(),
     }
-    Ok(response.json(json!({ "ok": true })))
+}
+
+/// Records one failed authentication against both the caller's address and the instance-wide budget.
+fn record_failure(state: &AppState, scope: &str, now: i64) {
+    state.auth_rate_limiter.record_failure(scope, now);
+    state.auth_rate_limiter.record_failure(GLOBAL_SCOPE, now);
 }
 
 #[derive(Debug, Deserialize)]
@@ -674,7 +1005,9 @@ pub async fn get_settings(
         return Err(ApiError::unauthorized("请先登录"));
     }
     let settings = settings_snapshot(&state).await;
-    Ok(HttpResponse::Ok().json(SettingsView::new(&settings)))
+    // A settings response names the tenant, client id and callback address, so it must not sit in a
+    // shared proxy's cache next to the owner's browser (spec §5.3).
+    Ok(no_store(HttpResponse::Ok()).json(SettingsView::new(&settings)))
 }
 
 /// An explicit callback address must be something Microsoft can actually send an authorization code
@@ -834,7 +1167,7 @@ pub async fn put_settings(
     *state.settings.write().await = settings.clone();
     state.tokens.update_settings(&settings);
 
-    Ok(HttpResponse::Ok().json(SettingsView::new(&settings)))
+    Ok(no_store(HttpResponse::Ok()).json(SettingsView::new(&settings)))
 }
 
 /// A `.password` file longer than this is treated as an upstream failure, not as a password.

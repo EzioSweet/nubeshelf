@@ -15,11 +15,13 @@ const SESSION_SECRET_LEN: usize = 32;
 /// Whether anonymous visitors may read the drive. Stored as the literal `true` / `false`.
 const PUBLIC_ACCESS_KEY: &str = "meta:public_access";
 /// Monotonic admin session version; bumping it invalidates every cookie minted before the bump.
-const ADMIN_SESSION_VERSION_KEY: &str = "meta:admin_session_version";
+pub(crate) const ADMIN_SESSION_VERSION_KEY: &str = "meta:admin_session_version";
 /// Base32 TOTP secret of the single admin; absent until enrollment completes.
-const ADMIN_TOTP_SECRET_KEY: &str = "meta:admin_totp_secret";
+pub(crate) const ADMIN_TOTP_SECRET_KEY: &str = "meta:admin_totp_secret";
 /// The newest TOTP time step accepted, so a code cannot be replayed.
-const ADMIN_LAST_TOTP_STEP_KEY: &str = "meta:admin_last_totp_step";
+pub(crate) const ADMIN_LAST_TOTP_STEP_KEY: &str = "meta:admin_last_totp_step";
+/// The legacy site password, removed by the enrollment commit.
+pub(crate) const SITE_PASSWORD_KEY: &str = "meta:site_password";
 
 const PROGRESS_PREFIX: &str = "progress:";
 const FAVORITE_PREFIX: &str = "fav:";
@@ -32,6 +34,14 @@ pub(crate) fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// Seconds since the epoch, for the deadlines compared against cookie `exp` values and TOTP steps.
+pub(crate) fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
         .unwrap_or_default()
 }
 
@@ -268,6 +278,15 @@ impl Store {
 
     pub fn del(&self, key: &str) -> Result<()> {
         self.db.remove(key)?;
+        Ok(())
+    }
+
+    /// Durably flushes the log, so a commit the caller has already reported as done survives a crash.
+    ///
+    /// `apply_batch` alone is not enough: sled may answer from its own buffer and lose the batch on an
+    /// unclean exit, which for the enrollment commit would mean "confirmed" with nothing configured.
+    pub fn flush(&self) -> Result<()> {
+        self.db.flush()?;
         Ok(())
     }
 

@@ -1002,10 +1002,15 @@ async fn an_anonymous_put_can_close_a_configured_passwordless_instance() {
     assert_eq!(f.get_settings(Some(&session)).await.status, StatusCode::OK);
 }
 
-/// `/api/setup` keeps the narrower predicate: a password-protected instance stays closed to an
-/// anonymous caller, even when the body would be a legitimate reconfiguration.
+/// `/api/setup` is a first-run route: once a `clientId` exists it is closed, and no credential opens
+/// it again. Reconfiguration goes through `PUT /api/settings`.
+///
+/// Before enrollment, a session cookie reopened the wizard on a configured instance. That door is shut
+/// on purpose: the wizard's fields are the Azure credentials, and "configured" is now established by a
+/// confirmed TOTP enrollment rather than by a form submission, so a re-submission could only be an
+/// attempt to take the instance over.
 #[actix_web::test]
-async fn setup_stays_forbidden_without_a_session_on_a_password_protected_instance() {
+async fn setup_stays_closed_on_a_configured_instance_even_with_a_session() {
     let f = Fixture::new().await;
     f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
     let before = f.stored_settings();
@@ -1017,7 +1022,6 @@ async fn setup_stays_forbidden_without_a_session_on_a_password_protected_instanc
                 "tenant": TENANT,
                 "clientId": "attacker-client-id",
                 "clientSecret": "attacker-secret",
-                "sitePassword": "attacker-pw",
             }),
         )
         .await;
@@ -1025,8 +1029,7 @@ async fn setup_stays_forbidden_without_a_session_on_a_password_protected_instanc
     assert_eq!(anonymous.error_code(), "unauthorized");
     assert_eq!(f.stored_settings(), before);
 
-    // With a session the same body is accepted, and the setup route can still mint one after it
-    // stores a password.
+    // A valid session no longer helps: the route is closed, not merely gated.
     let session = f.session();
     let res = f
         .setup(
@@ -1035,12 +1038,11 @@ async fn setup_stays_forbidden_without_a_session_on_a_password_protected_instanc
                 "tenant": TENANT,
                 "clientId": "client-id-456",
                 "clientSecret": "client-secret-789",
-                "sitePassword": SITE_PASSWORD,
             }),
         )
         .await;
-    assert_eq!(res.status, StatusCode::OK);
-    assert_eq!(f.stored_settings().client_id, "client-id-456");
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(f.stored_settings().client_id, CLIENT_ID);
 }
 
 #[actix_web::test]

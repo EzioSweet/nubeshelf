@@ -10,12 +10,16 @@ use actix_web::web::ServiceConfig;
 use crate::web::api::{
     add_favorite, add_recent, auth_callback, auth_start, config, get_settings, list,
     list_favorites, list_recent, login, logout, me, preview_file, put_progress, put_settings,
-    raw_text, remove_favorite, setup, stream_file, thumb_url, unlock,
+    raw_text, remove_favorite, setup, setup_cancel, setup_confirm, setup_qr, stream_file,
+    thumb_url, unlock,
 };
 
 pub fn configure_routes(cfg: &mut ServiceConfig) {
     cfg.service(config)
         .service(setup)
+        .service(setup_qr)
+        .service(setup_confirm)
+        .service(setup_cancel)
         .service(login)
         .service(logout)
         .service(me)

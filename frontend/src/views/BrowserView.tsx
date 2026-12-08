@@ -23,6 +23,21 @@ const SORT_OPTIONS: Array<{ value: SortBy; label: string }> = [
 ];
 
 /**
+ * The props the shell hands this view: the router's own section props, plus the one fact every private
+ * write in the app branches on.
+ */
+export interface BrowserViewProps extends RouteSectionProps {
+  /**
+   * Whether this browser holds an admin session (`/api/me.adminAuthenticated`).
+   *
+   * The listing itself only needs `canRead`, which `publicAccess` already covers — but the preview
+   * overlay's heart, 最近访问 write and progress reports are all admin-only (spec §5.4), so the view is
+   * where that flag enters the browser half of the app.
+   */
+  adminAuthenticated: boolean;
+}
+
+/**
  * 文件浏览器 — the catch-all `/*path`, where the URL path *is* the drive path.
  *
  * The whole view is driven by one reactive read: the router's splat param. An effect on it calls
@@ -39,7 +54,7 @@ const SORT_OPTIONS: Array<{ value: SortBy; label: string }> = [
  * before any effect of ours could run. Anything that navigates in app must encode with `encodeApiPath`
  * (see `open` below), which is the other half of the same guarantee.
  */
-export function BrowserView(props: RouteSectionProps): JSX.Element {
+export function BrowserView(props: BrowserViewProps): JSX.Element {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const store = createBrowserStore();
@@ -143,12 +158,12 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
   /**
    * The path to show, or `null` when nothing is on screen.
    *
-   * Three listing states guarantee the file cannot be read, and in each the query is left alone so the
+   * Four listing states guarantee the file cannot be read, and in each the query is left alone so the
    * preview comes back on its own once the state clears:
    *
    * - a locked directory: `/api/stream` refuses it too, and the lock modal is the thing to answer;
-   * - a dead site session or a dead drive authorization: every endpoint refuses, and the body behind the
-   *   overlay is the only way out (前往登录 / 重新授权).
+   * - a dead site session, a dead drive authorization, or a missing one: every endpoint refuses, and the
+   *   body behind the overlay is the only way out (管理员登录 / 重新授权).
    *
    * A *generic* listing failure is not on the list: a folder whose listing timed out can still hold a
    * perfectly readable file, and each viewer reports its own failure honestly.
@@ -159,7 +174,7 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
     if (path === null || state.lockedAt !== null) {
       return null;
     }
-    if (state.failure === "login" || state.failure === "reauthorize") {
+    if (state.failure === "login" || state.failure === "reauthorize" || state.failure === "unconfigured") {
       return null;
     }
     return path;
@@ -248,6 +263,28 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
           <button class={styles.action} type="button" onClick={() => (location.href = AUTH_START_PATH)}>
             重新授权
           </button>
+        </div>
+      );
+    }
+    if (state.failure === "unconfigured") {
+      /*
+       * The instance is configured but no OneDrive token exists — `graph_error`'s `NotConfigured` arm, or a
+       * Graph refusal. Spec §6.1 rule 4 asks for 只读说明/浏览器空态 for a public visitor here, and the
+       * landing matrix sends them to this page rather than to `/authorize` (step 4 only sends an *admin*
+       * there), so this arm is the whole of what a stranger sees of an unauthorised instance.
+       *
+       * No 重试: nothing a visitor can do grants an OAuth token, and a retry button that always fails is
+       * worse than naming the one person who can fix it.
+       */
+      return (
+        <div class={styles.state}>
+          <p class={styles.stateTitle}>{state.error || "OneDrive 尚未授权"}</p>
+          <p class={styles.stateBody}>
+            管理员还没有连接 OneDrive，所以暂时没有文件可以浏览。连接需要管理员本人用微软账号授权。
+          </p>
+          <A class={styles.action} href="/admin">
+            管理员登录
+          </A>
         </div>
       );
     }
@@ -364,6 +401,7 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
             path={path}
             dir={store.state.path}
             items={store.state.items}
+            adminAuthenticated={props.adminAuthenticated}
             onNavigate={showPreview}
             onClose={closePreview}
           />

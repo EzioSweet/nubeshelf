@@ -33,6 +33,14 @@ export interface VideoPlayerProps {
   itemId?: string;
   /** The position saved for this item, from the listing; `null` starts from the beginning. */
   progress?: Progress | null;
+  /**
+   * Whether this browser holds an admin session — `PUT /api/progress` requires one (spec §5.4).
+   *
+   * Every report is skipped without it rather than sent and refused: the write is a background save on a
+   * media pipeline, so a 401 costs a console warning every ten seconds of watching and saves nothing, while
+   * a public visitor has no position the server would ever have stored for them anyway.
+   */
+  adminAuthenticated: boolean;
 }
 
 /**
@@ -83,13 +91,25 @@ export interface VideoPlayerProps {
 export function VideoPlayer(props: VideoPlayerProps): JSX.Element {
   return (
     <Show when={props.path} keyed>
-      {(path) => <PlayerInstance path={path} itemId={props.itemId ?? ""} progress={props.progress ?? null} />}
+      {(path) => (
+        <PlayerInstance
+          path={path}
+          itemId={props.itemId ?? ""}
+          progress={props.progress ?? null}
+          adminAuthenticated={props.adminAuthenticated}
+        />
+      )}
     </Show>
   );
 }
 
 /** One xgplayer instance, tied to exactly one file. Unmounting it is what destroys the player. */
-function PlayerInstance(props: { path: string; itemId: string; progress: Progress | null }): JSX.Element {
+function PlayerInstance(props: {
+  path: string;
+  itemId: string;
+  progress: Progress | null;
+  adminAuthenticated: boolean;
+}): JSX.Element {
   const [failed, setFailed] = createSignal(false);
   let host: HTMLDivElement | undefined;
   let player: InstanceType<typeof Player> | undefined;
@@ -177,6 +197,12 @@ function PlayerInstance(props: { path: string; itemId: string; progress: Progres
    * signal" instead of the position it means to save.
    */
   function report(force: boolean, seeked: boolean = false): void {
+    // A public visitor's report would be answered 401 — the write is admin-only (spec §5.4) — and this runs
+    // on every `timeupdate`, so sending it would log a warning every ten seconds of watching and save
+    // nothing. Skipped before the clocks are read: there is no position to lose.
+    if (!props.adminAuthenticated) {
+      return;
+    }
     const at = positionMs();
     if (props.itemId === "" || at === null) {
       return;
@@ -199,6 +225,10 @@ function PlayerInstance(props: { path: string; itemId: string; progress: Progres
    * to store a fake completion for a stream whose length we never learned.
    */
   function reportFinished(): void {
+    // The completion report is the same admin-only write, and the same 401 for anyone else.
+    if (!props.adminAuthenticated) {
+      return;
+    }
     if (props.itemId === "") {
       return;
     }

@@ -104,6 +104,21 @@ describe("describeFailure", () => {
     expect(describeFailure(new TypeError("boom")).kind).toBe("generic");
     expect(describeFailure("nope").message).not.toBe("");
   });
+
+  it("sends a missing OneDrive authorization to the administrator, not to a retry", () => {
+    // 502 `upstream` with a real status is `graph_error`'s own arm for "no token stored" or "Graph said
+    // no" (api.rs `GraphError::NotConfigured` / `Upstream`). No visitor gesture can grant an OAuth token
+    // — only the admin can — so this state is not retryable, and 可以重试 was advice that cannot work.
+    const failure = describeFailure(new ApiError("upstream", "OneDrive 尚未授权", 502));
+    expect(failure.kind).toBe("unconfigured");
+    expect(failure.message).toBe("OneDrive 尚未授权");
+  });
+
+  it("keeps a transport failure retryable, though it shares the upstream code", () => {
+    // `send` in api/client.ts raises `upstream` with status 0 when the request never reached a server.
+    // That one *is* worth a retry, so the status is what tells the two apart.
+    expect(describeFailure(new ApiError("upstream", "网络请求失败：Failed to fetch", 0)).kind).toBe("generic");
+  });
 });
 
 describe("failureState", () => {

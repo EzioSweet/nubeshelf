@@ -10,6 +10,7 @@ import {
   recoverAdmin,
 } from "../api/admin";
 import { EnrollmentForm } from "../components/EnrollmentForm";
+import { isSixDigits, normalizeCode } from "../lib/totpCode";
 import type { Config, Enrollment } from "../types";
 import styles from "./AdminView.module.scss";
 
@@ -121,8 +122,10 @@ export function AdminLogin(props: AdminLoginProps): JSX.Element {
 
   async function login(event: Event): Promise<void> {
     event.preventDefault();
-    // Six digits, checked here so a five-digit typo does not spend one of five allowed attempts.
-    if (!/^[0-9]{6}$/.test(code())) {
+    // Six digits, checked here so a five-digit typo does not spend one of five allowed attempts. The rule
+    // is `lib/totpCode`'s, not a copy of it: `normalizeCode` already converted the full-width digits a
+    // Chinese IME produces (`１２３４５６`), and this is the same predicate the wizard's form gates on.
+    if (!isSixDigits(code())) {
       setError("请输入 6 位动态码。");
       return;
     }
@@ -316,7 +319,7 @@ export function AdminLogin(props: AdminLoginProps): JSX.Element {
               class={styles.input}
               type="text"
               value={code()}
-              onInput={(event) => setCode(event.currentTarget.value.replace(/[^0-9]/g, "").slice(0, 6))}
+              onInput={(event) => setCode(normalizeCode(event.currentTarget.value))}
               inputmode="numeric"
               pattern="[0-9]{6}"
               maxLength={6}

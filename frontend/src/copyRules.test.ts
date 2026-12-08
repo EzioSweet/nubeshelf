@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
@@ -28,17 +28,50 @@ function read(url: URL): string {
     .replace(/^\s*\/\/.*$/gm, "");
 }
 
+/**
+ * Every `.tsx` file in `views/`, read off the directory rather than listed by hand.
+ *
+ * The list used to be six names written out, and the header above claimed the scope was `views/**`. Those
+ * two disagree the moment a view is added: Task 8 rewrites `SettingsPanel.tsx` as `views/AdminSettings.tsx`,
+ * the direct successor of the one component that still contained 站点口令 four times, and a hand-written
+ * list would have reported green while the settings form sat outside the contract. Reading the directory
+ * makes every future view in scope by construction, which is the only version of this assertion that
+ * cannot rot.
+ */
+function viewSources(): string[] {
+  return readdirSync(new URL("views/", root))
+    .filter((name) => name.endsWith(".tsx"))
+    .sort()
+    .map((name) => `views/${name}`);
+}
+
 /** Every view, plus the app shell — the sources that render copy to a visitor. */
-const UI_SOURCES: ReadonlyArray<{ name: string; body: string }> = [
-  "App.tsx",
-  "views/AdminView.tsx",
-  "views/AdminLogin.tsx",
-  "views/AuthorizeView.tsx",
-  "views/BrowserView.tsx",
-  "views/SetupView.tsx",
-].map((name) => ({ name, body: read(new URL(name, root)) }));
+const UI_SOURCES: ReadonlyArray<{ name: string; body: string }> = [...viewSources(), "App.tsx"].map((name) => ({
+  name,
+  body: read(new URL(name, root)),
+}));
 
 describe("the site password is gone from the UI", () => {
+  it("scans every view the directory holds, not a list written out by hand", () => {
+    // The scope assertion itself. If the scan ever goes back to a literal, or stops reading `views/`, this
+    // is the test that says so — and the forbidden-string assertions below would otherwise be checking a
+    // subset of the UI while claiming to check all of it.
+    const views = readdirSync(new URL("views/", root))
+      .filter((name) => name.endsWith(".tsx"))
+      .sort()
+      .map((name) => `views/${name}`);
+    expect(viewSources()).toEqual(views);
+    // Today's listing, spelled out so a view appearing or disappearing is a visible edit here too.
+    expect(views).toEqual([
+      "views/AdminLogin.tsx",
+      "views/AdminView.tsx",
+      "views/AuthorizeView.tsx",
+      "views/BrowserView.tsx",
+      "views/SetupView.tsx",
+    ]);
+    expect(UI_SOURCES.map(({ name }) => name)).toContain("App.tsx");
+  });
+
   it("no UI source mentions siteAuthRequired", () => {
     // The field does not exist on `Config` any more (spec §5.4). A branch on it would read `undefined`,
     // so a control would be permanently hidden or permanently shown — a bug with no error message.

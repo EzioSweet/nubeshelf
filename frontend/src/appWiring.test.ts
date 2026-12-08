@@ -3,6 +3,8 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { isSixDigits, normalizeCode } from "./lib/totpCode";
+
 /**
  * The shell's wiring, pinned at the source level — the same technique as `index.test.ts`,
  * `copyRules.test.ts` and `styles/layers.test.ts`, because this suite has no DOM.
@@ -32,6 +34,32 @@ const audioBar = read(new URL("./components/viewer/AudioBar.tsx", import.meta.ur
 const card = read(new URL("./components/FileCard.tsx", import.meta.url));
 const list = read(new URL("./components/FileList.tsx", import.meta.url));
 const previewApi = read(new URL("./api/preview.ts", import.meta.url));
+const videoPlayer = read(new URL("./components/viewer/VideoPlayer.tsx", import.meta.url));
+
+/**
+ * The code from the last `opener` before the last `call` up to the end of that call.
+ *
+ * A "the guard is in this effect" assertion cannot be a plain regex over the whole file: the same guard
+ * appears in several of them, and a file-wide match would stay green after the one under test lost its
+ * own. Slicing from the enclosing opener is what makes each assertion about one block. `lastIndexOf` for
+ * both halves, because the name also appears in the import list at the top of the file.
+ */
+function blockAround(source: string, opener: string, call: string): string {
+  const at = source.lastIndexOf(call);
+  expect(at, `${call} must be called`).toBeGreaterThanOrEqual(0);
+  const start = source.lastIndexOf(opener, at);
+  expect(start, `${opener} must open ${call}`).toBeGreaterThanOrEqual(0);
+  return source.slice(start, at + call.length);
+}
+
+/** The `if` arm that follows `branch` in a view's `body()`, up to the next arm. */
+function armAfter(source: string, branch: string, next: string): string {
+  const start = source.indexOf(branch);
+  expect(start, `${branch} must exist`).toBeGreaterThanOrEqual(0);
+  const end = source.indexOf(next, start + branch.length);
+  expect(end, `${next} must follow ${branch}`).toBeGreaterThan(start);
+  return source.slice(start, end);
+}
 
 describe("the admin surface is routed and reachable", () => {
   /**
@@ -144,6 +172,134 @@ describe("the browser's 401 explains the switch instead of asking for a password
     expect(browser).not.toContain('href="/login"');
     // 口令 still appears for a *locked directory*, which is a password the product keeps.
     expect(browser).toContain("此目录已加锁");
+  });
+});
+
+describe("an unauthorised instance sends a public visitor to the admin, not to a retry", () => {
+  /**
+   * Spec §6.1 rule 4: 未授权时管理员 → `/authorize`；公开访客 → 只读说明/浏览器空态. The landing matrix
+   * sends a public visitor to the *browser* on an unauthorised instance, so `AuthorizeView`'s
+   * 管理员尚未连接 OneDrive paragraph is only reachable by typing `/authorize`. What they actually see is
+   * the browser's failure arm — and the generic one offered 可以重试, advice that cannot restore a missing
+   * OAuth token. `upstream` with a real status is `graph_error`'s own arm for "no OneDrive authorization
+   * has been stored yet" (`GraphError::NotConfigured`), so `describeFailure` gives it its own kind and this
+   * arm is the one that has to name the administrator.
+   */
+  it("names the missing OneDrive authorization rather than a retryable failure", () => {
+    expect(browser).toMatch(/state\.failure === "unconfigured"/);
+    expect(browser).toMatch(/<A[^>]*href="\/admin"/);
+  });
+
+  it("tells the visitor a retry cannot fix it", () => {
+    // The whole point of the branch: 重试 is the wrong advice for a token that no browser gesture grants.
+    const arm = armAfter(browser, 'if (state.failure === "unconfigured")', 'if (state.failure === "generic")');
+    expect(arm).not.toContain("可以重试");
+    expect(arm).not.toContain("重试");
+    expect(arm).toContain("管理员");
+  });
+
+  it("keeps 重试 for the failures a retry really can fix", () => {
+    // The other direction of the same rule: a timeout or a 502 from Graph is worth a retry, and removing
+    // the button from every failure would be an over-correction.
+    const arm = armAfter(browser, 'if (state.failure === "generic")', "此目录已加锁");
+    expect(arm).toContain("可以重试");
+    expect(arm).toContain("重试");
+  });
+
+  it("does not overlay a preview on a page that has no token to stream from", () => {
+    // `previewToShow` refuses to paint an overlay while the body is explaining a gate state; a missing
+    // OneDrive authorization is one of them, or the overlay would cover the only copy that says so.
+    const guard = armAfter(browser, "const previewToShow = createMemo", "return path;");
+    expect(guard).toContain('state.failure === "unconfigured"');
+  });
+});
+
+describe("the private writes are the admin's, even inside a preview", () => {
+  /**
+   * Spec §5.4: `/api/favorites`, `/api/recent` and `PUT /api/progress` all require an admin session, and
+   * a public instance is browsable by anyone. The navbar already hides the two list entries from a
+   * public visitor; the preview is the other half of the same rule, and the one that regressed when the
+   * backend made those writes admin-only. Without these guards a stranger gets:
+   *
+   * - a heart that says 收藏状态读取中 forever, because `ensureLoaded` can never fill the list and
+   *   `FavoriteButton` refuses to guess — a control claiming to be loading that can never load;
+   * - one 401 per preview (`POST /api/recent`) and one every ten seconds of playback
+   *   (`PUT /api/progress`), each with a `console.warn` attached.
+   */
+  it("hands the overlay the admin flag from the browser view", () => {
+    expect(browser).toMatch(/<ViewerOverlay[\s\S]{0,300}?adminAuthenticated=\{props\.adminAuthenticated\}/);
+  });
+
+  it("renders the heart only for the admin", () => {
+    // `<Show when={props.adminAuthenticated}>` around the button rather than a disabled one: a control a
+    // visitor can never use is the same class of lie as the permanently-loading glyph.
+    expect(overlay).toMatch(
+      /<Show when=\{props\.adminAuthenticated\}>[\s\S]{0,200}?<FavoriteButton snapshot=\{favoriteTarget\(\)\} \/>/,
+    );
+  });
+
+  it("does not fetch the favourites list for a public visitor", () => {
+    expect(blockAround(overlay, "createEffect(", "favorites.ensureLoaded")).toMatch(/if \(!props\.adminAuthenticated\) \{\s*return;\s*\}/);
+  });
+
+  it("does not record the visit for a public visitor", () => {
+    expect(blockAround(overlay, "createEffect(", "touchRecent")).toMatch(/if \(!props\.adminAuthenticated\) \{\s*return;\s*\}/);
+  });
+
+  it("forwards the flag to both players", () => {
+    expect(overlay).toMatch(/<DeferredVideoPlayer[\s\S]{0,400}?adminAuthenticated=\{props\.adminAuthenticated\}/);
+    expect(overlay).toMatch(/<AudioBar[\s\S]{0,400}?adminAuthenticated=\{props\.adminAuthenticated\}/);
+  });
+
+  it("never reports playback progress the server would refuse", () => {
+    // Every ten-second tick, every pause and every teardown goes through these two functions, so the
+    // guard has to be in both of them rather than at one call site.
+    for (const [name, player] of [
+      ["VideoPlayer", videoPlayer],
+      ["AudioBar", audioBar],
+    ] as const) {
+      const tick = player.slice(player.indexOf("function report("), player.indexOf("function reportFinished("));
+      const finished = player.slice(player.indexOf("function reportFinished("));
+      expect(tick, `${name}'s report must skip a non-admin`).toMatch(
+        /if \(!props\.adminAuthenticated\) \{\s*return;\s*\}/,
+      );
+      expect(finished, `${name}'s completion report must skip a non-admin`).toMatch(
+        /if \(!props\.adminAuthenticated\) \{\s*return;\s*\}/,
+      );
+    }
+  });
+
+  it("hides the audio bar's heart, which is the same control", () => {
+    // The bar *is* an audio file's preview, and the heart is drawn from the `snapshot` prop it is given.
+    expect(overlay).toMatch(/snapshot=\{props\.adminAuthenticated \? favoriteTarget\(\) : null\}/);
+  });
+});
+
+describe("the login door uses the wizard's six-digit rule", () => {
+  const login = read(new URL("./views/AdminLogin.tsx", import.meta.url));
+
+  it("normalises with the shared convert-then-filter, not a bare digit strip", () => {
+    // A Chinese IME produces full-width digits (`１２３４５６`), and `normalizeCode` converts the block
+    // *before* filtering. The inline `replace(/[^0-9]/g, "")` this page used dropped them, leaving the
+    // field empty — so the admin was told 请输入 6 位动态码 with no hint why. That is the exact case the
+    // shared module exists for, failing at the door an admin uses every seven days while working in the
+    // wizard that shares the rule.
+    expect(login).toMatch(/onInput=\{\(event\) => setCode\(normalizeCode\(event\.currentTarget\.value\)\)\}/);
+    expect(login).not.toMatch(/\[\^0-9\]/);
+  });
+
+  it("gates the submit on the same predicate the wizard does", () => {
+    expect(login).toMatch(/if \(!isSixDigits\(code\(\)\)\) \{/);
+    expect(login).not.toMatch(/\^\[0-9\]\{6\}\$/);
+  });
+
+  it("accepts what a Chinese IME actually types, once the shared rule has run", () => {
+    // The two halves of the same claim, checked against the functions rather than the source: the shared
+    // normaliser turns full-width digits into ASCII ones, and the shared predicate then lets them through.
+    // The inline rule this page used had neither property — it dropped the glyphs instead of converting.
+    expect(isSixDigits(normalizeCode("１２３４５６"))).toBe(true);
+    expect(isSixDigits("１２３４５６")).toBe(false);
+    expect(normalizeCode("１２３４５６")).toBe("123456");
   });
 });
 

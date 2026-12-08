@@ -344,8 +344,17 @@ export function App() {
            * splat — `params.path` is the directory to list (empty for the drive root). A named splat also
            * matches the bare `/`, which is why the guard in `Shell` — not the route table — decides who gets
            * the browser; see `landingRedirect` in `router.ts`.
+           *
+           * The admin flag is handed down because the preview overlay's private writes are admin-only
+           * (spec §5.4): the heart, the 最近访问 record and the progress reports. The router's own props
+           * still have to be forwarded — they carry the splat.
            */}
-          <Route path="/*path" component={BrowserView} />
+          <Route
+            path="/*path"
+            component={(routerProps: RouteSectionProps) => (
+              <BrowserView {...routerProps} adminAuthenticated={adminAuthenticated()} />
+            )}
+          />
         </Router>
       </FavoritesContext.Provider>
     </PanelContext.Provider>

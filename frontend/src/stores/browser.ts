@@ -39,8 +39,8 @@ export interface BrowserState {
   lockedAt: string | null;
 }
 
-/** How a load failed, in the three ways the UI can do anything about. */
-export type FailureKind = "login" | "reauthorize" | "generic";
+/** How a load failed, in the four ways the UI can do anything about. */
+export type FailureKind = "login" | "reauthorize" | "unconfigured" | "generic";
 
 /** The initial state: nothing loaded, nothing asked for yet. */
 export function initialBrowserState(): BrowserState {
@@ -91,13 +91,20 @@ export function listState(
  * Why a load failed, and what to say about it.
  *
  * Branching is on `ApiError.code`, never on the message: the codes are the backend's contract, and
- * its messages are already Chinese prose that may be reworded. The three cases the UI can act on:
+ * its messages are already Chinese prose that may be reworded. The four cases the UI can act on:
  *
  * - `unauthorized` (401): the site session is gone — the visitor must log in again.
  * - `reauthorize` (500): the OneDrive refresh token died. This is *not* a server bug and not a login
  *   problem; only the visitor can renew it, so the copy says so and the view links to the sign-in.
+ * - `upstream` **with a status**: no OneDrive authorization has been stored yet, or Graph refused the
+ *   call (`graph_error`'s `NotConfigured` / `Upstream` arms in api.rs). Only the admin can fix it — no
+ *   visitor gesture grants an OAuth token — so this is its own kind rather than "retry".
  * - anything else: a network failure, a 502 from Graph, a 404 for a deleted folder — say what happened
  *   and offer a retry, and never pretend the directory is empty.
+ *
+ * The `status` split on `upstream` is load-bearing in both directions: `send` in `api/client.ts` raises
+ * `upstream` with status 0 for a request that never reached the server, which *is* worth a retry, while
+ * every real 502 is `graph_error`'s and is not.
  */
 export function describeFailure(reason: unknown): { kind: FailureKind; message: string } {
   if (reason instanceof ApiError) {
@@ -108,6 +115,12 @@ export function describeFailure(reason: unknown): { kind: FailureKind; message: 
       return {
         kind: "reauthorize",
         message: reason.message === "" ? "OneDrive 授权已失效，请重新授权" : reason.message,
+      };
+    }
+    if (reason.code === "upstream" && reason.status !== 0) {
+      return {
+        kind: "unconfigured",
+        message: reason.message === "" ? "OneDrive 尚未授权" : reason.message,
       };
     }
     return { kind: "generic", message: reason.message === "" ? "网络请求失败，请稍后重试" : reason.message };

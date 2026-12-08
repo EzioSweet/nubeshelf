@@ -676,7 +676,9 @@ async fn thumbnails_prefer_large_then_medium_then_small() {
 async fn download_url_returns_the_presigned_url() {
     let fixture = Fixture::new(100).await;
     Mock::given(method("GET"))
-        .and(path("/v1.0/me/drive/root:/doc.pdf:"))
+        // No trailing colon: `@microsoft.graph.downloadUrl` is a property of the item, so the URL
+        // addresses the item itself. The trailing-colon form answers 200 with the field absent.
+        .and(path("/v1.0/me/drive/root:/doc.pdf"))
         .and(query_param("$select", "@microsoft.graph.downloadUrl,size"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "@microsoft.graph.downloadUrl": "https://cdn/doc.pdf?sig=abc",

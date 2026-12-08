@@ -80,7 +80,7 @@ impl Fixture {
     async fn mount_download_url(&self, path: &str, times: u64) {
         let url = self.cdn_url();
         Mock::given(method("GET"))
-            .and(request_path(drive(path)))
+            .and(request_path(item(path)))
             .and(query_param("$select", DOWNLOAD_SELECT))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "@microsoft.graph.downloadUrl": url,
@@ -94,7 +94,7 @@ impl Fixture {
     /// The file's metadata endpoint must never be reached (404 `locked`, session failure, …).
     async fn forbid_download_url(&self, path: &str) {
         Mock::given(method("GET"))
-            .and(request_path(drive(path)))
+            .and(request_path(item(path)))
             .respond_with(ResponseTemplate::new(500))
             .expect(0)
             .mount(&self.server)
@@ -271,6 +271,18 @@ fn drive(path: &str) -> String {
     }
 }
 
+/// The URL that addresses the item itself (no trailing colon), used for the `downloadUrl` metadata read.
+///
+/// `drive()`'s trailing colon means "this folder, then a navigation property"; `downloadUrl` is a
+/// property of the item, so the colon must not be there.
+fn item(path: &str) -> String {
+    if path == "/" {
+        "/v1.0/me/drive/root".to_string()
+    } else {
+        format!("/v1.0/me/drive/root:{}", graph_escape(path))
+    }
+}
+
 fn content(path: &str) -> String {
     format!("{}/content", drive(path))
 }
@@ -391,7 +403,7 @@ async fn a_non_http_presigned_url_is_refused_not_redirected_to() {
     let f = Fixture::new().await;
     f.authorized("", StreamMode::Redirect).await;
     Mock::given(method("GET"))
-        .and(request_path(drive("/evil.mp4")))
+        .and(request_path(item("/evil.mp4")))
         .and(query_param("$select", DOWNLOAD_SELECT))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "@microsoft.graph.downloadUrl": "javascript:alert(1)",
@@ -947,7 +959,7 @@ async fn a_missing_download_url_is_a_404_not_found() {
     let f = Fixture::new().await;
     f.authorized("", StreamMode::Proxy).await;
     Mock::given(method("GET"))
-        .and(request_path(drive("/gone.mp4")))
+        .and(request_path(item("/gone.mp4")))
         .and(query_param("$select", DOWNLOAD_SELECT))
         .respond_with(
             ResponseTemplate::new(404).set_body_json(json!({"error": {"code": "itemNotFound"}})),

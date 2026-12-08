@@ -141,7 +141,11 @@ impl Graph {
     }
 
     pub async fn download_url(&self, path: &str) -> Result<String, GraphError> {
-        let url = format!("{}?$select={}", self.drive_path(path), DOWNLOAD_SELECT);
+        // `item_path`, not `drive_path`: `@microsoft.graph.downloadUrl` is a property *of the item*, so
+        // the URL must address the item. With the trailing-colon form Graph answers 200 with an ordinary
+        // driveItem and silently omits the field — which surfaced as "download url missing from response"
+        // on every download, preview and media stream.
+        let url = format!("{}?$select={}", self.item_path(path), DOWNLOAD_SELECT);
         let page = self.get_json(&url).await?;
         page.get("@microsoft.graph.downloadUrl")
             .and_then(Value::as_str)
@@ -218,6 +222,11 @@ impl Graph {
     /// rejected by the live service with `invalidRequest`, so anything naming a file must go through here.
     fn item_path(&self, path: &str) -> String {
         let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            // A bare `root:` with nothing after it is a dangling path expression; the root is addressed
+            // plainly.
+            return format!("{}{DRIVE}/root", self.base);
+        }
         format!("{}{DRIVE}/root:{}", self.base, graph_escape(trimmed))
     }
 

@@ -667,26 +667,35 @@ async fn confirm_commits_settings_secret_and_version_in_one_go() {
     assert_eq!(f.qr(Some(&token)).await.status, StatusCode::UNAUTHORIZED);
 }
 
-/// The same code cannot be spent twice: the persisted step makes the second attempt a replay, and a
-/// replay must not re-commit (which would re-mint a session and re-write settings).
+/// A committed enrollment is gone, so replaying its code and its cookie mints no second session.
+///
+/// This is not the replay protection: the second confirm is refused in `enrollment_for` because the
+/// commit removed the record, before the code is looked at at all. The replay branch itself is
+/// `a_spent_step_is_refused_as_a_replay_and_commits_nothing`, which seeds a spent step against a live
+/// enrollment. What this pins is the narrower claim its assertions can actually fail on: one code, one
+/// enrollment, one session.
 #[actix_web::test]
-async fn a_code_cannot_be_confirmed_twice() {
+async fn a_committed_enrollment_mints_no_second_session() {
     let f = Fixture::new().await;
     let started = f.setup(setup_body()).await;
     let token = started.cookie_value(SETUP_COOKIE);
     let code = f.code();
 
-    assert_eq!(f.confirm(Some(&token), &code).await.status, StatusCode::OK);
+    let first = f.confirm(Some(&token), &code).await;
+    assert_eq!(first.status, StatusCode::OK);
+    let session = first.cookie_value(SESSION_COOKIE);
 
     let again = f.confirm(Some(&token), &code).await;
-    // The enrollment is already gone, so this is no longer an enrollment at all — either a 401
-    // (no valid cookie) or a replay is a refusal; what matters is that nothing is re-committed and
-    // no second session is minted.
     assert_eq!(again.status, StatusCode::UNAUTHORIZED, "{}", again.text());
     assert!(
         !again.has_cookie(SESSION_COOKIE),
         "a second session from one code"
     );
+
+    // The first session is the one that survives, and it is the only one.
+    let payload = verify_session(&f.state.secret, &session, unix_now(), 0)
+        .expect("the first confirm's session is still valid");
+    assert!(payload.exp > unix_now());
 }
 
 /// A correct code whose step is already spent is refused as `otp_replayed`, not as a wrong code, and
@@ -1146,12 +1155,20 @@ async fn confirm_is_rate_limited_per_ip() {
 
 /// A success clears the address's failures, so a user who mistyped a few times and then got it right
 /// is not left one failure short of the limit on their next enrollment.
+///
+/// The clearing is observed on the limiter rather than through the endpoint: a confirm after the
+/// success never reaches `record_failure`, because the success consumed the enrollment and a confirm
+/// without one is refused inside `enrollment_for`, before the code is even checked. Counting four
+/// more failures the way the handler counts them is therefore the only way this can fail when
+/// `record_success` is removed — with it, four is below the limit; without it, the four from before the
+/// success are still there and the fifth blocks.
 #[actix_web::test]
 async fn a_successful_confirm_clears_the_failures() {
     let f = Fixture::new().await;
     let started = f.setup(setup_body()).await;
     let token = started.cookie_value(SETUP_COOKIE);
     let from = peer(11);
+    let scope = from.ip().to_string();
 
     for _ in 0..4 {
         assert_eq!(
@@ -1164,16 +1181,15 @@ async fn a_successful_confirm_clears_the_failures() {
         StatusCode::OK
     );
 
-    // The enrollment is committed, so further attempts on that cookie are refused as unauthorized —
-    // but never as rate limited, which is what a stale failure record would produce.
-    for _ in 0..6 {
-        let res = f.confirm_as(from, Some(&token), "000000").await;
-        assert_ne!(
-            res.status,
-            StatusCode::TOO_MANY_REQUESTS,
-            "a cleared record must restart the count from zero"
-        );
+    // Four more mistyped codes would leave this address one short of the limit if the record had been
+    // cleared, and at the limit if it had not.
+    for _ in 0..4 {
+        f.state.auth_rate_limiter.record_failure(&scope, unix_now());
     }
+    assert!(
+        f.state.auth_rate_limiter.allow_attempt(&scope, unix_now()),
+        "a cleared record must restart the count from zero"
+    );
 }
 
 /// The limiter keys on the peer address, never on `X-Forwarded-For`, which a caller controls entirely.
@@ -1255,6 +1271,136 @@ async fn setup_is_closed_once_the_instance_is_configured() {
         .await;
     assert_eq!(with_session.status, StatusCode::FORBIDDEN);
     assert_eq!(f.stored_settings().client_id, CLIENT_ID);
+}
+
+/// A start that is already blocked on the settings lock when a commit publishes its settings must be
+/// refused, not answered with a second enrollment.
+///
+/// This is the start half of the Critical race. The gate used to be read *before* the settings lock
+/// was taken, so a `POST /api/setup` that arrived while a confirm was committing passed the gate on the
+/// old (virgin) view, waited for the lock, and then staged its own enrollment on the instance the
+/// commit had just configured. The response future is polled here rather than simply awaited, so the
+/// test controls the window exactly: the handler runs as far as the lock and parks, the commit
+/// publishes its settings, and only then does the handler proceed. A gate read before the lock stages
+/// an enrollment and answers 200; a gate read after it is refused.
+#[actix_web::test]
+async fn a_start_blocked_on_the_settings_lock_sees_the_commit_that_beat_it() {
+    let f = Fixture::new().await;
+    let state = f.state.clone();
+    let app = test::init_service(
+        App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+    )
+    .await;
+
+    let guard = f.state.settings_write.lock().await;
+    let request = with_peer(
+        test::TestRequest::post()
+            .uri("/api/setup")
+            .set_json(setup_body()),
+        peer(13),
+    )
+    .to_request();
+    let response = test::call_service(&app, request);
+    tokio::pin!(response);
+    for poll in 0..64 {
+        assert!(
+            futures_util::poll!(response.as_mut()).is_pending(),
+            "the start finished on poll {poll} while the settings lock was held"
+        );
+    }
+
+    // The commit the start is racing publishes its settings before it releases the lock.
+    f.state.settings.write().await.client_id = "committed-client-id".to_string();
+    drop(guard);
+
+    let res = response.await;
+    assert_eq!(
+        res.status(),
+        StatusCode::FORBIDDEN,
+        "a configured instance must refuse the start"
+    );
+    assert!(
+        !f.pending_exists(),
+        "the start staged a second enrollment on an instance the commit had just configured"
+    );
+}
+
+/// A live enrollment on an instance that is already configured must not be confirmable.
+///
+/// This is the state the virgin gate exists to make unreachable. The gate read the in-memory settings
+/// *before* taking the settings lock, so a start that arrived while a confirm was committing passed the
+/// gate, waited for the lock, and staged a second enrollment on an instance the confirm had just
+/// configured — with its own secret, its own QR and its own cookie. Confirming it then wrote the
+/// attacker's `clientId`, tenant and `redirectUri` over the committed ones and replaced the admin's
+/// second factor, which is a full takeover from one unauthenticated request.
+///
+/// Building that state directly is what makes this test deterministic: the race cannot be scheduled,
+/// but what it leaves behind can.
+#[actix_web::test]
+async fn a_pending_enrollment_on_a_configured_instance_cannot_be_confirmed() {
+    let f = Fixture::new().await;
+    assert!(f.enroll().await.status.is_success());
+    let committed = f.stored_settings();
+    let committed_secret = f
+        .state
+        .store
+        .admin_secret()
+        .unwrap()
+        .expect("the enrollment committed a secret");
+    // The raced confirm lands some time after the legitimate commit, so the committed step is behind
+    // the window the second enrollment's code is checked against. Without that, the second code would
+    // be refused as a replay and this test would pass for the wrong reason.
+    let step = unix_now().max(0) as u64 / 30;
+    f.state
+        .store
+        .set_str("meta:admin_last_totp_step", &(step - 5).to_string())
+        .expect("age the spent step");
+
+    let token = "an-enrollment-nobody-committed";
+    let secret = one_go::admin::new_secret();
+    one_go::admin::store_pending(
+        &f.state.store,
+        &PendingEnrollment {
+            kind: one_go::admin::EnrollmentKind::Setup,
+            secret: secret.clone(),
+            token_hash: one_go::admin::hash_token(&f.state.secret, token),
+            expires_at: unix_now() + ENROLLMENT_TTL,
+            session_version: 0,
+            settings: Some(Settings {
+                client_id: "attacker-client-id".to_string(),
+                tenant: "attacker-tenant".to_string(),
+                redirect_uri: "https://attacker.example/api/auth/callback".to_string(),
+                ..Settings::default()
+            }),
+        },
+    )
+    .expect("stage the enrollment the race leaves behind");
+
+    // The code is correct: this is refused because the instance is configured, not because the
+    // credential was wrong.
+    let res = f.confirm(Some(token), &code_for(&secret)).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.text());
+    assert_eq!(res.error_code(), "unauthorized");
+    assert!(
+        !res.has_cookie(SESSION_COOKIE),
+        "a refused confirm mints no session"
+    );
+
+    assert_eq!(
+        f.stored_settings(),
+        committed,
+        "the committed settings were rewritten"
+    );
+    assert_eq!(
+        f.state.store.admin_secret().unwrap().as_deref(),
+        Some(committed_secret.as_str()),
+        "the committed second factor was replaced"
+    );
+    assert_eq!(
+        f.state.store.session_version().unwrap(),
+        0,
+        "the committed session version moved"
+    );
 }
 
 /// A confirm body without a code is not a valid code: refused, and the enrollment stays open.

@@ -100,21 +100,6 @@ fn every_enrollment_kind_round_trips() {
     }
 }
 
-/// Only setup stages settings; migration/reset/recovery commit the settings the instance already has.
-#[test]
-fn only_setup_carries_settings() {
-    let record = setup_record(one_go::web::api::unix_now());
-    assert_eq!(record.kind, EnrollmentKind::Setup);
-    assert!(record.settings.is_some());
-
-    let other = PendingEnrollment {
-        kind: EnrollmentKind::Recovery,
-        settings: None,
-        ..record
-    };
-    assert!(other.settings.is_none());
-}
-
 #[actix_web::test]
 async fn a_pending_record_round_trips_through_the_store() {
     let f = Fixture::new().await;

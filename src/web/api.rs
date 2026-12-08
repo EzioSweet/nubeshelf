@@ -602,10 +602,15 @@ pub async fn setup(
     state: web::Data<AppState>,
     body: web::Json<SetupBody>,
 ) -> Result<HttpResponse, ApiError> {
+    let body = body.into_inner();
+    // Serialised with the settings writes so a start and a commit cannot interleave.
+    let _write_guard = state.settings_write.lock().await;
+    // The virgin gate is read *under* the lock: `setup_confirm` publishes the committed settings before
+    // it releases the lock, so a check made before acquiring it can pass on a view a commit is about to
+    // replace — and the start would then stage a second enrollment on a configured instance.
     if !client_id_is_empty(&state) {
         return Err(ApiError::forbidden("实例已初始化，无法重新绑定"));
     }
-    let body = body.into_inner();
     if body.client_id.trim().is_empty() {
         return Err(ApiError::bad_request("Client ID 不能为空"));
     }
@@ -614,9 +619,6 @@ pub async fn setup(
     if !body.redirect_uri.is_empty() {
         validate_redirect_uri(&body.redirect_uri)?;
     }
-
-    // Serialised with the settings writes so a start and a commit cannot interleave.
-    let _write_guard = state.settings_write.lock().await;
     // An expired record is dropped first: it cannot be confirmed, so it must not hold the slot.
     admin::clear_expired_pending(&state.store).map_err(internal_store("读取绑定状态失败"))?;
     if admin::load_pending(&state.store)
@@ -707,6 +709,13 @@ pub async fn setup_confirm(
     // both commit — spending one code twice, which is exactly what the persisted step exists to prevent.
     // The lock is held across the batch so the step that decides acceptance is the step on disk.
     let write_guard = state.settings_write.lock().await;
+    // "A pending record exists" does not authorise configuring an instance. A record on an instance that
+    // is already configured can only be one a start staged through the race the lock above closes, and
+    // confirming it would overwrite the committed credentials and replace the committed second factor.
+    // Checked under the lock, like the start's gate, so the two cannot disagree about "configured".
+    if !client_id_is_empty(&state) {
+        return Err(ApiError::forbidden("实例已初始化，无法重新绑定"));
+    }
     let last_step = state
         .store
         .last_totp_step()

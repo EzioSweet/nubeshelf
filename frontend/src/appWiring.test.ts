@@ -7,10 +7,14 @@ import { describe, expect, it } from "vitest";
  * The shell's wiring, pinned at the source level — the same technique as `index.test.ts`,
  * `copyRules.test.ts` and `styles/layers.test.ts`, because this suite has no DOM.
  *
- * Each assertion here names one line whose absence would silently remove a shipped feature. Three of the
- * four are the class the final review called "implemented server-side, unreachable in the UI": download,
- * logout, and the settings panel on a landing where it is the only way to fix the instance. A dead
- * endpoint is invisible to every other test in the repo, because every other test is about the endpoint.
+ * Each assertion here names one line whose absence would silently remove a shipped feature. The class
+ * this file exists for, from earlier reviews, is "implemented server-side, unreachable in the UI": a
+ * download link, a logout button, a settings entry on the one landing where it was the only way to fix
+ * the instance. A dead endpoint is invisible to every other test in the repo, because every other test
+ * is about the endpoint.
+ *
+ * Task 7 moves the whole admin surface behind `/admin`, so the wiring assertions changed with it: the
+ * gear panel is gone, the navbar lists are admin-only, and the entry to the settings is a link.
  *
  * Comments are stripped first, so a prose mention of a feature cannot satisfy an assertion about it.
  */
@@ -21,36 +25,125 @@ function read(url: URL): string {
 }
 
 const shell = read(new URL("./App.tsx", import.meta.url));
-const panel = read(new URL("./components/SettingsPanel.tsx", import.meta.url));
+const authorize = read(new URL("./views/AuthorizeView.tsx", import.meta.url));
+const browser = read(new URL("./views/BrowserView.tsx", import.meta.url));
 const overlay = read(new URL("./components/viewer/ViewerOverlay.tsx", import.meta.url));
 const audioBar = read(new URL("./components/viewer/AudioBar.tsx", import.meta.url));
 const card = read(new URL("./components/FileCard.tsx", import.meta.url));
 const list = read(new URL("./components/FileList.tsx", import.meta.url));
 const previewApi = read(new URL("./api/preview.ts", import.meta.url));
 
-describe("the settings panel is reachable on the authorize landing", () => {
+describe("the admin surface is routed and reachable", () => {
   /**
-   * The recovery path for a configured, unauthorised instance (final review C1).
-   *
-   * That state lands on `/authorize`: `POST /api/setup` is 403 (no session can be minted without a
-   * password), `POST /api/login` is 400 (there is no password), yet `PUT /api/settings` is writable. If
-   * the ⚙ panel mounts only on the browser landing, the one endpoint that can fix the instance has no
-   * UI, and recovery means deleting the data directory.
+   * Spec §6.1: `/admin` and `/admin/recover` are the two admin screens, and the navbar's ⚙ became a
+   * link to the first of them. Both halves matter — a route nothing links to is a page nobody finds,
+   * and a link to a route that does not exist is a 404 painted by the catch-all file browser.
    */
-  it("decides the panel's visibility from the landing, not only from the browser", () => {
-    // The gate names both landings it accepts, and the panel is mounted behind it rather than behind
-    // `onBrowser` — the bug was exactly that the panel shared the browser's condition.
-    expect(shell).toMatch(/landing\(\) === "browser" \|\| landing\(\) === "authorize"/);
-    // The panel is mounted behind its own condition, not behind `onBrowser` — sharing that condition was
-    // the bug. `[^<]*` skips the comment block the stripper already removed, without letting a *different*
-    // element slip between the gate and the panel.
-    expect(shell).toMatch(/<Show when=\{onSettings\(\)\}>[^<]*<SettingsPanel/);
+  it("registers both admin routes", () => {
+    // `[\s\S]` rather than `.`: the JSX is formatted with one prop per line, so a same-line pattern would
+    // be asserting the formatter's output instead of the wiring.
+    expect(shell).toMatch(/<Route[\s\S]{0,40}?path="\/admin"[\s\S]{0,60}?component=\{/);
+    expect(shell).toMatch(/<Route[\s\S]{0,40}?path="\/admin\/recover"[\s\S]{0,60}?component=\{/);
+    // The recover route is the same page with the recovery door, not a second component: one route table
+    // entry each, and `/admin/recover` must not be shadowed by `/admin`.
+    expect(shell).toMatch(/<AdminView[\s\S]{0,220}?recover/);
   });
 
-  it("keeps the two list panels browser-only", () => {
-    // Their endpoints answer 401 on a gate route, so an entry there would be a button that can only fail.
-    expect(shell).toMatch(/<Show when=\{onBrowser\(\)\}>\s*<FavoritesPanel/);
-    expect(shell).toMatch(/kind === "settings" \? onSettings\(\) : onBrowser\(\)/);
+  it("puts the admin entry in the top bar as a link to /admin", () => {
+    // `A`, not a button with `onClick={() => navigate(...)}`: this is a place, so it should be
+    // middle-clickable, bookmarkable and rendered as an anchor.
+    expect(shell).toMatch(/<A[^>]*href="\/admin"[^>]*>\s*管理\s*<\/A>/);
+  });
+
+  it("keeps /login as a redirect to /admin rather than a screen", () => {
+    // Bookmarks and the README's old copy still say /login. A redirect keeps them working without a
+    // second login page — and the guard does not treat /login as a gate route any more.
+    expect(shell).toMatch(/<Route\s+path="\/login"\s+component=\{\(\) => <Navigate href="\/admin" \/>\}\s*\/>/);
+    expect(shell).not.toContain("LoginView");
+  });
+
+  it("no longer mounts the settings panel in the shell", () => {
+    // The panel is deleted in Task 8; the mount had to go in Task 7, because `PANELS` drives a
+    // settings entry that no longer exists and the shell would not typecheck with it.
+    expect(shell).not.toContain("SettingsPanel");
+  });
+});
+
+describe("the visitor-facing lists are admin-only", () => {
+  /**
+   * Spec §5.4: `/api/favorites`, `/api/recent` and the progress write all require an admin session.
+   * On a public instance an anonymous visitor can browse, so the previous condition (a site password
+   * being configured) is now simply "is an admin" — an entry shown to anyone else is a button whose
+   * every click answers 401.
+   */
+  it("shows the 收藏 / 最近访问 entries only to the admin", () => {
+    expect(shell).toMatch(
+      /<Show when=\{state\.adminAuthenticated\(\) && onBrowser\(\)\}>[\s\S]{0,400}?<For each=\{PANELS\}/,
+    );
+  });
+
+  it("shows 退出登录 only to the admin", () => {
+    // There is no anonymous session to end on a public instance, so the button would change nothing.
+    expect(shell).toMatch(/<Show when=\{state\.adminAuthenticated\(\)\}>[\s\S]{0,200}?退出登录/);
+    expect(shell).toMatch(/await postLogout\(\)/);
+  });
+
+  it("leaves the shell even when the logout call fails", () => {
+    // A 502 from a proxy must not strand the visitor inside an authenticated shell they asked to leave.
+    expect(shell).toMatch(/finally \{\s*await state\.refreshConfig\(\);\s*navigate\("\/", \{ replace: true \}\);/);
+  });
+
+  it("feeds the guard the admin flag, not a site-password session", () => {
+    // The whole landing decision is these two values (spec §6.1). `/api/me` reports
+    // `adminAuthenticated`; passing the old `authenticated` name here is how a private instance would
+    // render the browser to a stranger.
+    expect(shell).toMatch(/resolveLanding\(cfg, state\.adminAuthenticated\(\)\)/);
+    expect(shell).toMatch(/setAdminAuthenticated\(me\.adminAuthenticated\)/);
+  });
+});
+
+describe("the authorize page is the admin's, and says so to everyone else", () => {
+  /**
+   * Spec §6.1: `/api/auth/start` requires an admin session. A public visitor who reached `/authorize`
+   * — an unauthorised instance is `authorized: false` for everybody — must not be offered a button
+   * that can only answer 401. What they get instead is the fact and a way to become the admin.
+   */
+  it("offers 登录 Microsoft only to the admin", () => {
+    // `<Show when={props.adminAuthenticated} fallback={…}>`: the button is the *when* branch, and the
+    // fallback is the public visitor's explanation. A gate that moved the other way round would show the
+    // button to the one audience that cannot use it.
+    expect(authorize).toMatch(/<Show\s+when=\{props\.adminAuthenticated\}/);
+    expect(authorize).toContain("登录 Microsoft");
+  });
+
+  it("tells a public visitor the admin has not connected OneDrive yet", () => {
+    expect(authorize).toContain("管理员尚未连接 OneDrive");
+  });
+
+  it("sends a public visitor to /admin rather than to a settings page they cannot use", () => {
+    expect(authorize).toMatch(/<A[^>]*href="\/admin"/);
+    // `/setup` is closed once a client id exists (`POST /api/setup` answers 403), so the old
+    // 返回设置 link was a dead end for exactly the state this page describes.
+    expect(authorize).not.toContain('href="/setup"');
+  });
+});
+
+describe("the browser's 401 explains the switch instead of asking for a password", () => {
+  it("names public access as the thing the admin turned off", () => {
+    // `publicAccess: false` makes every anonymous read answer 401 `unauthorized` (spec §5.4), so this
+    // state is a normal configuration rather than an expired session.
+    expect(browser).toContain("站点已关闭公开访问，请让管理员登录");
+    expect(browser).toMatch(/<A[^>]*href="\/admin"/);
+  });
+
+  it("no longer offers a login screen, because there is no site password to type", () => {
+    // The old copy said 站点登录已过期，重新输入口令即可继续 with a 前往登录 link. Both are wrong now: the
+    // 401 is the switch, and `/login` is only a redirect.
+    expect(browser).not.toContain("前往登录");
+    expect(browser).not.toContain("站点登录已过期");
+    expect(browser).not.toContain('href="/login"');
+    // 口令 still appears for a *locked directory*, which is a password the product keeps.
+    expect(browser).toContain("此目录已加锁");
   });
 });
 
@@ -83,23 +176,11 @@ describe("download is reachable from every preview", () => {
   });
 });
 
-describe("logout is reachable when the site has a password", () => {
+describe("logout is reachable from the admin shell", () => {
   it("posts to /api/logout", () => {
     expect(read(new URL("./api/setup.ts", import.meta.url))).toMatch(
       /request<\{ ok: boolean \}>\("\/api\/logout", \{ method: "POST" \}\)/,
     );
-  });
-
-  it("shows 退出登录 only where a session exists to end", () => {
-    // On a passwordless site there is no session, so the control would be a button that changes nothing.
-    expect(shell).toMatch(/<Show when=\{state\.config\(\)\?\.siteAuthRequired\}>/);
-    expect(shell).toContain("退出登录");
-    expect(shell).toMatch(/await postLogout\(\)/);
-  });
-
-  it("leaves the shell even when the call fails", () => {
-    // A 502 from a proxy must not strand the visitor inside an authenticated shell they asked to leave.
-    expect(shell).toMatch(/finally \{\s*await state\.refreshConfig\(\);\s*navigate\("\/", \{ replace: true \}\);/);
   });
 });
 
@@ -107,7 +188,7 @@ describe("the site logo is drawn as an image when it is an address", () => {
   /**
    * The setting is documented as 一个 emoji，或图片地址 in three places (README, the wizard, the panel),
    * and the top bar used to render it as a text node — so a person who followed the docs got a truncated
-   * URL painted in the header (final review C2).
+   * URL painted in the header.
    */
   it("routes the value through the address classifier", () => {
     expect(shell).toContain("logoImage");
@@ -121,26 +202,9 @@ describe("the site logo is drawn as an image when it is an address", () => {
   });
 });
 
-describe("the settings panel asks the server rather than guessing", () => {
-  /**
-   * `reauthRequired` used to exist for two reasons: to show 未连接, and to *avoid* `refreshConfig()` on a
-   * credential save, on the theory that a dropped token would flip `setupRequired` and bounce the owner
-   * out of the form. The backend keys `setupRequired` on "never configured", so the second reason is
-   * false, and a panel that skips the refresh leaves the top bar showing a stale title.
-   */
-  it("refreshes the config after every save, including one that drops the token", () => {
-    expect(panel).toMatch(/if \(wouldDropToken\) \{\s*setReauthRequired\(true\);\s*\}\s*await props\.refreshConfig\(\);/);
-  });
-
-  it("keeps the flag for what it is actually for: the banner and the connection row", () => {
-    expect(panel).toMatch(/const connected = createMemo\(\(\) => props\.authorized && !reauthRequired\(\)\);/);
-    expect(panel).toMatch(/<Show when=\{reauthRequired\(\)\}>/);
-  });
-});
-
 describe("the heart button has one shape", () => {
   /**
-   * M14: an `icon?: boolean` prop selected a labelled variant that no call site ever asked for, so half
+   * An `icon?: boolean` prop selected a labelled variant that no call site ever asked for, so half
    * the stylesheet and one branch of the class expression were unreachable — a branch no test can cover.
    */
   const button = read(new URL("./components/FavoriteButton.tsx", import.meta.url));
@@ -154,7 +218,7 @@ describe("the heart button has one shape", () => {
 
 describe("Escape leaves fullscreen before it closes the preview", () => {
   /**
-   * M17. The overlay's keydown listener is capture-phase on `window`, so it runs *before* xgplayer's own
+   * The overlay's keydown listener is capture-phase on `window`, so it runs *before* xgplayer's own
    * `document` listener and calls `stopPropagation()` — the player never gets to exit fullscreen itself.
    * Without this branch, Esc on a fullscreen video tore the whole overlay down: the visitor loses the
    * file they were watching on the way out of a mode they could have left with the same key.
@@ -198,7 +262,7 @@ describe("a redacted saved row does not render as a blank line", () => {
 describe("card thumbnails", () => {
   /**
    * Spec §7.3: 文件卡片按类型给图标/缩略图（图片与视频取 /api/thumb）. The endpoint was complete and
-   * tested server-side and nothing called it (final review I2).
+   * tested server-side and nothing called it.
    */
   it("asks /api/thumb for an image or video entry", () => {
     expect(card).toContain("thumbUrl");

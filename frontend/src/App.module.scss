@@ -74,11 +74,15 @@
 }
 
 /*
- * The 收藏 / 最近访问 entries.
+ * The 收藏 / 最近访问 entries, and the 管理 link to `/admin`.
  *
- * A nav between the brand and the theme toggle rather than after it: the two entries belong with the
+ * A nav between the brand and the theme toggle rather than after it: the list entries belong with the
  * site's name (they are about the visitor's own stuff on this drive), and putting them last would push
  * the theme control to the middle of the bar on a wide screen.
+ *
+ * One class for a button and an anchor, because they are the same control visually. `text-decoration` is
+ * for the anchor: 管理 is an `<A>`, and an underlined link among the pill-shaped buttons reads as a
+ * different kind of thing rather than as the next entry along.
  */
 .navGroup {
   display: inline-flex;
@@ -100,6 +104,7 @@
   font-family: inherit;
   font-size: 0.85rem;
   white-space: nowrap;
+  text-decoration: none;
   cursor: pointer;
 }
 

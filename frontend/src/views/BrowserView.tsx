@@ -227,10 +227,15 @@ export function BrowserView(props: RouteSectionProps): JSX.Element {
     if (state.failure === "login") {
       return (
         <div class={styles.state}>
-          <p class={styles.stateTitle}>{state.error || "请先登录"}</p>
-          <p class={styles.stateBody}>站点登录已过期，重新输入口令即可继续。</p>
-          <A class={styles.action} href="/login">
-            前往登录
+          <p class={styles.stateTitle}>{state.error || "站点已关闭公开访问"}</p>
+          {/*
+           * A 401 here is not an expired session any more: it is `publicAccess: false` and no admin
+           * session (spec §5.4), which is a normal configuration the owner chose. The only way past it is
+           * an admin login, and there is no password to retype — hence /admin rather than /login.
+           */}
+          <p class={styles.stateBody}>站点已关闭公开访问，请让管理员登录。</p>
+          <A class={styles.action} href="/admin">
+            管理员登录
           </A>
         </div>
       );

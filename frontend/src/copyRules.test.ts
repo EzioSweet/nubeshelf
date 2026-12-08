@@ -4,128 +4,184 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 /**
- * The 留空表示保持不变 rule, pinned at the source level.
+ * The SPA's copy and contract, pinned at the source level — and the one place that asserts the site
+ * password is *gone* from the UI.
  *
- * Both settings writes now read a blank secret as *keep*, and that agreement is the point. `POST /api/setup`
- * used to write all eight fields verbatim while `PUT /api/settings` ran the two secrets through
- * `keep_if_empty`, and the asymmetry was the root of a whole class of trap: neither secret is ever echoed
- * back, so both wizard fields always start blank on a returning owner's form, and the harmless-looking
- * "edit the title, save" path wiped the Azure secret and — worse — the site password, silently turning a
- * protected instance world-readable. The UI stood in front of that with a confirmation tick per field.
- * The write is no longer destructive, so the ticks are gone, and this file exists to keep it that way:
+ * Task 7 replaces the single site password with a per-admin TOTP login, which removes a whole class of
+ * screen: the password field in the wizard, the `siteAuthRequired` branch in the shell, and
+ * `LoginView.tsx` itself. A residue of any of them is not cosmetic. A wizard field that posts
+ * `sitePassword` is a key the backend silently ignores (`SetupBody` has no such field), so an owner
+ * would set a password, believe the site is protected, and deploy it wide open. A shell branch on
+ * `siteAuthRequired` would read `undefined` off the new `Config` and quietly hide or show the wrong
+ * control forever. So the assertions below are the negative half of the contract, and `read` strips
+ * comments first — a prose mention of the old rule must neither satisfy nor fail an assertion.
  *
- * - swap either endpoint back to verbatim and the copy assertions below fail, because the words on screen
- *   would then be a lie about what a save does;
- * - reintroduce a confirm-tick for a blank secret and the "nothing to confirm" assertions fail, because a
- *   confirmation for a hazard the server no longer has teaches the wrong rule.
- *
- * Comments are stripped before anything is matched (`code`), for two reasons: a prose mention of the other
- * form's copy must not satisfy an assertion about a component, and the same mention must not *fail* one.
+ * The scope is the UI: `views/**` and `App.tsx`. `api/settings.ts` and the settings panel still carry
+ * `sitePassword` until Task 8 rewrites them, and asserting on them here would fail a task that is not
+ * allowed to touch them (the plan says so explicitly).
  */
-const panel = readFileSync(fileURLToPath(new URL("./components/SettingsPanel.tsx", import.meta.url)), "utf8");
-const wizard = readFileSync(fileURLToPath(new URL("./views/SetupView.tsx", import.meta.url)), "utf8");
+const root = new URL("./", import.meta.url);
 
-/** Strip comments, so a mention in prose cannot satisfy an assertion about the code. */
-function code(text: string): string {
-  return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+function read(url: URL): string {
+  return readFileSync(fileURLToPath(url), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "");
 }
 
-const panelCode = code(panel);
-const wizardCode = code(wizard);
+/** Every view, plus the app shell — the sources that render copy to a visitor. */
+const UI_SOURCES: ReadonlyArray<{ name: string; body: string }> = [
+  "App.tsx",
+  "views/AdminView.tsx",
+  "views/AdminLogin.tsx",
+  "views/AuthorizeView.tsx",
+  "views/BrowserView.tsx",
+  "views/SetupView.tsx",
+].map((name) => ({ name, body: read(new URL(name, root)) }));
 
-describe("both settings writes promise keep-on-blank", () => {
-  it("says 留空表示保持不变 on the fields that are prefilled", () => {
-    // The site password, the Azure section's lead-in, and the secret's hint.
-    expect(panelCode.match(/留空表示保持不变/g)?.length).toBeGreaterThanOrEqual(3);
-  });
-
-  it("says the same thing in the wizard, in the wizard's own words", () => {
-    // 留空保持不变 (placeholder) for the secret, and 留空表示保持不变 for the password when one is set.
-    expect(wizardCode).toContain("留空保持不变");
-    expect(wizardCode).toContain("留空表示保持已保存的那个");
-    expect(wizardCode).toContain("留空表示保持不变");
-  });
-
-  it("neither form promises a clear, because neither write can perform one", () => {
-    // An empty `sitePassword` cannot clear anything on either endpoint, and neither can an empty
-    // `clientSecret`. Promising a clear would be worse than saying nothing: the owner would believe the
-    // credential was removed and leave it in place.
-    expect(panelCode).not.toContain("留空将清除");
-    expect(wizardCode).not.toContain("留空将清除");
-  });
-
-  it("still states, in both places, that a site password can be changed but not removed", () => {
-    // Task 12's ledger rule, now true of both forms because both read a blank as keep.
-    expect(panelCode).toContain("口令只能修改，不能清除");
-    expect(wizardCode).toContain("口令只能修改，不能清除");
-  });
-
-  it("states the honest recovery route in both places", () => {
-    // There is no clear-password write anywhere, so the only way out is the data directory.
-    expect(panelCode).toContain("停止服务并删除数据目录");
-    expect(wizardCode).toContain("停止服务并删除数据目录");
-  });
-
-  it("does not offer a control that clears the password", () => {
-    // From the other side: a control promising a clear could only lie. A future "just add a checkbox"
-    // change would put 将清除 and 口令 on the same line of one of these components, which is what this
-    // refuses.
-    for (const source of [panelCode, wizardCode]) {
-      expect(source).not.toMatch(/将清除[^\n]*口令/);
+describe("the site password is gone from the UI", () => {
+  it("no UI source mentions siteAuthRequired", () => {
+    // The field does not exist on `Config` any more (spec §5.4). A branch on it would read `undefined`,
+    // so a control would be permanently hidden or permanently shown — a bug with no error message.
+    for (const { name, body } of UI_SOURCES) {
+      expect(body, `${name} must not mention siteAuthRequired`).not.toContain("siteAuthRequired");
     }
   });
-});
 
-describe("the wizard has nothing left to confirm", () => {
-  /**
-   * The tick machinery is gone, and it must stay gone.
-   *
-   * `setupSubmitBlockers` existed only because `POST /api/setup` wrote the two secrets verbatim. Once the
-   * backend keeps a blank, a tick would be asking the owner to authorise a destructive write that cannot
-   * happen — and worse, it would teach 留空将清除 to anyone who read it, which is the exact belief that
-   * caused the original incident.
-   */
-  it("no longer computes or gates on blockers", () => {
-    expect(wizardCode).not.toContain("setupSubmitBlockers");
-    expect(wizardCode).not.toContain("clearsClientSecret");
-    expect(wizardCode).not.toContain("clearsSitePassword");
+  it("no UI source mentions a site password", () => {
+    // The identifier is the one that would be sent to an endpoint that no longer accepts it. The Chinese
+    // word 口令 survives on purpose: it is the directory-lock password, which is a different feature.
+    for (const { name, body } of UI_SOURCES) {
+      expect(body, `${name} must not mention sitePassword`).not.toContain("sitePassword");
+      expect(body, `${name} must not mention 站点口令`).not.toContain("站点口令");
+    }
   });
 
-  it("renders no confirmation checkbox", () => {
-    expect(wizardCode).not.toMatch(/type="checkbox"/);
-    expect(wizardCode).not.toContain("我确认：本次保存将清除");
+  it("no UI source references LoginView", () => {
+    // The component is deleted. An import left behind is a build error, but a *route* left behind is a
+    // screen the guard no longer recognises — /login is a redirect to /admin now.
+    for (const { name, body } of UI_SOURCES) {
+      expect(body, `${name} must not reference LoginView`).not.toContain("LoginView");
+    }
   });
 
-  it("still refuses the one field the backend refuses: an empty client id", () => {
-    // The check is not about destructiveness — an empty client id cannot work at all, and the backend
-    // answers 400 for it (`src/web/api.rs`). Removing this would just move the failure to the server.
-    expect(wizardCode).toMatch(/if \(form\(\)\.clientId\.trim\(\) === ""\) \{/);
-    expect(wizardCode).toContain("Client ID 不能为空");
-  });
-
-  it("still sends all eight fields", () => {
-    // The payload shape is unchanged: the backend defaults anything missing, so a partial body would
-    // blank a setting that has no keep-if-empty rule (title, logo, tenant, redirect uri).
-    expect(readFileSync(fileURLToPath(new URL("./api/setup.ts", import.meta.url)), "utf8")).toMatch(
-      /tenant: joinTenant\(form\.tenant\),[\s\S]*clientId:[\s\S]*clientSecret: form\.clientSecret,[\s\S]*redirectUri:[\s\S]*siteTitle:[\s\S]*sitePassword: form\.sitePassword,[\s\S]*siteLogo: form\.siteLogo,[\s\S]*streamMode: form\.streamMode,/,
+  it("the wizard's payload carries seven fields and no password", () => {
+    const setup = read(new URL("api/setup.ts", root));
+    // `SetupPayload` mirrors `SetupBody` field for field. Eight fields with a password in the list is
+    // exactly the drift this pins: the seventh was `sitePassword`, and the backend dropped it.
+    expect(setup).toMatch(
+      /tenant: joinTenant\(form\.tenant\),[\s\S]*?clientId:[\s\S]*?clientSecret: form\.clientSecret,[\s\S]*?redirectUri:[\s\S]*?siteTitle:[\s\S]*?siteLogo: form\.siteLogo,[\s\S]*?streamMode: form\.streamMode,/,
     );
   });
 });
 
-describe("the settings panel still gates a save that drops the refresh token", () => {
+describe("the wizard binds the administrator's authenticator", () => {
   /**
-   * The one confirmation that remains, and why it is a different animal.
-   *
-   * Changing a credential really does delete `meta:refresh_token` server-side, so this tick authorises a
-   * consequence that actually happens. It is also only ever shown when a credential *differs* — an
-   * untouched prefilled field is neither a change nor a write.
+   * Setup is two-phase now (spec §5.4, §6.3): the settings are *staged*, the QR is shown, and nothing is
+   * committed until a code from that authenticator checks out. A wizard that still treated
+   * `POST /api/setup` as "done" would leave an owner believing a half-finished enrollment is an
+   * instance, and the QR — the only copy of the code — would never be shown at all.
    */
-  it("asks for a tick only when a credential would change", () => {
-    expect(panelCode).toMatch(/if \(changed\(\)\.length > 0 && !confirmReauth\(\)\) \{/);
-    expect(panelCode).toMatch(/<Show when=\{changed\(\)\.length > 0\}>/);
+  const wizard = read(new URL("views/SetupView.tsx", root));
+
+  it("shows the enrollment form after staging the settings", () => {
+    expect(wizard).toContain("EnrollmentForm");
+    expect(wizard).toMatch(/<EnrollmentForm/);
   });
 
-  it("re-arms the tick when a credential field is edited", () => {
-    expect(panelCode).toMatch(/setConfirmReauth\(false\)/);
+  it("confirms the code and then re-reads the config", () => {
+    expect(wizard).toMatch(/confirmSetup\(/);
+    expect(wizard).toMatch(/await props\.refreshConfig\(\)/);
+  });
+
+  it("recovers a pending enrollment on a page refresh", () => {
+    // The QR lives only on screen, so a refresh would otherwise strand the owner in front of an
+    // enrollment they cannot complete and cannot see. Both halves are pinned — the call, and that the
+    // call is what a mount runs — because a helper nothing invokes is the failure mode here: the export
+    // is present, the wizard looks wired, and the QR never comes back.
+    expect(wizard).toMatch(/getSetupQr\(/);
+    expect(wizard).toMatch(/onMount\(\(\) => \{\s*void recoverPending\(\);\s*\}\);/);
+  });
+
+  it("lets the owner start over, through the only endpoint that can", () => {
+    // `DELETE /api/setup` is the escape for a lost QR — and the only way to replace a live enrollment.
+    expect(wizard).toMatch(/cancelSetup\(/);
+    expect(wizard).toContain("重新填写");
+  });
+
+  it("uses the documented defaults rather than a server prefill", () => {
+    // `/api/config` carries no prefill any more (spec §5.4), so the wizard's own defaults are the only
+    // starting values a virgin install has. A leftover `props.config.prefill` is a crash on first paint,
+    // and the defaults themselves live in `api/setup.ts` (`defaultSetupForm`) so they can be called.
+    expect(wizard).not.toContain("prefill");
+    expect(wizard).toContain("defaultSetupForm");
+    const setup = read(new URL("api/setup.ts", root));
+    expect(setup).toContain("我的网盘");
+    expect(setup).toMatch(/streamMode: "redirect"/);
+    expect(setup).toMatch(/choice: "organizations"/);
+  });
+});
+
+describe("the admin page handles its own state", () => {
+  const admin = read(new URL("views/AdminView.tsx", root));
+  const login = read(new URL("views/AdminLogin.tsx", root));
+
+  it("tells a legacy instance to migrate, and shows the TOTP login otherwise", () => {
+    // Spec §6.1: migrationRequired is a *page state*, not a redirect. `/admin` owns both, which is why
+    // the guard never bounces it.
+    expect(admin).toMatch(/migrationRequired/);
+    expect(admin).toContain("AdminLogin");
+  });
+
+  it("leaves the signed-in placeholder for Task 8 to replace", () => {
+    // Deliberately not a settings UI: this task ships the contract, the routing and the login. The
+    // placeholder is the seam Task 8 fills, and pinning its exact wording is what makes that visible.
+    expect(admin).toContain("设置加载中…");
+  });
+
+  it("offers all three ways in: a code, the old password, a recovery token", () => {
+    expect(login).toMatch(/postAdminLogin\(/);
+    expect(login).toMatch(/migrateLegacy\(/);
+    expect(login).toMatch(/recoverAdmin\(/);
+    expect(login).toContain("EnrollmentForm");
+  });
+
+  it("resumes a staged enrollment on a reload, through GET /api/admin/enrollment", () => {
+    // The QR for a migration or a recovery is on screen only, and both flows are reached by someone who
+    // may leave and come back. The record is theirs, so the endpoint gives it back — but only if this page
+    // asks: `getAdminEnrollment` unreferenced would be a dead endpoint, which is the class of bug this
+    // whole file exists for.
+    expect(login).toMatch(/getAdminEnrollment\(/);
+    expect(login).toMatch(/onMount\(\(\) => \{\s*void recoverPending\(\);\s*\}\);/);
+  });
+
+  it("says 换一个新码 for a replayed code rather than 口令错误", () => {
+    // `otp_replayed` is a correct code whose 30-second step was already spent (spec §5.6). Telling the
+    // owner it is wrong sends a confident person back to retype a number that is right.
+    expect(login).toMatch(/otp_replayed/);
+    expect(login).toMatch(/rate_limited/);
+  });
+
+  it("sends a virgin instance to /setup from /admin, which the guard never bounces", () => {
+    // The exemption cuts both ways: `/admin` is never redirected away from, so on an uninitialised
+    // instance it has to say where to go itself. `POST /api/login` answers 400 there — no authenticator
+    // exists — and a page that only offered a code field would be a dead end.
+    expect(login).toMatch(/props\.config\.setupRequired/);
+    expect(login).toMatch(/<A class=\{styles\.link\} href="\/setup">/);
+  });
+
+  it("gives a recover route its own door to the same page", () => {
+    // `/admin/recover` pastes a token minted by the local CLI (spec §5.7). It is the only way in for a
+    // configured instance with no legacy password and no working authenticator.
+    expect(admin).toMatch(/recover/);
+    expect(login).toMatch(/recover/);
+  });
+});
+
+describe("the admin page has styles", () => {
+  it("ships a module alongside the view, following the app's convention", () => {
+    // Every other view pairs `X.tsx` with `X.module.scss`; a view importing a stylesheet that does not
+    // exist is a build failure this suite has no other way to catch.
+    const scss = read(new URL("views/AdminView.module.scss", root));
+    expect(scss).toContain(".page");
   });
 });

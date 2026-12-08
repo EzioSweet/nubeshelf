@@ -279,8 +279,17 @@ fn thumbnails(path: &str) -> String {
     format!("{}/thumbnails", drive(path))
 }
 
+/// The `.password` probe URL for `dir`.
+///
+/// Not `drive(dir) + "/.password"`: the trailing colon in that form addresses the folder and then
+/// follows a *navigation property*, and `.password` is a sibling file. The live service rejects it with
+/// `invalidRequest`, so the marker is addressed as a path expression instead.
 fn probe(dir: &str) -> String {
-    format!("{}/.password", drive(dir))
+    if dir == "/" {
+        "/v1.0/me/drive/root:/.password".to_string()
+    } else {
+        format!("/v1.0/me/drive/root:{}/.password", graph_escape(dir))
+    }
 }
 
 fn partial(content_range: &str, body: &[u8]) -> ResponseTemplate {

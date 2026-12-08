@@ -696,7 +696,7 @@ async fn download_url_returns_the_presigned_url() {
 async fn password_file_probe_maps_200_to_true_and_404_to_false() {
     let fixture = Fixture::new(100).await;
     Mock::given(method("GET"))
-        .and(path("/v1.0/me/drive/root:/locked:/.password"))
+        .and(path("/v1.0/me/drive/root:/locked/.password"))
         .and(query_param("$select", "id"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})))
         .expect(1)
@@ -704,7 +704,7 @@ async fn password_file_probe_maps_200_to_true_and_404_to_false() {
         .await;
     fixture
         .mount_json(
-            "/v1.0/me/drive/root:/open:/.password",
+            "/v1.0/me/drive/root:/open/.password",
             404,
             json!({"error": {"code": "itemNotFound"}}),
             1,
@@ -720,7 +720,7 @@ async fn root_password_probe_uses_the_bare_root_not_a_path_expression() {
     let fixture = Fixture::new(100).await;
     fixture
         .mount_json(
-            "/v1.0/me/drive/root/.password",
+            "/v1.0/me/drive/root:/.password",
             404,
             json!({"error": {"code": "itemNotFound"}}),
             1,

@@ -220,9 +220,9 @@ async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
 
 fn probe_path(dir: &str) -> String {
     if dir == "/" {
-        "/v1.0/me/drive/root/.password".to_string()
+        "/v1.0/me/drive/root:/.password".to_string()
     } else {
-        format!("/v1.0/me/drive/root:{}:/.password", graph_escape(dir))
+        format!("/v1.0/me/drive/root:{}/.password", graph_escape(dir))
     }
 }
 

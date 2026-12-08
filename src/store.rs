@@ -8,12 +8,14 @@ use base64::Engine;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sled::Db;
 
+use crate::admin::RecoveryTicket;
+
 const SESSION_SECRET_KEY: &str = "meta:session_secret";
 /// Length of the HMAC session key; anything else stored under `meta:session_secret` is corrupt.
 const SESSION_SECRET_LEN: usize = 32;
 
 /// Whether anonymous visitors may read the drive. Stored as the literal `true` / `false`.
-const PUBLIC_ACCESS_KEY: &str = "meta:public_access";
+pub(crate) const PUBLIC_ACCESS_KEY: &str = "meta:public_access";
 /// Monotonic admin session version; bumping it invalidates every cookie minted before the bump.
 pub(crate) const ADMIN_SESSION_VERSION_KEY: &str = "meta:admin_session_version";
 /// Base32 TOTP secret of the single admin; absent until enrollment completes.
@@ -22,6 +24,23 @@ pub(crate) const ADMIN_TOTP_SECRET_KEY: &str = "meta:admin_totp_secret";
 pub(crate) const ADMIN_LAST_TOTP_STEP_KEY: &str = "meta:admin_last_totp_step";
 /// The legacy site password, removed by the enrollment commit.
 pub(crate) const SITE_PASSWORD_KEY: &str = "meta:site_password";
+/// The one-time recovery ticket `one-go admin recovery` leaves behind (spec §5.1). One key, one
+/// ticket: the CLI is the only writer, and a second run replaces the first because the newest ticket
+/// is the one the operator is still holding.
+pub(crate) const ADMIN_RECOVERY_TICKET_KEY: &str = "meta:admin_recovery_ticket";
+
+/// The stored form of the public-access switch: the literal `true` / `false` and nothing else.
+///
+/// One function because three writers depend on the same bytes — the settings batch, the enrollment
+/// commit, and the legacy migration that has to materialise the flag before it deletes the site
+/// password `Settings::load` would otherwise derive it from.
+pub(crate) fn public_access_literal(value: bool) -> &'static [u8] {
+    if value {
+        b"true"
+    } else {
+        b"false"
+    }
+}
 
 const PROGRESS_PREFIX: &str = "progress:";
 const FAVORITE_PREFIX: &str = "fav:";
@@ -189,11 +208,7 @@ impl Settings {
         batch.insert(b"meta:site_password", self.site_password.as_bytes());
         batch.insert(
             PUBLIC_ACCESS_KEY.as_bytes(),
-            if self.public_access {
-                b"true".as_ref()
-            } else {
-                b"false".as_ref()
-            },
+            public_access_literal(self.public_access),
         );
         batch.insert(b"meta:stream_mode", self.stream_mode.as_str().as_bytes());
         batch.insert(b"meta:site_logo", self.site_logo.as_bytes());
@@ -317,6 +332,36 @@ impl Store {
     /// The newest TOTP time step accepted, `0` before the first successful code.
     pub fn last_totp_step(&self) -> Result<u64> {
         self.read_counter(ADMIN_LAST_TOTP_STEP_KEY)
+    }
+
+    /// The recovery ticket `one-go admin recovery` wrote, if one is still on file.
+    ///
+    /// The rules match the pending-enrollment record, because the two are the same kind of object: a
+    /// single JSON value, never the raw token, and a value that does not decode reads as **absent**
+    /// rather than as an error. Absence is the safe answer — the instance still has to be entered
+    /// through the CLI, and a corrupt byte must not be reported as "a ticket exists" and then
+    /// consumed as one.
+    ///
+    /// Expiry is *not* checked here: whether a past deadline is an error or a silent "no ticket" is
+    /// the caller's decision, so the record is returned and [`Store::delete_recovery_ticket`] is how
+    /// the caller drops it.
+    pub(crate) fn get_recovery_ticket(&self) -> Result<Option<RecoveryTicket>> {
+        // `get_json_or_absent` is the lenient read, which is the policy this record wants: a broken
+        // ticket must degrade to "run the command again", not to a 500 on the recovery route.
+        self.get_json_or_absent(ADMIN_RECOVERY_TICKET_KEY)
+    }
+
+    /// Writes the recovery ticket as one value, so a half-written record is not observable.
+    ///
+    /// Not durable on its own: [`Store::flush`] is what makes the CLI's promise true, and the command
+    /// flushes before it prints the token so a crash cannot show a human a token the store never kept.
+    pub(crate) fn set_recovery_ticket(&self, ticket: &RecoveryTicket) -> Result<()> {
+        self.set_json(ADMIN_RECOVERY_TICKET_KEY, ticket)
+    }
+
+    pub(crate) fn delete_recovery_ticket(&self) -> Result<()> {
+        self.db.remove(ADMIN_RECOVERY_TICKET_KEY)?;
+        Ok(())
     }
 
     fn read_counter(&self, key: &str) -> Result<u64> {

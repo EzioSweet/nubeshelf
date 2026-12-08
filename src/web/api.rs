@@ -14,8 +14,9 @@ use serde_json::json;
 use crate::admin;
 use crate::graph::{GraphError, Item, ItemKind, ListResult, REFRESH_TOKEN_KEY, TOO_LARGE};
 use crate::store::{
-    now_millis, now_secs, Favorite, Progress, Recent, Settings, StreamMode,
-    ADMIN_LAST_TOTP_STEP_KEY, ADMIN_SESSION_VERSION_KEY, ADMIN_TOTP_SECRET_KEY, SITE_PASSWORD_KEY,
+    now_millis, now_secs, public_access_literal, Favorite, Progress, Recent, Settings, StreamMode,
+    ADMIN_LAST_TOTP_STEP_KEY, ADMIN_RECOVERY_TICKET_KEY, ADMIN_SESSION_VERSION_KEY,
+    ADMIN_TOTP_SECRET_KEY, PUBLIC_ACCESS_KEY, SITE_PASSWORD_KEY,
 };
 use crate::util::{normalize_path, parent_dirs};
 use crate::web::cookies::{
@@ -567,7 +568,12 @@ fn cleared_setup_cookie(req: &HttpRequest) -> Cookie<'static> {
 /// An empty value counts as absent: a cleared cookie is still *sent* until it expires, and hashing `""`
 /// and comparing it against a record would treat "no enrollment" and "a cleared cookie" alike.
 fn setup_token(req: &HttpRequest) -> Option<String> {
-    req.cookie(SETUP_COOKIE)
+    enrollment_token(req, SETUP_COOKIE)
+}
+
+/// The non-empty value of the named cookie, or `None`. See [`setup_token`] for why empty is absent.
+fn enrollment_token(req: &HttpRequest, name: &str) -> Option<String> {
+    req.cookie(name)
         .map(|cookie| cookie.value().to_string())
         .filter(|value| !value.is_empty())
 }
@@ -588,6 +594,27 @@ fn enrollment_for(
     state: &AppState,
 ) -> Result<admin::PendingEnrollment, ApiError> {
     let presented = setup_token(req).ok_or_else(|| ApiError::unauthorized("没有进行中的绑定"))?;
+    pending_unlocked_by(state, &presented, &[admin::EnrollmentKind::Setup])
+}
+
+/// The core of every enrollment gate: the record the presented token unlocks, if this route owns it.
+///
+/// The order is deliberate and security-relevant, and Task 3's review approved it:
+///
+/// 1. **The token hash is compared before the kind is looked at.** Answering "that is the wrong kind of
+///    enrollment" to a caller who does not hold the token would confirm the existence of an enrollment
+///    and which flow it belongs to, to anyone who asks. A caller that cannot prove it holds the token
+///    gets one answer, whatever is staged.
+/// 2. **Then the kind**, because the four flows differ in who may reach them: the wizard's door must not
+///    confirm a migration, and the migration door must not confirm a `Setup` record's staged settings.
+///
+/// Both cookie tokens are already fixed-width digests after hashing, so the comparison cannot leak the
+/// presented token's length.
+fn pending_unlocked_by(
+    state: &AppState,
+    presented: &str,
+    allowed: &[admin::EnrollmentKind],
+) -> Result<admin::PendingEnrollment, ApiError> {
     let record = match admin::read_pending(&state.store)
         .map_err(internal_store("读取绑定状态失败"))?
     {
@@ -597,13 +624,12 @@ fn enrollment_for(
         }
         admin::PendingStatus::Absent => return Err(ApiError::unauthorized("没有进行中的绑定")),
     };
-    // Both sides are already fixed-width digests, so the comparison cannot leak the token's length.
-    let presented_hash = admin::hash_token(&state.secret, &presented);
+    let presented_hash = admin::hash_token(&state.secret, presented);
     if !constant_time_eq(&state.secret, &presented_hash, &record.token_hash) {
         return Err(ApiError::unauthorized("绑定凭据无效"));
     }
-    if record.kind != admin::EnrollmentKind::Setup {
-        return Err(ApiError::unauthorized("该绑定不属于初始化流程"));
+    if !allowed.contains(&record.kind) {
+        return Err(ApiError::unauthorized("该绑定不属于此流程"));
     }
     Ok(record)
 }
@@ -862,6 +888,410 @@ pub async fn setup_cancel(
     admin::delete_pending(&state.store).map_err(internal_store("清除绑定状态失败"))?;
     Ok(no_store(HttpResponse::Ok())
         .cookie(cleared_setup_cookie(&req))
+        .json(json!({ "ok": true })))
+}
+
+// ---- legacy migration and host-local recovery -------------------------------------------------
+//
+// Both flows reuse the two-phase enrollment Task 3 built: prove ownership (the old site password, or
+// a one-time token that only a person with shell access to the host can mint), stage a
+// `PendingEnrollment` behind the `onego_enroll` cookie, and commit nothing until a code from the new
+// secret checks out. What differs between them — and from the wizard — is only *who is allowed to
+// start one*.
+
+/// The enrollment cookie for migration, reset and recovery (spec §5.3). Distinct from `onego_setup`
+/// so a wizard cookie can never drive these flows: they commit different things, and the setup door
+/// owns the staged `Settings`.
+const ENROLL_COOKIE: &str = "onego_enroll";
+
+/// The kinds the admin enrollment routes own. `Setup` is deliberately absent — the wizard has its own
+/// endpoints, and its record carries a staged `Settings` these routes must not be able to commit.
+const ADMIN_ENROLLMENT_KINDS: &[admin::EnrollmentKind] = &[
+    admin::EnrollmentKind::Migration,
+    admin::EnrollmentKind::Reset,
+    admin::EnrollmentKind::Recovery,
+];
+
+fn enroll_cookie(req: &HttpRequest, token: &str) -> Cookie<'static> {
+    cookie_builder(ENROLL_COOKIE, token.to_string(), req, SETUP_COOKIE_TTL_SECS)
+}
+
+fn cleared_enroll_cookie(req: &HttpRequest) -> Cookie<'static> {
+    cookie_builder(ENROLL_COOKIE, String::new(), req, 0)
+}
+
+/// The pending record this request's `onego_enroll` cookie unlocks, if this route owns its kind.
+fn admin_enrollment_for(
+    req: &HttpRequest,
+    state: &AppState,
+) -> Result<admin::PendingEnrollment, ApiError> {
+    let presented =
+        admin_enrollment_token(req).ok_or_else(|| ApiError::unauthorized("没有进行中的绑定"))?;
+    pending_unlocked_by(state, &presented, ADMIN_ENROLLMENT_KINDS)
+}
+
+fn admin_enrollment_token(req: &HttpRequest) -> Option<String> {
+    enrollment_token(req, ENROLL_COOKIE)
+}
+
+/// The body of `POST /api/admin/migrate`: the instance's old site password.
+///
+/// Deliberately **no** `Debug`: a derived one prints the password into any `{:?}`, including the
+/// message of a failed `unwrap` or `assert` — the same leak `Settings`'s hand-written impl exists to
+/// prevent. The struct is only ever an extractor, so nothing needs the impl.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrateBody {
+    #[serde(default)]
+    pub password: String,
+}
+
+/// The body of `POST /api/admin/recover`: the one-time token `one-go admin recovery` printed.
+///
+/// No `Debug` for the same reason as [`MigrateBody`]: this is a live credential until it is redeemed,
+/// and the whole point of the design is that it reaches a human's eyes exactly once.
+#[derive(Deserialize)]
+pub struct RecoverBody {
+    #[serde(default)]
+    pub token: String,
+}
+
+/// Stages a pending enrollment of `kind` and answers with its QR and a fresh `onego_enroll` cookie.
+///
+/// Shared by the two starts because they differ only in how ownership was proved. The caller must
+/// already hold `settings_write`, so the "is another enrollment live?" check and the write that
+/// claims the slot belong to one writer.
+fn stage_enrollment(
+    req: &HttpRequest,
+    state: &AppState,
+    kind: admin::EnrollmentKind,
+) -> Result<HttpResponse, ApiError> {
+    let secret = admin::new_secret();
+    let token = admin::random_token();
+    // Read now rather than at confirm time, so a corrupt counter fails the start instead of minting
+    // a doomed enrollment. The confirm re-reads it anyway: a token is not a revocation, so the
+    // version may legitimately have moved by the time the code arrives.
+    let session_version = session_version(state)?;
+    let expires_at = unix_now().saturating_add(SETUP_COOKIE_TTL_SECS);
+    let record = admin::PendingEnrollment {
+        kind,
+        secret: secret.clone(),
+        token_hash: admin::hash_token(&state.secret, &token),
+        expires_at,
+        session_version,
+        // Only `Setup` stages settings. A migration or recovery changes the second factor, not the
+        // configuration, so there is nothing to write but the secret.
+        settings: None,
+    };
+    admin::store_pending(&state.store, &record).map_err(internal_store("保存绑定状态失败"))?;
+    let qr_data_url =
+        admin::qr_data_url(&secret).map_err(|_| ApiError::internal("生成二维码失败"))?;
+    Ok(no_store(HttpResponse::Ok())
+        .cookie(enroll_cookie(req, &token))
+        .json(EnrollmentResponse {
+            qr_data_url,
+            expires_at,
+        }))
+}
+
+/// `POST /api/admin/migrate`: prove ownership with the legacy site password, then stage a TOTP
+/// enrollment (spec §5.4).
+///
+/// Open only while `migrationRequired` holds. An instance that is configured but has *no* legacy
+/// password has no credential left to prove ownership with, and the answer is the local recovery
+/// command rather than an enrollment any anonymous caller could start.
+#[post("/api/admin/migrate")]
+pub async fn admin_migrate(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<MigrateBody>,
+) -> Result<HttpResponse, ApiError> {
+    // The directly-connected address, never `X-Forwarded-For`: a header the caller writes cannot be
+    // the identity a brute-force budget is measured against.
+    let scope = peer_scope(&req);
+    let now = unix_now();
+    if !state.auth_rate_limiter.allow_attempt(&scope, now) {
+        return Err(ApiError::rate_limited("尝试次数过多，请稍后再试"));
+    }
+    let body = body.into_inner();
+
+    let _write_guard = state.settings_write.lock().await;
+
+    // A password is the only credential this door accepts. An empty or absent one is not "no check",
+    // it is "there is nothing here to check", so it is answered with the route that does work.
+    let legacy = state
+        .store
+        .get_str(SITE_PASSWORD_KEY)
+        .map_err(internal_store("读取口令状态失败"))?
+        .filter(|password| !password.is_empty())
+        .ok_or_else(|| {
+            ApiError::recovery_required(
+                "该实例没有旧口令，请在本机运行 one-go admin recovery 获取一次性恢复令牌",
+            )
+        })?;
+    // A committed secret beside a password means the migration already happened, and this must not
+    // become a way to install a second authenticator on an enrolled instance.
+    if state
+        .store
+        .admin_secret()
+        .map_err(internal_store("读取管理员状态失败"))?
+        .is_some()
+    {
+        return Err(ApiError::forbidden("实例已完成绑定，无法再次迁移"));
+    }
+
+    // A wrong password is a credential that was really checked, so it is metered on the address *and*
+    // against the instance-wide budget: this is one of the four endpoints §5.6 names.
+    if !constant_time_eq(&state.secret, &body.password, &legacy) {
+        record_failure(&state, &scope, now);
+        return Err(ApiError::unauthorized("旧口令错误"));
+    }
+    // Counted as a success only once everything below has gone through, so a 409 from another live
+    // enrollment does not hand back a budget this attempt did not earn.
+
+    admin::clear_expired_pending(&state.store).map_err(internal_store("读取绑定状态失败"))?;
+    if admin::load_pending(&state.store)
+        .map_err(internal_store("读取绑定状态失败"))?
+        .is_some()
+    {
+        return Err(ApiError::enrollment_in_progress(
+            "已有进行中的绑定，请先完成或等待其过期",
+        ));
+    }
+
+    let response = stage_enrollment(&req, &state, admin::EnrollmentKind::Migration)?;
+    state.auth_rate_limiter.record_success(&scope);
+    Ok(response)
+}
+
+/// `POST /api/admin/recover`: redeem a one-time token minted on this machine, then stage a TOTP
+/// enrollment (spec §5.4, §5.7).
+///
+/// The redemption is deliberately *atomic*: deleting the ticket and writing the pending record happen
+/// in one sled batch. A token therefore cannot be redeemed twice — not by two sequential requests,
+/// and not by two concurrent ones, which the settings write lock serialises — and a valid token
+/// really does replace an enrollment still in progress, which is the escape hatch for a browser that
+/// walked away from a QR.
+///
+/// Nothing is revoked here. The session version is bumped by the *confirmation*, when the secret
+/// actually changes: the admin who ran the command may never redeem the token, and logging them out
+/// for printing one would be a self-inflicted outage.
+#[post("/api/admin/recover")]
+pub async fn admin_recover(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<RecoverBody>,
+) -> Result<HttpResponse, ApiError> {
+    let scope = peer_scope(&req);
+    let now = unix_now();
+    if !state.auth_rate_limiter.allow_attempt(&scope, now) {
+        return Err(ApiError::rate_limited("尝试次数过多，请稍后再试"));
+    }
+    let body = body.into_inner();
+
+    let _write_guard = state.settings_write.lock().await;
+
+    // Read under the lock so two redemptions cannot both see the ticket: the first consume clears it,
+    // and the second is answered from a store that no longer has it.
+    let ticket = match admin::read_recovery_ticket(&state.store)
+        .map_err(internal_store("读取恢复令牌失败"))?
+    {
+        admin::RecoveryTicketStatus::Live(ticket) => *ticket,
+        // Both "never issued" and "issued, then expired" are the same answer to a caller: the token
+        // cannot be redeemed and the operator has to run the command again. Reporting them apart
+        // would tell an anonymous caller whether a recovery was ever started.
+        admin::RecoveryTicketStatus::Absent | admin::RecoveryTicketStatus::Expired => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::unauthorized("恢复令牌无效或已过期"));
+        }
+    };
+    if !constant_time_eq(
+        &state.secret,
+        &admin::hash_token(&state.secret, &body.token),
+        &ticket.token_hash,
+    ) {
+        record_failure(&state, &scope, now);
+        return Err(ApiError::unauthorized("恢复令牌无效或已过期"));
+    }
+
+    // The atomic consume: the ticket goes and the enrollment arrives in one sled batch, so a reader
+    // can never observe "ticket spent, nothing staged" (a lost enrollment) or "both present" (a
+    // reusable token). The insert overwrites any pending record, which is the documented behaviour:
+    // a valid token outranks an enrollment nobody may be able to confirm any more.
+    let secret = admin::new_secret();
+    let token = admin::random_token();
+    let session_version = session_version(&state)?;
+    let expires_at = now.saturating_add(SETUP_COOKIE_TTL_SECS);
+    let record = admin::PendingEnrollment {
+        kind: admin::EnrollmentKind::Recovery,
+        secret: secret.clone(),
+        token_hash: admin::hash_token(&state.secret, &token),
+        expires_at,
+        session_version,
+        settings: None,
+    };
+    let mut batch = sled::Batch::default();
+    batch.remove(ADMIN_RECOVERY_TICKET_KEY.as_bytes());
+    batch.insert(
+        admin::PENDING_ENROLLMENT_KEY.as_bytes(),
+        serde_json::to_string(&record)
+            .map_err(|error| ApiError::internal(format!("保存绑定状态失败：{error}")))?
+            .as_bytes(),
+    );
+    state
+        .store
+        .apply_batch(&batch)
+        .map_err(internal_store("兑换恢复令牌失败"))?;
+
+    let qr_data_url =
+        admin::qr_data_url(&secret).map_err(|_| ApiError::internal("生成二维码失败"))?;
+    state.auth_rate_limiter.record_success(&scope);
+    Ok(no_store(HttpResponse::Ok())
+        .cookie(enroll_cookie(&req, &token))
+        .json(EnrollmentResponse {
+            qr_data_url,
+            expires_at,
+        }))
+}
+
+/// `GET /api/admin/enrollment`: re-read the QR of the enrollment this browser started.
+///
+/// The gate is kind-dependent, because the flows differ in whether a session can exist at all:
+/// migration and recovery are reached by a caller who has *no* session yet (that is the whole point),
+/// so the enrollment cookie is the only credential they have. A reset belongs to an admin who is
+/// already logged in — it replaces a live authenticator — so it also demands the session, and a
+/// reset record forged into the store cannot be read without one.
+#[get("/api/admin/enrollment")]
+pub async fn admin_enrollment(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, ApiError> {
+    let record = admin_enrollment_for(&req, &state)?;
+    if record.kind == admin::EnrollmentKind::Reset {
+        require_admin(&req, &state)?;
+    }
+    let qr_data_url =
+        admin::qr_data_url(&record.secret).map_err(|_| ApiError::internal("生成二维码失败"))?;
+    Ok(no_store(HttpResponse::Ok()).json(EnrollmentResponse {
+        qr_data_url,
+        expires_at: record.expires_at,
+    }))
+}
+
+/// `POST /api/admin/enrollment/confirm`: check the new code, then commit the migration or recovery.
+///
+/// The commit is one sled batch — new secret, `version = current + 1`, the spent step, the
+/// materialised public-access flag, and the removal of the pending record, the legacy site password
+/// and any recovery ticket — followed by a flush. Either every key lands or none does, so there is no
+/// window in which the instance is enrolled but still holding the old credential, or revoked but
+/// still carrying the old secret.
+///
+/// The version is `current + 1`, read here rather than taken from the record: the record captured the
+/// version at *start* time, and a bump that already happened in between must not be undone by
+/// writing a stale number back.
+#[post("/api/admin/enrollment/confirm")]
+pub async fn admin_enrollment_confirm(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<ConfirmBody>,
+) -> Result<HttpResponse, ApiError> {
+    let scope = peer_scope(&req);
+    let now = unix_now();
+    if !state.auth_rate_limiter.allow_attempt(&scope, now) {
+        return Err(ApiError::rate_limited("尝试次数过多，请稍后再试"));
+    }
+    let record = admin_enrollment_for(&req, &state)?;
+
+    // Task 6 owns the reset arm. Until the reset start endpoint exists, a `Reset` record can only be
+    // forged in the store, and a 400 is the honest answer — committing it here would replace a live
+    // authenticator through a door that is supposed to require the current code first.
+    if record.kind == admin::EnrollmentKind::Reset {
+        return Err(ApiError::bad_request("重置认证器尚未开放"));
+    }
+
+    // Serialised with every other writer from here on: two confirms racing each other would both read
+    // the same `last_totp_step`, both accept the same code and both commit, spending one code twice.
+    let write_guard = state.settings_write.lock().await;
+    let last_step = state
+        .store
+        .last_totp_step()
+        .map_err(internal_store("读取动态码状态失败"))?;
+    let step = match admin::verify_code(&record.secret, &body.code, now, last_step) {
+        Ok(step) => step,
+        Err(admin::AdminError::ReplayedCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::otp_replayed("该动态码已使用，请稍后再试"));
+        }
+        // A valid enrollment cookie was presented, so any code here is a guess at its secret: both
+        // scopes, whether or not the guess was shaped like a code (same rule as `setup_confirm`).
+        Err(admin::AdminError::MalformedCode) | Err(admin::AdminError::InvalidCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::unauthorized("动态码错误"));
+        }
+        // The staged secret is one we generated, so this is a server fault, not the caller's.
+        Err(admin::AdminError::InvalidSecret) | Err(admin::AdminError::QrEncoding) => {
+            return Err(ApiError::internal("绑定状态无效"))
+        }
+    };
+
+    // Read the current settings through the one loader that owns the legacy derivation: deleting
+    // `meta:site_password` without materialising `meta:public_access` first would make
+    // `Settings::load` derive "public" and silently open a site that was closed.
+    let current = Settings::load(&state.store).map_err(internal_store("读取设置失败"))?;
+    let version = session_version(&state)?
+        .checked_add(1)
+        .ok_or_else(|| ApiError::internal("会话版本已溢出"))?;
+
+    let mut batch = sled::Batch::default();
+    batch.insert(ADMIN_TOTP_SECRET_KEY.as_bytes(), record.secret.as_bytes());
+    batch.insert(
+        ADMIN_SESSION_VERSION_KEY.as_bytes(),
+        version.to_string().as_bytes(),
+    );
+    batch.insert(
+        ADMIN_LAST_TOTP_STEP_KEY.as_bytes(),
+        step.to_string().as_bytes(),
+    );
+    batch.insert(
+        PUBLIC_ACCESS_KEY.as_bytes(),
+        public_access_literal(current.public_access),
+    );
+    batch.remove(admin::PENDING_ENROLLMENT_KEY.as_bytes());
+    batch.remove(SITE_PASSWORD_KEY.as_bytes());
+    // The ticket was consumed at redemption; removing it again makes "the flow is over" true even if
+    // the operator ran the command a second time between redeeming and confirming.
+    batch.remove(ADMIN_RECOVERY_TICKET_KEY.as_bytes());
+    state
+        .store
+        .apply_batch(&batch)
+        .map_err(internal_store("提交绑定失败"))?;
+    // Durable before it is acknowledged: a commit reported as done must survive a crash, or the
+    // browser moves on with a session for an instance that is still on the old credential.
+    state
+        .store
+        .flush()
+        .map_err(internal_store("提交绑定失败"))?;
+
+    // The process agrees with the disk, and the write lock is released with it. The legacy password
+    // is blanked in memory as well as removed on disk: `Settings::save` writes it back from the
+    // snapshot, so a stale copy would resurrect it on the next settings change.
+    let mut published = current;
+    published.site_password = String::new();
+    *state.settings.write().await = published.clone();
+    state.tokens.update_settings(&published);
+    drop(write_guard);
+
+    state.auth_rate_limiter.record_success(&scope);
+
+    let session = sign_session(&state.secret, now.saturating_add(COOKIE_TTL_SECS), version);
+    Ok(no_store(HttpResponse::Ok())
+        .cookie(cookie_builder(
+            SESSION_COOKIE,
+            session,
+            &req,
+            COOKIE_TTL_SECS,
+        ))
+        .cookie(cleared_enroll_cookie(&req))
         .json(json!({ "ok": true })))
 }
 

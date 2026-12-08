@@ -286,6 +286,55 @@ pub fn random_token() -> String {
     URL_SAFE_NO_PAD.encode(rand::random::<[u8; TOKEN_BYTES]>())
 }
 
+/// Mints a one-time recovery token and stores only its hash, returning the token and its deadline.
+///
+/// The caller — `one-go admin recovery` — prints the token and nothing else. This function writes
+/// the ticket but deliberately does **not** bump the session version and does not flush: issuing a
+/// ticket is not a revocation (nothing about the instance's credentials has changed yet, and the
+/// admin may never redeem the token), and the durability point belongs to the one caller that
+/// prints a secret, so it flushes right before the print.
+///
+/// A second call replaces the first ticket. One ticket at a time is the design: the CLI is the only
+/// writer and the newest ticket is the one a human is still holding, so the older one becoming dead
+/// is what the operator expects.
+pub fn issue_recovery_token(store: &Store, session_secret: &[u8]) -> anyhow::Result<(String, i64)> {
+    let token = random_token();
+    let expires_at = now_secs().saturating_add(RECOVERY_TTL_SECS);
+    store.set_recovery_ticket(&RecoveryTicket {
+        token_hash: hash_token(session_secret, &token),
+        expires_at,
+    })?;
+    Ok((token, expires_at))
+}
+
+/// The live recovery ticket, honouring its deadline.
+///
+/// Reports the same three states as [`read_pending`], and for the same reason: the recovery endpoint
+/// needs "an expired ticket exists" (which is an answer to give the operator) to be distinguishable
+/// from "no ticket has ever been issued", while both must leave the key clean. An expired ticket is
+/// deleted on the way past — expiry is absolute, so the token can never be redeemed later.
+pub fn read_recovery_ticket(store: &Store) -> anyhow::Result<RecoveryTicketStatus> {
+    let Some(ticket) = store.get_recovery_ticket()? else {
+        return Ok(RecoveryTicketStatus::Absent);
+    };
+    if ticket.expires_at <= now_secs() {
+        store.delete_recovery_ticket()?;
+        return Ok(RecoveryTicketStatus::Expired);
+    }
+    Ok(RecoveryTicketStatus::Live(Box::new(ticket)))
+}
+
+/// What the store holds for the recovery-ticket key. Mirrors [`PendingStatus`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryTicketStatus {
+    /// No ticket, or one too corrupt to use.
+    Absent,
+    /// A ticket past its deadline. It has been removed by the read.
+    Expired,
+    /// A redeemable ticket. Boxed to keep the enum small next to its two empty siblings.
+    Live(Box<RecoveryTicket>),
+}
+
 /// The hash stored instead of a token: HMAC-SHA256 under the process session secret, base64url.
 ///
 /// Keyed rather than a plain SHA-256 so a database dump alone cannot be brute-forced offline against

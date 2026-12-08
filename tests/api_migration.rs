@@ -163,26 +163,7 @@ impl Fixture {
     }
 
     async fn send(&self, req: web_test::TestRequest) -> Res {
-        let state = self.state.clone();
-        let app = web_test::init_service(
-            App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
-        )
-        .await;
-        let resp = web_test::call_service(&app, req.to_request()).await;
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let cookies = headers
-            .get_all(header::SET_COOKIE)
-            .filter_map(|value| value.to_str().ok())
-            .filter_map(|value| Cookie::parse(value.to_string()).ok())
-            .collect();
-        let body = web_test::read_body(resp).await.to_vec();
-        Res {
-            status,
-            headers,
-            cookies,
-            body,
-        }
+        send(&self.state, req).await
     }
 
     async fn get(&self, uri: &str) -> Res {
@@ -401,6 +382,30 @@ fn with_cookie(
     match value {
         Some(value) => req.cookie(Cookie::new(name.to_string(), value.to_string())),
         None => req,
+    }
+}
+
+/// One request through a freshly configured app, keeping the status, headers, cookies and body.
+async fn send(state: &Data<AppState>, req: web_test::TestRequest) -> Res {
+    let state = state.clone();
+    let app = web_test::init_service(
+        App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+    )
+    .await;
+    let resp = web_test::call_service(&app, req.to_request()).await;
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let cookies = headers
+        .get_all(header::SET_COOKIE)
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|value| Cookie::parse(value.to_string()).ok())
+        .collect();
+    let body = web_test::read_body(resp).await.to_vec();
+    Res {
+        status,
+        headers,
+        cookies,
+        body,
     }
 }
 
@@ -944,6 +949,84 @@ async fn recover_redeems_a_token_exactly_once() {
         f.pending().secret,
         pending.secret,
         "the live enrollment keeps its secret"
+    );
+}
+
+/// The environment variable that turns [`recover_crash_child`] into the child of
+/// [`the_redemption_survives_an_unclean_exit`], carrying the data dir to use.
+const RECOVER_CRASH_CHILD_ENV: &str = "ONEGO_RECOVER_CRASH_CHILD";
+
+/// The child half of [`the_redemption_survives_an_unclean_exit`]: issue a token the way the CLI
+/// does, redeem it, then die the way a power cut would — no drop, no flush of the harness's own,
+/// nothing that could stand in for the handler's.
+///
+/// A no-op unless `ONEGO_RECOVER_CRASH_CHILD` is set, so a normal run of this file runs nothing here.
+#[actix_web::test]
+async fn recover_crash_child() {
+    let Some(dir) = std::env::var_os(RECOVER_CRASH_CHILD_ENV) else {
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    // The operator's own order: the CLI writes the ticket while the service is stopped, and the
+    // service then starts over the same directory and redeems it. `cli::recovery` opens and closes
+    // its store, so sled's exclusive lock is free again by the time the app state is built.
+    let token = one_go::cli::recovery(dir).expect("the recovery command issues a token");
+    let state = Data::new(
+        build_app_state_with(
+            dir,
+            one_go::graph::OAuthEndpoints {
+                base: "http://127.0.0.1:1".to_string(),
+            },
+            "http://127.0.0.1:1/v1.0".to_string(),
+            100,
+        )
+        .expect("build app state"),
+    );
+    let res = send(
+        &state,
+        web_test::TestRequest::post()
+            .uri("/api/admin/recover")
+            .peer_addr(peer(80))
+            .set_json(json!({ "token": token })),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+
+    // No unwinding, no `Drop`, no flush: the handler is the only thing that could have made the
+    // redemption durable, which is exactly what is under test.
+    std::process::abort();
+}
+
+/// A token reported as spent must not be spendable again after a crash — "兑换时原子消费令牌" — so
+/// the redemption's batch has to be *flushed*, not merely applied.
+///
+/// `Store::flush`'s own docs say a batch alone may be lost on an unclean exit, and sled's default
+/// flush interval is 500 ms. Both writes ride the one batch: losing it loses the ticket's removal
+/// *and* the staged enrollment, which leaves the token redeemable again from any browser still
+/// holding it. The child redeems and aborts; the parent reopens the data dir and looks.
+#[actix_web::test]
+async fn the_redemption_survives_an_unclean_exit() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let exe = std::env::current_exe().expect("test binary");
+    let child = std::process::Command::new(exe)
+        .args(["--exact", "recover_crash_child"])
+        .env(RECOVER_CRASH_CHILD_ENV, dir.path())
+        .output()
+        .expect("spawn the crashing child");
+    assert!(
+        !child.status.success(),
+        "the child was supposed to abort, not exit cleanly"
+    );
+
+    let store = Store::open(dir.path()).expect("reopen the data dir");
+    assert_eq!(
+        store.get_str(TICKET_KEY).expect("read the ticket"),
+        None,
+        "the redeemed ticket survived the crash, so the token can be redeemed a second time"
+    );
+    assert!(
+        store.get_str(PENDING_KEY).expect("read pending").is_some(),
+        "the staged enrollment did not survive the crash, so the redemption was lost with it"
     );
 }
 

@@ -1142,6 +1142,13 @@ pub async fn admin_recover(
         .store
         .apply_batch(&batch)
         .map_err(internal_store("兑换恢复令牌失败"))?;
+    // Durable before it is acknowledged: a token reported as spent must not be spendable again after
+    // a crash, and the ticket's removal rides the same batch as the staged enrollment — a lost batch
+    // would lose both and hand the token back to whoever still holds it.
+    state
+        .store
+        .flush()
+        .map_err(internal_store("兑换恢复令牌失败"))?;
 
     let qr_data_url =
         admin::qr_data_url(&secret).map_err(|_| ApiError::internal("生成二维码失败"))?;

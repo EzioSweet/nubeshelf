@@ -12,6 +12,15 @@ const SESSION_SECRET_KEY: &str = "meta:session_secret";
 /// Length of the HMAC session key; anything else stored under `meta:session_secret` is corrupt.
 const SESSION_SECRET_LEN: usize = 32;
 
+/// Whether anonymous visitors may read the drive. Stored as the literal `true` / `false`.
+const PUBLIC_ACCESS_KEY: &str = "meta:public_access";
+/// Monotonic admin session version; bumping it invalidates every cookie minted before the bump.
+const ADMIN_SESSION_VERSION_KEY: &str = "meta:admin_session_version";
+/// Base32 TOTP secret of the single admin; absent until enrollment completes.
+const ADMIN_TOTP_SECRET_KEY: &str = "meta:admin_totp_secret";
+/// The newest TOTP time step accepted, so a code cannot be replayed.
+const ADMIN_LAST_TOTP_STEP_KEY: &str = "meta:admin_last_totp_step";
+
 const PROGRESS_PREFIX: &str = "progress:";
 const FAVORITE_PREFIX: &str = "fav:";
 const RECENT_PREFIX: &str = "recent:";
@@ -48,10 +57,18 @@ impl StreamMode {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// serde is implemented for **persistence only**: Task 3 stores a whole pending `Settings` inside the
+/// enrollment record, so it can be committed in one sled batch alongside the TOTP secret. It must
+/// never be serialised into a response — the struct carries the site password and the Azure client
+/// secret in plain text, which is why the API answers with `SettingsView` instead.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub site_title: String,
     pub site_password: String,
+    /// Whether a visitor without an admin session may read files. `site_password` is on its way out
+    /// (Task 4 replaces it with a TOTP admin login), and this flag is what replaces its "empty means
+    /// open" rule.
+    pub public_access: bool,
     pub stream_mode: StreamMode,
     pub site_logo: String,
     pub tenant: String,
@@ -66,7 +83,7 @@ pub struct Settings {
 /// the message of an `unwrap()`/`assert_eq!` failure, which is exactly how a credential ends up in a
 /// terminal, a CI log, or an issue report. Both fields are replaced by whether one is set, which is
 /// all a diagnostic ever needs to know (and is the same shape `/api/settings` exposes as
-/// `hasClientSecret`).
+/// `hasClientSecret`). Everything else, `public_access` included, is plain state and prints as such.
 impl fmt::Debug for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Settings")
@@ -75,6 +92,7 @@ impl fmt::Debug for Settings {
                 "site_password",
                 &format_args!("<set:{}>", !self.site_password.is_empty()),
             )
+            .field("public_access", &self.public_access)
             .field("stream_mode", &self.stream_mode)
             .field("site_logo", &self.site_logo)
             .field("tenant", &self.tenant)
@@ -93,6 +111,7 @@ impl Default for Settings {
         Self {
             site_title: "我的网盘".to_string(),
             site_password: String::new(),
+            public_access: true,
             stream_mode: StreamMode::Redirect,
             site_logo: String::new(),
             tenant: "organizations".to_string(),
@@ -111,13 +130,27 @@ impl Settings {
             .as_deref()
             .and_then(StreamMode::parse)
             .unwrap_or(default.stream_mode);
+        let site_password = store
+            .get_str("meta:site_password")?
+            .unwrap_or(default.site_password);
+        let public_access = match store.get_str(PUBLIC_ACCESS_KEY)? {
+            // Only the two literals count; anything else in the key is corrupt and takes the
+            // default, rather than silently locking every anonymous visitor out.
+            Some(value) => match value.as_str() {
+                "true" => true,
+                "false" => false,
+                _ => default.public_access,
+            },
+            // Written before this key existed: the site password was the only access switch, so a
+            // protected instance migrates to private. An upgrade must never widen access.
+            None => site_password.is_empty(),
+        };
         Ok(Self {
             site_title: store
                 .get_str("meta:site_title")?
                 .unwrap_or(default.site_title),
-            site_password: store
-                .get_str("meta:site_password")?
-                .unwrap_or(default.site_password),
+            site_password,
+            public_access,
             stream_mode,
             site_logo: store
                 .get_str("meta:site_logo")?
@@ -137,15 +170,35 @@ impl Settings {
         })
     }
 
+    /// The nine settings keys, as one sled batch.
+    ///
+    /// Callers pass the batch they are already filling — Task 3 commits settings together with the
+    /// enrollment record — so the whole set lands in a single write. `save` is the plain case.
+    pub fn write_batch(&self, batch: &mut sled::Batch) {
+        batch.insert(b"meta:site_title", self.site_title.as_bytes());
+        batch.insert(b"meta:site_password", self.site_password.as_bytes());
+        batch.insert(
+            PUBLIC_ACCESS_KEY.as_bytes(),
+            if self.public_access {
+                b"true".as_ref()
+            } else {
+                b"false".as_ref()
+            },
+        );
+        batch.insert(b"meta:stream_mode", self.stream_mode.as_str().as_bytes());
+        batch.insert(b"meta:site_logo", self.site_logo.as_bytes());
+        batch.insert(b"meta:azure_tenant", self.tenant.as_bytes());
+        batch.insert(b"meta:azure_client_id", self.client_id.as_bytes());
+        batch.insert(b"meta:azure_client_secret", self.client_secret.as_bytes());
+        batch.insert(b"meta:azure_redirect_uri", self.redirect_uri.as_bytes());
+    }
+
+    /// Applies every setting in one batch, so a reader can never observe a title from this write
+    /// next to credentials from the last one (the hybrid the eight separate inserts allowed).
     pub fn save(&self, store: &Store) -> Result<()> {
-        store.set_str("meta:site_title", &self.site_title)?;
-        store.set_str("meta:site_password", &self.site_password)?;
-        store.set_str("meta:stream_mode", self.stream_mode.as_str())?;
-        store.set_str("meta:site_logo", &self.site_logo)?;
-        store.set_str("meta:azure_tenant", &self.tenant)?;
-        store.set_str("meta:azure_client_id", &self.client_id)?;
-        store.set_str("meta:azure_client_secret", &self.client_secret)?;
-        store.set_str("meta:azure_redirect_uri", &self.redirect_uri)?;
+        let mut batch = sled::Batch::default();
+        self.write_batch(&mut batch);
+        store.apply_batch(&batch)?;
         store.db.flush()?;
         Ok(())
     }
@@ -218,6 +271,41 @@ impl Store {
         Ok(())
     }
 
+    /// Applies a batch of writes and deletes as one atomic sled operation.
+    pub fn apply_batch(&self, batch: &sled::Batch) -> Result<()> {
+        // sled takes the batch by value, so callers that keep filling theirs pass a reference.
+        self.db.apply_batch(batch.clone())?;
+        Ok(())
+    }
+
+    /// The admin session version, `0` until the first enrollment writes one.
+    ///
+    /// A value that does not parse is an error, not a `0`: defaulting a corrupt version would
+    /// invalidate every live session at once, and defaulting a corrupt time step would let an
+    /// already-used TOTP code through.
+    pub fn session_version(&self) -> Result<u64> {
+        self.read_counter(ADMIN_SESSION_VERSION_KEY)
+    }
+
+    /// The Base32 TOTP secret of the admin, `None` while the instance is not yet enrolled.
+    pub fn admin_secret(&self) -> Result<Option<String>> {
+        self.get_str(ADMIN_TOTP_SECRET_KEY)
+    }
+
+    /// The newest TOTP time step accepted, `0` before the first successful code.
+    pub fn last_totp_step(&self) -> Result<u64> {
+        self.read_counter(ADMIN_LAST_TOTP_STEP_KEY)
+    }
+
+    fn read_counter(&self, key: &str) -> Result<u64> {
+        match self.get_str(key)? {
+            Some(value) => value
+                .parse::<u64>()
+                .with_context(|| format!("decode {key}")),
+            None => Ok(0),
+        }
+    }
+
     pub fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
         let mut pairs = Vec::new();
         for entry in self.db.scan_prefix(prefix) {
@@ -263,7 +351,7 @@ impl Store {
     ///
     /// Keyspaces §6.8 declares non-critical use [`Store::get_json_or_absent`] instead, and
     /// [`Store::get_progress`] is the example.
-    fn get_json<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+    pub(crate) fn get_json<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         match self.db.get(key)? {
             Some(value) => Ok(Some(
                 serde_json::from_slice(&value).with_context(|| format!("decode {key}"))?,
@@ -285,7 +373,7 @@ impl Store {
         }
     }
 
-    fn set_json<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+    pub(crate) fn set_json<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
         let encoded = serde_json::to_vec(value).with_context(|| format!("encode {key}"))?;
         self.db.insert(key, encoded)?;
         Ok(())
@@ -461,6 +549,46 @@ mod tests {
         );
     }
 
+    /// `public_access` is a plain flag, not a credential: the hand-written `Debug` must still show it,
+    /// or the impl stops being a usable diagnostic for the access model.
+    #[test]
+    fn debug_prints_public_access() {
+        assert!(
+            format!("{:?}", Settings::default()).contains("public_access: true"),
+            "public_access missing from Debug"
+        );
+        let private = Settings {
+            public_access: false,
+            ..Settings::default()
+        };
+        assert!(
+            format!("{private:?}").contains("public_access: false"),
+            "public_access missing from Debug"
+        );
+    }
+
+    /// Task 3 stores a whole pending `Settings` inside the enrollment record, so the struct has to
+    /// survive a JSON round trip.
+    #[test]
+    fn settings_round_trip_through_json() {
+        let settings = Settings {
+            site_title: "我的云".into(),
+            site_password: "pw".into(),
+            public_access: false,
+            stream_mode: StreamMode::Proxy,
+            site_logo: "/logo.png".into(),
+            tenant: "consumers".into(),
+            client_id: "cid".into(),
+            client_secret: "secret".into(),
+            redirect_uri: "https://drive.example/callback".into(),
+        };
+        let encoded = serde_json::to_string(&settings).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Settings>(&encoded).unwrap(),
+            settings
+        );
+    }
+
     #[test]
     fn defaults_when_empty() {
         let d = tempfile::tempdir().unwrap();
@@ -482,6 +610,7 @@ mod tests {
         let saved = Settings {
             site_title: "我的云".into(),
             site_password: "pw".into(),
+            public_access: false,
             stream_mode: StreamMode::Proxy,
             site_logo: "/logo.png".into(),
             tenant: "consumers".into(),
@@ -495,6 +624,207 @@ mod tests {
         }
         let s = store(d.path());
         assert_eq!(Settings::load(&s).unwrap(), saved);
+    }
+
+    #[test]
+    fn public_access_defaults_to_true() {
+        assert!(Settings::default().public_access);
+
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        assert!(Settings::load(&s).unwrap().public_access);
+    }
+
+    /// A private drive has to stay private across a restart: `false` is persisted, not recomputed.
+    #[test]
+    fn public_access_false_survives_a_save_and_reload() {
+        let d = tempfile::tempdir().unwrap();
+        {
+            let s = store(d.path());
+            let settings = Settings {
+                public_access: false,
+                ..Settings::default()
+            };
+            settings.save(&s).unwrap();
+            assert_eq!(
+                s.get_str("meta:public_access").unwrap().as_deref(),
+                Some("false")
+            );
+        }
+        let s = store(d.path());
+        assert!(!Settings::load(&s).unwrap().public_access);
+
+        // And back to public, so the flag is not write-once.
+        let public = Settings {
+            public_access: true,
+            ..Settings::default()
+        };
+        public.save(&s).unwrap();
+        assert_eq!(
+            s.get_str("meta:public_access").unwrap().as_deref(),
+            Some("true")
+        );
+        assert!(Settings::load(&s).unwrap().public_access);
+    }
+
+    /// The key is written as the two literals `true` / `false` and nothing else, and a value that is
+    /// neither is treated as the default rather than as "private" or a hard error.
+    #[test]
+    fn public_access_is_stored_as_a_plain_literal_and_a_corrupt_value_defaults_to_public() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        for (stored, expected) in [
+            ("true", true),
+            ("false", false),
+            // Anything else is corrupt: a stray space, a JSON literal, a number, an empty value.
+            ("TRUE", true),
+            (" true", true),
+            ("true ", true),
+            ("1", true),
+            ("0", true),
+            (r#""false""#, true),
+            ("", true),
+            ("not-a-bool", true),
+        ] {
+            s.set_str("meta:public_access", stored).unwrap();
+            assert_eq!(
+                Settings::load(&s).unwrap().public_access,
+                expected,
+                "value {stored:?}"
+            );
+        }
+    }
+
+    /// An upgrade must never silently make a private drive public. Before this key existed, the only
+    /// access switch was "is a site password set", so that is what the migration reads.
+    #[test]
+    fn a_legacy_instance_without_the_key_migrates_from_the_site_password() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+
+        // Legacy and password-protected -> private.
+        s.set_str("meta:site_password", "hunter2").unwrap();
+        assert!(!Settings::load(&s).unwrap().public_access);
+
+        // Legacy and open -> public.
+        s.del("meta:site_password").unwrap();
+        assert!(Settings::load(&s).unwrap().public_access);
+
+        // An empty password is the same as no password.
+        s.set_str("meta:site_password", "").unwrap();
+        assert!(Settings::load(&s).unwrap().public_access);
+
+        // Once the key exists it is authoritative, even against a password-protected legacy row.
+        s.set_str("meta:site_password", "hunter2").unwrap();
+        s.set_str("meta:public_access", "true").unwrap();
+        assert!(Settings::load(&s).unwrap().public_access);
+        s.set_str("meta:public_access", "false").unwrap();
+        s.del("meta:site_password").unwrap();
+        assert!(!Settings::load(&s).unwrap().public_access);
+    }
+
+    #[test]
+    fn admin_meta_readers_default_when_absent() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        assert_eq!(s.session_version().unwrap(), 0);
+        assert_eq!(s.admin_secret().unwrap(), None);
+        assert_eq!(s.last_totp_step().unwrap(), 0);
+    }
+
+    #[test]
+    fn admin_meta_readers_return_what_was_written() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.set_str("meta:admin_session_version", "7").unwrap();
+        s.set_str("meta:admin_totp_secret", "JBSWY3DPEHPK3PXP")
+            .unwrap();
+        s.set_str("meta:admin_last_totp_step", "123456789").unwrap();
+        assert_eq!(s.session_version().unwrap(), 7);
+        assert_eq!(
+            s.admin_secret().unwrap().as_deref(),
+            Some("JBSWY3DPEHPK3PXP")
+        );
+        assert_eq!(s.last_totp_step().unwrap(), 123_456_789);
+    }
+
+    /// A corrupt counter must not read as zero — that would replay an accepted TOTP step and reset
+    /// every admin session — so the readers report the error rather than guessing.
+    #[test]
+    fn corrupt_admin_counters_are_an_error_not_a_default() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.set_str("meta:admin_session_version", "not-a-number")
+            .unwrap();
+        assert!(
+            s.session_version().is_err(),
+            "a corrupt session version read as Ok"
+        );
+
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.set_str("meta:admin_last_totp_step", "-1").unwrap();
+        assert!(
+            s.last_totp_step().is_err(),
+            "a corrupt time step read as Ok"
+        );
+    }
+
+    #[test]
+    fn apply_batch_writes_and_deletes_in_one_call() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.set_str("meta:old", "gone").unwrap();
+
+        let mut batch = sled::Batch::default();
+        batch.insert(b"meta:a", b"1");
+        batch.insert(b"meta:b", b"2");
+        batch.remove(b"meta:old");
+        s.apply_batch(&batch).unwrap();
+
+        assert_eq!(s.get_str("meta:a").unwrap().as_deref(), Some("1"));
+        assert_eq!(s.get_str("meta:b").unwrap().as_deref(), Some("2"));
+        assert_eq!(s.get_str("meta:old").unwrap(), None);
+    }
+
+    /// An empty batch is a no-op, so a caller that filtered everything out cannot wipe state.
+    #[test]
+    fn apply_batch_with_no_operations_changes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        s.set_str("meta:a", "1").unwrap();
+        s.apply_batch(&sled::Batch::default()).unwrap();
+        assert_eq!(s.get_str("meta:a").unwrap().as_deref(), Some("1"));
+    }
+
+    /// The point of the batch: one `save` lands as a single write, so a reader can never observe a
+    /// settings set made of some old keys and some new ones.
+    #[test]
+    fn save_writes_all_nine_settings_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        Settings::default().save(&s).unwrap();
+        let keys: Vec<String> = s
+            .scan_prefix("meta:")
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| key)
+            .filter(|key| key != "meta:session_secret")
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                "meta:azure_client_id",
+                "meta:azure_client_secret",
+                "meta:azure_redirect_uri",
+                "meta:azure_tenant",
+                "meta:public_access",
+                "meta:site_logo",
+                "meta:site_password",
+                "meta:site_title",
+                "meta:stream_mode",
+            ]
+        );
     }
 
     #[test]

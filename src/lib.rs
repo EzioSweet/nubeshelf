@@ -26,12 +26,12 @@ pub struct AppState {
     /// Serialises the whole settings mutation — read the snapshot, write sled, publish the in-memory
     /// copy — so two concurrent `PUT /api/settings` calls cannot interleave.
     ///
-    /// `Settings::save` writes eight sled keys with no transaction, and the handler computes
-    /// `credentials_changed` from a snapshot taken before it writes. Without this lock, two writes
-    /// that overlap can land as a hybrid (a title change and a credential change each computed from
-    /// the pre-other snapshot), and the refresh-token delete can be decided from a stale view — the
-    /// worst failure mode in the app, since it leaves credentials and token out of step. Held for
-    /// the duration of `put_settings` and `setup` only.
+    /// `Settings::save` applies its nine keys as one sled batch, so a reader can no longer see a
+    /// title from this write next to credentials from the last one. The lock is still needed: the
+    /// handler computes `credentials_changed` from a snapshot taken *before* it writes, so two writes
+    /// that overlap can still decide the refresh-token delete from a stale view — the worst failure
+    /// mode in the app, since it leaves credentials and token out of step. Held for the duration of
+    /// `put_settings` and `setup` only.
     pub settings_write: tokio::sync::Mutex<()>,
     pub store: Arc<Store>,
     pub secret: Vec<u8>,
@@ -43,6 +43,9 @@ pub struct AppState {
     pub graph: Arc<Graph>,
     pub guard: Arc<Guard>,
     pub caches: Arc<Caches>,
+    /// Sliding-window limiter for the authentication endpoints (Tasks 3–5 gate on it). One instance
+    /// per process, shared by every worker thread.
+    pub auth_rate_limiter: web::rate_limit::RateLimiter,
 }
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -154,6 +157,7 @@ pub fn build_app_state_with(
         graph,
         guard,
         caches: Arc::new(Caches::new()),
+        auth_rate_limiter: web::rate_limit::RateLimiter::new(),
     })
 }
 

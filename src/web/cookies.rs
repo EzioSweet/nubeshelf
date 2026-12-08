@@ -13,6 +13,10 @@ pub const UNLOCK_COOKIE: &str = "unlocked";
 #[serde(deny_unknown_fields)]
 pub struct SessionPayload {
     pub exp: i64,
+    /// The admin session version the cookie was minted for. Required, with no `#[serde(default)]`:
+    /// a cookie written before versioning existed fails to decode, so pre-upgrade sessions are
+    /// invalid by construction rather than by a comparison someone could forget to make.
+    pub ver: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,14 +59,22 @@ fn verify_json<T: for<'de> Deserialize<'de>>(secret: &[u8], token: &str) -> Opti
     serde_json::from_str(&verify(secret, token)?).ok()
 }
 
-pub fn sign_session(secret: &[u8], exp: i64) -> String {
-    let json = serde_json::to_string(&SessionPayload { exp }).expect("payload serializes");
+pub fn sign_session(secret: &[u8], exp: i64, ver: u64) -> String {
+    let json = serde_json::to_string(&SessionPayload { exp, ver }).expect("payload serializes");
     sign(secret, &json)
 }
 
-pub fn verify_session(secret: &[u8], token: &str, now: i64) -> Option<SessionPayload> {
+/// Verifies a session cookie and its version. `None` means "not an admin session": a bad signature,
+/// an expired cookie, a payload of the wrong shape, or a `ver` other than the version now current
+/// (which is how a session is revoked wholesale — bump the version, every older cookie stops working).
+pub fn verify_session(
+    secret: &[u8],
+    token: &str,
+    now: i64,
+    expected_ver: u64,
+) -> Option<SessionPayload> {
     let payload: SessionPayload = verify_json(secret, token)?;
-    (payload.exp > now).then_some(payload)
+    (payload.exp > now && payload.ver == expected_ver).then_some(payload)
 }
 
 pub fn sign_unlock(secret: &[u8], exp: i64, paths: &[String]) -> String {
@@ -85,11 +97,35 @@ mod tests {
 
     #[test]
     fn roundtrip_and_tamper() {
-        let t = sign_session(b"k", 1000);
-        assert_eq!(verify_session(b"k", &t, 999).unwrap().exp, 1000);
-        assert!(verify_session(b"k", &t, 1001).is_none()); // 过期
-        assert!(verify_session(b"other", &t, 999).is_none()); // 篡改密钥
-        assert!(verify_session(b"k", "garbage", 999).is_none());
+        let t = sign_session(b"k", 1000, 3);
+        assert_eq!(verify_session(b"k", &t, 999, 3).unwrap().exp, 1000);
+        assert!(verify_session(b"k", &t, 1001, 3).is_none()); // 过期
+        assert!(verify_session(b"other", &t, 999, 3).is_none()); // 篡改密钥
+        assert!(verify_session(b"k", "garbage", 999, 3).is_none());
+    }
+
+    /// The session carries the admin session version, so a bump invalidates every cookie minted
+    /// before it. A payload without `ver` — i.e. a cookie from before the upgrade — must fail to
+    /// decode, which fails closed rather than authenticating an old token.
+    #[test]
+    fn session_version_must_match_and_a_versionless_payload_is_rejected() {
+        let token = sign_session(b"k", 1000, 3);
+        assert_eq!(verify_session(b"k", &token, 999, 3).unwrap().ver, 3);
+        assert!(verify_session(b"k", &token, 999, 4).is_none());
+        assert!(verify_session(b"k", &token, 999, 2).is_none());
+        assert!(verify_session(b"k", &sign(b"k", r#"{"exp":1000}"#), 999, 0).is_none());
+        // Zero is a real version, not "unset": a `ver: 0` cookie is rejected where 1 is expected.
+        assert!(verify_session(b"k", &sign_session(b"k", 1000, 0), 999, 1).is_none());
+        assert_eq!(
+            verify_session(b"k", &sign_session(b"k", 1000, 0), 999, 0)
+                .unwrap()
+                .ver,
+            0
+        );
+        // An extra field is still rejected outright.
+        assert!(
+            verify_session(b"k", &sign(b"k", r#"{"exp":1000,"ver":3,"x":1}"#), 999, 3).is_none()
+        );
     }
 
     #[test]
@@ -103,10 +139,10 @@ mod tests {
 
     #[test]
     fn exp_equal_to_now_is_expired() {
-        let t = sign_session(b"k", 1000);
-        assert!(verify_session(b"k", &t, 1000).is_none());
-        assert!(verify_session(b"k", &t, 1001).is_none());
-        assert!(verify_session(b"k", &t, 999).is_some());
+        let t = sign_session(b"k", 1000, 0);
+        assert!(verify_session(b"k", &t, 1000, 0).is_none());
+        assert!(verify_session(b"k", &t, 1001, 0).is_none());
+        assert!(verify_session(b"k", &t, 999, 0).is_some());
 
         let u = sign_unlock(b"k", 1000, &[]);
         assert!(verify_unlock(b"k", &u, 1000).is_none());
@@ -149,22 +185,22 @@ mod tests {
 
     #[test]
     fn rejects_tampered_payload_and_tag() {
-        let t = sign_session(b"k", 1000);
+        let t = sign_session(b"k", 1000, 0);
         let (payload_b64, tag_b64) = t.split_once('.').unwrap();
 
         let forged_payload = URL_SAFE_NO_PAD.encode(r#"{"exp":999999999}"#);
-        assert!(verify_session(b"k", &format!("{forged_payload}.{tag_b64}"), 0).is_none());
+        assert!(verify_session(b"k", &format!("{forged_payload}.{tag_b64}"), 0, 0).is_none());
 
         let forged_tag = URL_SAFE_NO_PAD.encode([0u8; 32]);
-        assert!(verify_session(b"k", &format!("{payload_b64}.{forged_tag}"), 0).is_none());
+        assert!(verify_session(b"k", &format!("{payload_b64}.{forged_tag}"), 0, 0).is_none());
 
         let short_tag = URL_SAFE_NO_PAD.encode([0u8; 8]);
-        assert!(verify_session(b"k", &format!("{payload_b64}.{short_tag}"), 0).is_none());
+        assert!(verify_session(b"k", &format!("{payload_b64}.{short_tag}"), 0, 0).is_none());
     }
 
     #[test]
     fn rejects_malformed_tokens() {
-        let t = sign_session(b"k", 1000);
+        let t = sign_session(b"k", 1000, 0);
         let (payload_b64, tag_b64) = t.split_once('.').unwrap();
         let cases = [
             String::new(),
@@ -178,7 +214,7 @@ mod tests {
         ];
         for token in cases {
             assert!(
-                verify_session(b"k", &token, 0).is_none(),
+                verify_session(b"k", &token, 0, 0).is_none(),
                 "token: {token:?}"
             );
         }
@@ -186,23 +222,30 @@ mod tests {
 
     #[test]
     fn rejects_signed_non_json_or_wrong_shape_payload() {
-        assert!(verify_session(b"k", &sign(b"k", "not json"), 0).is_none());
-        assert!(verify_session(b"k", &sign(b"k", r#"{"exp":"1000"}"#), 0).is_none());
-        assert!(verify_session(b"k", &sign(b"k", "{}"), 0).is_none());
-        assert!(verify_unlock(b"k", &sign_session(b"k", 1000), 0).is_none());
+        assert!(verify_session(b"k", &sign(b"k", "not json"), 0, 0).is_none());
+        assert!(
+            verify_session(b"k", &sign(b"k", r#"{"exp":"1000"}"#), 0, 0).is_none(),
+            "string exp"
+        );
+        assert!(verify_session(b"k", &sign(b"k", "{}"), 0, 0).is_none());
+        assert!(
+            verify_session(b"k", &sign(b"k", r#"{"exp":1000,"ver":"3"}"#), 0, 0).is_none(),
+            "string ver"
+        );
+        assert!(verify_unlock(b"k", &sign_session(b"k", 1000, 0), 0).is_none());
     }
 
     #[test]
     fn unlock_token_cannot_be_replayed_as_session() {
         let unlock = sign_unlock(b"k", 1000, &["/secret".into()]);
-        assert!(verify_session(b"k", &unlock, 0).is_none());
+        assert!(verify_session(b"k", &unlock, 0, 0).is_none());
     }
 
     #[test]
     fn empty_secret_roundtrips_and_rejects_other_secret() {
-        let t = sign_session(b"", 1000);
-        assert_eq!(verify_session(b"", &t, 0).unwrap().exp, 1000);
-        assert!(verify_session(b"k", &t, 0).is_none());
+        let t = sign_session(b"", 1000, 0);
+        assert_eq!(verify_session(b"", &t, 0, 0).unwrap().exp, 1000);
+        assert!(verify_session(b"k", &t, 0, 0).is_none());
     }
 
     #[test]

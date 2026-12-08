@@ -629,16 +629,19 @@ async fn a_forged_or_expired_session_cookie_is_not_authenticated() {
     let f = Fixture::new().await;
     f.configure(SITE_PASSWORD).await;
 
-    let forged = one_go::web::cookies::sign_session(b"wrong-secret", 4_000_000_000);
+    let forged = one_go::web::cookies::sign_session(b"wrong-secret", 4_000_000_000, 0);
     assert!(!session_ok_accepts(&f.state, &forged));
     assert!(!session_ok_accepts(&f.state, "garbage"));
     assert!(!session_ok_accepts(&f.state, SITE_PASSWORD));
 
-    let expired = one_go::web::cookies::sign_session(&f.state.secret, 1);
+    let expired = one_go::web::cookies::sign_session(&f.state.secret, 1, 0);
     assert!(!session_ok_accepts(&f.state, &expired));
 
-    let current =
-        one_go::web::cookies::sign_session(&f.state.secret, one_go::web::api::unix_now() + 60);
+    let current = one_go::web::cookies::sign_session(
+        &f.state.secret,
+        one_go::web::api::unix_now() + 60,
+        f.state.store.session_version().unwrap(),
+    );
     assert!(session_ok_accepts(&f.state, &current));
 }
 

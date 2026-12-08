@@ -934,8 +934,11 @@ async fn streaming_requires_a_session_once_a_site_password_is_set() {
         assert_eq!(res.error_code(), "unauthorized", "{uri}");
     }
 
-    let session =
-        one_go::web::cookies::sign_session(&f.state.secret, one_go::web::api::unix_now() + 60);
+    let session = one_go::web::cookies::sign_session(
+        &f.state.secret,
+        one_go::web::api::unix_now() + 60,
+        f.state.store.session_version().unwrap(),
+    );
     let authenticated = f
         .get_with_session("/api/stream?path=/movie.mp4", &session)
         .await;
@@ -998,8 +1001,11 @@ async fn the_presigned_request_carries_only_the_range_header() {
     f.mount_cdn_range("bytes=0-1", partial("bytes 0-1/10", b"01"))
         .await;
 
-    let session =
-        one_go::web::cookies::sign_session(&f.state.secret, one_go::web::api::unix_now() + 60);
+    let session = one_go::web::cookies::sign_session(
+        &f.state.secret,
+        one_go::web::api::unix_now() + 60,
+        f.state.store.session_version().unwrap(),
+    );
     let res = send(
         &f.state,
         test::TestRequest::get()

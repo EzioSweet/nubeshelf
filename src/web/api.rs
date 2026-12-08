@@ -196,10 +196,25 @@ fn cookie_builder(
 fn session_cookie(state: &AppState, req: &HttpRequest) -> Cookie<'static> {
     cookie_builder(
         SESSION_COOKIE,
-        sign_session(&state.secret, unix_now().saturating_add(COOKIE_TTL_SECS)),
+        sign_session(
+            &state.secret,
+            unix_now().saturating_add(COOKIE_TTL_SECS),
+            session_version(state),
+        ),
         req,
         COOKIE_TTL_SECS,
     )
+}
+
+/// The admin session version every session cookie is minted with and checked against.
+///
+/// One reader for both halves on purpose: if signing and verifying disagreed about the current
+/// version, every cookie would be rejected. `0` is what an instance that has never enrolled reports,
+/// and a value that fails to parse degrades to the same `0` rather than locking everyone out —
+/// nothing writes this key until Task 3, so today it is always `0`. Task 4 replaces the fallback
+/// with a fallible gate once the key has a writer.
+fn session_version(state: &AppState) -> u64 {
+    state.store.session_version().unwrap_or(0)
 }
 
 fn cleared_session_cookie(req: &HttpRequest) -> Cookie<'static> {
@@ -220,10 +235,14 @@ fn unlock_cookie(state: &AppState, req: &HttpRequest, paths: &[String]) -> Cooki
     )
 }
 
-/// A valid, unexpired `session` cookie signed with the current session secret.
+/// A valid, unexpired `session` cookie signed with the current session secret and carrying the
+/// current session version.
 fn session_cookie_valid(req: &HttpRequest, state: &AppState) -> bool {
+    let ver = session_version(state);
     req.cookie(SESSION_COOKIE)
-        .and_then(|cookie| verify_session(&state.secret, cookie.value(), unix_now()).map(|_| ()))
+        .and_then(|cookie| {
+            verify_session(&state.secret, cookie.value(), unix_now(), ver).map(|_| ())
+        })
         .is_some()
 }
 
@@ -422,6 +441,9 @@ pub async fn setup(
     let settings = Settings {
         site_title: body.site_title,
         site_password: keep_if_empty(current.site_password.clone(), body.site_password),
+        // Setup does not own the access flag; leave whatever the instance already had (on a fresh
+        // install that is the default, public). Task 3 moves this write behind TOTP enrollment.
+        public_access: current.public_access,
         stream_mode,
         site_logo: body.site_logo,
         tenant: if body.tenant.is_empty() {

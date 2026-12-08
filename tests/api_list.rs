@@ -369,8 +369,11 @@ async fn listing_requires_a_session_once_a_site_password_is_set() {
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
     assert_eq!(anonymous.error_code(), "unauthorized");
 
-    let session =
-        one_go::web::cookies::sign_session(&f.state.secret, one_go::web::api::unix_now() + 60);
+    let session = one_go::web::cookies::sign_session(
+        &f.state.secret,
+        one_go::web::api::unix_now() + 60,
+        f.state.store.session_version().unwrap(),
+    );
     let authenticated = f.get_with_session("/api/list?path=/", &session).await;
     assert_eq!(authenticated.status, StatusCode::OK);
     assert_eq!(authenticated.names(), ["a.txt".to_string()]);

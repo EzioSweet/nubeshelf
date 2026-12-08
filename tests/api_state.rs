@@ -62,7 +62,12 @@ impl Fixture {
     }
 
     fn session(&self) -> String {
-        one_go::web::cookies::sign_session(&self.state.secret, one_go::web::api::unix_now() + 60)
+        let ver = self.state.store.session_version().expect("session version");
+        one_go::web::cookies::sign_session(
+            &self.state.secret,
+            one_go::web::api::unix_now() + 60,
+            ver,
+        )
     }
 
     async fn mount_children(&self, dir: &str, body: Value) {

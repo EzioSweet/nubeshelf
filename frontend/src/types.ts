@@ -36,17 +36,6 @@ export interface Item {
   progress: Progress | null;
 }
 
-/** The Azure registration the settings panel edits. The secret itself is never sent down. */
-export interface Prefill {
-  tenant: string;
-  clientId: string;
-  redirectUri: string;
-  hasClientSecret: boolean;
-  siteTitle: string;
-  siteLogo: string;
-  streamMode: StreamMode;
-}
-
 /**
  * `GET /api/settings` — the stored settings, for the admin page.
  *
@@ -54,11 +43,24 @@ export interface Prefill {
  * and the site password is not a field the product has any more. That absence is what makes "blank means
  * keep" the only workable rule for the secret.
  *
- * Task 8 replaces `siteAuthRequired` with `publicAccess`; this task leaves the type alone so the settings
- * panel keeps compiling until the page that owns it lands.
+ * **One field per field of the backend's `SettingsView`** (`src/web/api.rs`), and no more: the old
+ * `settings` panel extended a `Prefill` interface that also described `/api/config`'s Azure prefill, but
+ * `/api/config` stopped carrying one in Task 4 (spec §5.4), so the shared shape described a contract
+ * neither endpoint has. `publicAccess` replaces the deleted `siteAuthRequired` — it is the switch this
+ * page owns, and it is a boolean rather than a string, which is why `buildSettingsPayload` diffs it
+ * separately from the seven text fields.
  */
-export interface SettingsView extends Prefill {
-  siteAuthRequired: boolean;
+export interface SettingsView {
+  siteTitle: string;
+  siteLogo: string;
+  /** Whether anonymous visitors may read files. Directory locks apply in both positions. */
+  publicAccess: boolean;
+  streamMode: StreamMode;
+  tenant: string;
+  clientId: string;
+  /** The secret itself is never sent down; this is the only trace of it on the wire. */
+  hasClientSecret: boolean;
+  redirectUri: string;
 }
 
 /**

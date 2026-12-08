@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
@@ -61,6 +61,20 @@ function armAfter(source: string, branch: string, next: string): string {
   return source.slice(start, end);
 }
 
+/** The source between two markers, so an assertion is about one section rather than the whole file. */
+function sliceBetween(source: string, from: string, to: string): string {
+  const start = source.indexOf(from);
+  expect(start, `${from} must exist`).toBeGreaterThanOrEqual(0);
+  const end = source.indexOf(to, start + from.length);
+  expect(end, `${to} must follow ${from}`).toBeGreaterThan(start);
+  return source.slice(start, end);
+}
+
+/** Reads a source that this task creates, without failing the whole suite at import time when absent. */
+function readOptional(url: URL): string {
+  return existsSync(fileURLToPath(url)) ? read(url) : "";
+}
+
 describe("the admin surface is routed and reachable", () => {
   /**
    * Spec §6.1: `/admin` and `/admin/recover` are the two admin screens, and the navbar's ⚙ became a
@@ -94,6 +108,190 @@ describe("the admin surface is routed and reachable", () => {
     // The panel is deleted in Task 8; the mount had to go in Task 7, because `PANELS` drives a
     // settings entry that no longer exists and the shell would not typecheck with it.
     expect(shell).not.toContain("SettingsPanel");
+  });
+});
+
+describe("the settings page replaces the panel", () => {
+  /**
+   * Spec §6.2: the settings are a *page* at `/admin`, not a 浮层 off the navbar.
+   *
+   * The move is not cosmetic. A panel is opened by the shell and closed by the shell, so its form state
+   * lives and dies with a click; a page is a place, so it reads `GET /api/settings` when it mounts and
+   * has no `open` condition to get wrong. That is why the assertions below pin the mount — a page that
+   * only fetched while some `open` prop said so would show an empty form forever.
+   */
+  const adminView = read(new URL("./views/AdminView.tsx", import.meta.url));
+  const settingsPage = readOptional(new URL("./views/AdminSettings.tsx", import.meta.url));
+  const settingsStyles = readOptional(new URL("./views/AdminSettings.module.scss", import.meta.url));
+
+  it("mounts AdminSettings on /admin's signed-in branch instead of the placeholder", () => {
+    // The seam Task 7 left behind. A placeholder left in place would ship a 管理员设置 card with no
+    // controls at all — and the deleted panel's form would be the only copy of that behaviour, gone.
+    expect(adminView).toMatch(/<AdminSettings[\s\S]{0,200}?refreshConfig=\{props\.refreshConfig\}/);
+    expect(adminView).not.toContain("设置加载中…");
+    expect(settingsPage).not.toBe("");
+  });
+
+  it("deletes the old settings panel and its stylesheet", () => {
+    // Both halves: an orphan `.tsx` would still typecheck (nothing imports it) and keep the component
+    // alive as a second, untested settings form; an orphan `.module.scss` is dead CSS in the bundle.
+    expect(existsSync(fileURLToPath(new URL("./components/SettingsPanel.tsx", import.meta.url)))).toBe(false);
+    expect(existsSync(fileURLToPath(new URL("./components/SettingsPanel.module.scss", import.meta.url)))).toBe(
+      false,
+    );
+  });
+
+  it("ships a module alongside the view, following the app's convention", () => {
+    // Every other view pairs `X.tsx` with `X.module.scss`; a view importing a stylesheet that does not
+    // exist is a build failure, and this suite has no other way to catch a *deleted* one.
+    expect(settingsStyles).toContain(".page");
+  });
+
+  it("reads the settings when the page mounts, not when a panel opens", () => {
+    // There is no open/close on a page: mount is the only moment it has. A `createEffect` gated on an
+    // `open` prop is the shape this replaced, and its absence is what the negative assertion pins.
+    expect(settingsPage).toMatch(/onMount\(\(\) => \{\s*void load\(\);\s*\}\);/);
+    expect(settingsPage).toMatch(/getSettings\(\)/);
+    expect(settingsPage).not.toMatch(/props\.open/);
+  });
+
+  it("renames the save action 保存设置, and re-reads the config after every save", () => {
+    // `refreshConfig()` is the whole point of the save being more than a PUT: the top bar's title and
+    // the landing guard both read `/api/config`, which only the shell owns. Without it a save changes
+    // the stored settings and leaves the screen showing the old title — and, for the switch, leaves the
+    // router believing the site is still in the state it was loaded in.
+    const submit = sliceBetween(settingsPage, "async function submit(", "function toAuthorize(");
+    expect(submit).toMatch(/await putSettings\(/);
+    const saved = submit.indexOf("await putSettings(");
+    const refreshed = submit.indexOf("await props.refreshConfig()");
+    expect(refreshed, "submit must call refreshConfig").toBeGreaterThanOrEqual(0);
+    expect(refreshed, "refreshConfig must follow the write it reflects").toBeGreaterThan(saved);
+    expect(settingsPage).toContain("保存设置");
+  });
+
+  it("states what the public switch does, in both positions", () => {
+    /**
+     * The copy is the feature. `publicAccess` is a one-checkbox switch that hands a stranger the whole
+     * drive or takes it away, and the two consequences a reader could not guess are (a) that a directory
+     * lock still applies when the site is public, and (b) that favourites, recents and playback progress
+     * stay admin-only in *both* positions. Asserting the words 公开访问 exist would pin nothing; these
+     * sentences are the two facts an admin is deciding with.
+     *
+     * Sliced from the section heading to the next one, so the assertions are about the switch's own block
+     * rather than about the file. Comments are already stripped by `read`, so the heading found here is
+     * the rendered one.
+     */
+    const section = sliceBetween(settingsPage, "公开访问", "Azure 应用凭据");
+    expect(section).toContain("任何人可浏览、预览、播放和下载");
+    expect(section).toContain("目录锁仍然有效");
+    expect(section).toContain("都需要管理员登录");
+    expect(section).toContain("收藏、最近访问和播放进度始终只有管理员可见");
+  });
+
+  it("binds the switch to the stored value rather than defaulting it", () => {
+    // A checkbox hardcoded to `false` renders a public instance as closed — the one reading an admin
+    // must never be given — and a save from it would then submit nothing, so nothing would correct it.
+    expect(settingsPage).toMatch(/checked=\{current\(\)\.form\.publicAccess\}/);
+    expect(settingsPage).toMatch(/patch\("publicAccess", event\.currentTarget\.checked\)/);
+  });
+});
+
+describe("the reset flow can be started, confirmed, and cannot pretend to be cancelled", () => {
+  /**
+   * Spec §5.4's OTP 重置: the current authenticator authorises its own replacement.
+   *
+   * Two facts make this flow different from the wizard's. The reset record has **no cancel endpoint** —
+   * only `DELETE /api/setup` exists, for the wizard's own record — so the UI may offer a way *back* to
+   * the start form but must not claim the pending record was cancelled. And a second start while one is
+   * live answers `409 enrollment_in_progress`, because replacing the secret would strand the browser
+   * holding the first QR. Both are pinned here, because both are exactly the kind of copy a hasty
+   * implementation gets wrong.
+   */
+  const settingsPage = readOptional(new URL("./views/AdminSettings.tsx", import.meta.url));
+
+  it("proves the current authenticator before staging a replacement", () => {
+    // `currentCode`, not `code`: the two codes belong to two different secrets, and requiring the current
+    // one is what stops a stolen session from installing an authenticator of the attacker's own.
+    expect(settingsPage).toMatch(/startOtpReset\(/);
+    expect(settingsPage).toContain("当前动态码");
+  });
+
+  it("shows the new QR with the shared EnrollmentForm and commits through the shared confirm", () => {
+    expect(settingsPage).toMatch(/<EnrollmentForm/);
+    expect(settingsPage).toMatch(/confirmAdminEnrollment\(/);
+  });
+
+  it("re-reads the config after the new authenticator is confirmed, and says the old sessions die", () => {
+    // The confirm bumps the session version, so every other browser's cookie is dead at that moment —
+    // and the admin needs to be told, because their other devices will silently answer 401.
+    const confirm = sliceBetween(settingsPage, "async function confirmReset(", "function returnToResetStart(");
+    const confirmed = confirm.indexOf("await confirmAdminEnrollment(");
+    const refreshed = confirm.indexOf("await props.refreshConfig()");
+    expect(confirmed).toBeGreaterThanOrEqual(0);
+    expect(refreshed, "the reset confirm must refresh the config").toBeGreaterThan(confirmed);
+    expect(settingsPage).toContain("其它设备上的管理员会话已失效");
+  });
+
+  it("explains the 409 instead of cancelling, since no endpoint can cancel the record", () => {
+    // The honest state: something *is* still pending for ~15 minutes. The message says so and names the
+    // two ways forward; a bare 409 shown as an error would read like a failure of the start request.
+    expect(settingsPage).toMatch(/enrollment_in_progress/);
+    expect(settingsPage).toContain("已有一个待完成的重置");
+    expect(settingsPage).toContain("15 分钟");
+    // And nothing in the page may claim a cancellation happened.
+    expect(settingsPage).not.toContain("取消重置");
+    expect(settingsPage).not.toContain("已取消");
+  });
+
+  it("names the way back without promising the record is gone", () => {
+    // A way back exists because a QR screen with no exit is a dead end if the admin changed their mind —
+    // but it only returns the *screen* to the start form, and says the record outlives it.
+    expect(settingsPage).toContain("返回上一步");
+    expect(settingsPage).toContain("待完成的重置记录仍然保留");
+  });
+
+  it("does not nest the enrollment form inside the settings form", () => {
+    /**
+     * `EnrollmentForm` renders a `<form>` of its own, so a reset section inside the settings `<form>` would
+     * be a nested form — which the HTML parser silently un-nests by dropping the inner opening tag. 确认并
+     * 完成绑定 would then submit the *settings* form: a QR confirm that instead PUTs the page's fields, and
+     * a pending authenticator that never gets committed.
+     *
+     * No DOM here, so the invariant is counted rather than parsed: open tags minus close tags is one form
+     * per rendered branch, and the reset section starts after the settings form has been closed.
+     */
+    const opens = (settingsPage.match(/<form[\s>]/g) ?? []).length;
+    const closes = (settingsPage.match(/<\/form>/g) ?? []).length;
+    expect(opens, "the page must render its own forms in matched pairs").toBe(closes);
+    // The settings form must close before 管理员安全 opens, so the reset's form cannot be its child.
+    const settingsClose = settingsPage.indexOf("</form>");
+    const security = settingsPage.indexOf("重置认证器");
+    expect(settingsClose).toBeGreaterThanOrEqual(0);
+    expect(security).toBeGreaterThan(settingsClose);
+  });
+});
+
+describe("the panel shell grew no settings-only shape", () => {
+  /**
+   * `PanelShell`'s `wide` prop and `StatePanel.module.scss`'s `.wide` / `.formBody` existed for one
+   * caller: the settings panel. With that panel gone there is no caller left, and a dead prop is worse
+   * than dead code — it is a branch (`props.wide ? … : …`) that no test can reach and that the next
+   * panel author would copy.
+   */
+  const shellSource = read(new URL("./components/StatePanel.tsx", import.meta.url));
+  const shellStyles = readFileSync(
+    fileURLToPath(new URL("./components/StatePanel.module.scss", import.meta.url)),
+    "utf8",
+  );
+
+  it("drops the wide prop and its class expression from PanelShell", () => {
+    expect(shellSource).not.toContain("wide");
+    expect(shellSource).toMatch(/class=\{styles\.panel\}/);
+  });
+
+  it("drops the settings-only classes from the stylesheet", () => {
+    expect(shellStyles).not.toMatch(/^\.wide\s*\{/m);
+    expect(shellStyles).not.toMatch(/^\.formBody\s*\{/m);
   });
 });
 

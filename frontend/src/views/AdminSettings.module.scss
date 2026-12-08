@@ -1,0 +1,432 @@
+/* 管理员设置页. Tokens only — see styles/theme.scss, which index.tsx loads once for the whole app;
+   this file never @uses the theme, or the token blocks would be re-emitted into this module's CSS.
+
+   The page owns its scroll container (the shell is a full-height flex column, so `flex: 1` plus
+   `overflow-y: auto` is what makes the settings scroll while the top bar stays put). That is also why the
+   old panel's `.formBody` is gone: a card did not scroll, a page does. */
+
+.page {
+  display: flex;
+  flex: 1;
+  /* Without `min-height: 0` a flex item refuses to shrink below its content, and the page would grow the
+     document instead of scrolling inside the viewport. */
+  min-height: 0;
+  flex-direction: column;
+  align-items: center;
+  overflow-y: auto;
+  padding: var(--space-6) var(--space-4);
+}
+
+.card {
+  display: flex;
+  width: 100%;
+  max-width: 46rem;
+  flex-direction: column;
+  gap: var(--space-5);
+  padding: var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.title {
+  margin: 0;
+  font-size: 1.2rem;
+  font-weight: 600;
+}
+
+/* Both the outer wrapper (which holds the settings form and the 管理员安全 section as siblings, so no
+   two forms are ever nested) and the settings `<form>` itself. Same rule for both, because they are the
+   same column of blocks. */
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+/* A titled block of the form. The border is what separates 站点 / 公开访问 / Azure 凭据 / 管理员安全,
+   with no nesting of cards inside the card. */
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--hairline);
+}
+
+.section > .sectionTitle:first-child {
+  margin-top: calc(-1 * var(--space-1));
+}
+
+.sectionTitle {
+  margin: 0;
+  color: var(--text);
+  font-size: 0.95rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+/* Two columns of inputs on a wide screen, one on a narrow one — the same split the wizard uses. */
+.grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-4);
+
+  @media (min-width: 640px) {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+/*
+ * A grid item's default `min-width: auto` lets an input's intrinsic width (the `size` attribute, ~20
+ * characters) push its track past the card, so the pair overflows side by side. The theme ships no
+ * `box-sizing` reset, so the field opts out on its own.
+ */
+.grid > .field {
+  min-width: 0;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.label {
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.95rem;
+}
+
+.input:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent-soft);
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+}
+
+.hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.6;
+}
+
+/*
+ * The connection row: the state, what it means, and the one action that changes it.
+ *
+ * `authorized` comes from `/api/config`, i.e. from whether a refresh token exists — the same fact the
+ * landing guard uses, so the page and the guard cannot disagree about whether the drive is connected.
+ */
+.status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  font-size: 0.85rem;
+}
+
+.ok {
+  color: var(--success);
+  font-weight: 600;
+}
+
+.off {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.statusText {
+  flex: 1;
+  min-width: 8rem;
+  color: var(--muted);
+}
+
+.reauth {
+  flex: none;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--accent);
+  font-family: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.reauth:hover {
+  background: var(--surface-hover);
+  color: var(--accent-hover);
+}
+
+/*
+ * The public-access switch: a checkbox and the state it is in, on one line.
+ *
+ * The `:checked` styling leans on the accent tokens for the same reason the copy is long — this control
+ * hands a stranger the whole drive, so "is it on?" must be answerable at a glance rather than by reading
+ * a checkbox's fill.
+ */
+.switchRow {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  cursor: pointer;
+}
+
+.switch {
+  width: 1.1rem;
+  height: 1.1rem;
+  flex: none;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.switchLabel {
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+/* The two consequences, as a list rather than a paragraph: they are read as a pair before deciding. */
+.rules {
+  display: flex;
+  margin: 0;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-left: var(--space-4);
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1.6;
+}
+
+.rules strong {
+  color: var(--text);
+}
+
+/*
+ * The tick that lets a credential change through. Styled as a warning for the same reason the wizard's
+ * tick is: it authorises something the user cannot undo by pressing 撤销 — the old refresh token is gone,
+ * and only a Microsoft login brings a drive back.
+ */
+.confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--warning);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  color: var(--warning);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.confirm input[type="checkbox"] {
+  flex: none;
+  margin: 2px 0 0;
+  accent-color: var(--warning);
+}
+
+.saved {
+  padding: var(--space-3);
+  border: 1px solid var(--success);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  color: var(--success);
+  font-size: 0.85rem;
+}
+
+/*
+ * The post-credential-change notice: the save worked, and the drive is now disconnected because that is
+ * what the save meant. It is a warning rather than the green 已保存 box because the visitor's next action
+ * is mandatory, not optional.
+ */
+.reauthNotice {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border: 1px solid var(--warning);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  color: var(--warning);
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
+.reauthTitle {
+  margin: 0;
+  font-weight: 600;
+}
+
+.reauthNotice p {
+  margin: 0;
+}
+
+/*
+ * 管理员安全. Set apart from the settings by a danger-tinted border, because the action inside it replaces
+ * the credential that guards the whole instance.
+ */
+.danger {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--warning);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+}
+
+.danger .sectionTitle {
+  color: var(--warning);
+}
+
+.resetForm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+/* The way back from the QR screen, beside the sentence that says it is only the screen. */
+.backRow {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.secondary {
+  align-self: flex-start;
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.secondary:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.secondary:disabled {
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  /*
+   * Sticky to the bottom of the page's scroll container, so 保存设置 is on screen whatever the viewport
+   * height. Without it the button sits below the fold on a short window — and the page has four sections
+   * now, so "below the fold" is the ordinary case rather than the exception.
+   *
+   * The negative margins buy the padding back: the page pads itself, and a sticky element would otherwise
+   * inherit that inset and float a strip of unpainted background behind the bar.
+   */
+  position: sticky;
+  bottom: 0;
+  margin: 0 calc(-1 * var(--space-5)) calc(-1 * var(--space-5));
+  padding: var(--space-3) var(--space-5);
+  border-top: 1px solid var(--hairline);
+  background: var(--surface);
+}
+
+.submit {
+  padding: var(--space-2) var(--space-5);
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-family: inherit;
+  font-size: 0.95rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.submit:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.submit:disabled {
+  background: var(--surface-hover);
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+
+.error {
+  padding: var(--space-3);
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 0.85rem;
+}
+
+/* The one-line states: a note while loading, a fact when the reset landed. */
+.loading {
+  margin: 0;
+  padding: var(--space-4);
+  color: var(--muted);
+  font-size: 0.9rem;
+  text-align: center;
+}
+
+.savedTitle {
+  margin: 0;
+  font-weight: 600;
+}
+
+.savedText {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1.6;
+}
+
+/* The admin page's notice and link, restated here because this page is no longer inside AdminView's card. */
+.notice {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1.6;
+}
+
+.link {
+  margin-left: var(--space-2);
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.link:hover {
+  text-decoration: underline;
+}

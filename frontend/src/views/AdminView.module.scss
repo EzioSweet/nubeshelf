@@ -122,17 +122,3 @@
   font-family: var(--font-mono);
   font-size: 0.85rem;
 }
-
-/*
- * Task 8 replaces this with the settings form. Deliberately styled as a placeholder rather than as a
- * loading spinner: it is not waiting for anything, it is a section that does not exist yet.
- */
-.placeholder {
-  margin: 0;
-  padding: var(--space-4);
-  border: 1px dashed var(--border);
-  border-radius: var(--radius);
-  color: var(--text-faint);
-  font-size: 0.9rem;
-  text-align: center;
-}

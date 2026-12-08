@@ -19,8 +19,8 @@
    * `border-box` is load-bearing, not cosmetic: the app ships no global box-sizing reset, so without it
    * `min-height` sizes the *content* box and the bar renders 25px taller than `--topbar-h` (padding +
    * border on top of it). The navbar panels anchor at `top: var(--topbar-h)` under a bar that paints
-   * above them, so a too-tall bar hides each panel's title and 关闭 button behind it — and the ⚙ panel is
-   * the only recovery path for a configured-but-unauthorised instance. `styles/layers.test.ts` pins this
+   * above them, so a too-tall bar hides each panel's title and 关闭 button behind it — and 收藏 /
+   * 最近访问 then become unclosable except by a click below the bar. `styles/layers.test.ts` pins this
    * declaration for exactly that reason.
    */
   box-sizing: border-box;

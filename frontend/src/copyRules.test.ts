@@ -62,8 +62,13 @@ describe("the site password is gone from the UI", () => {
       .map((name) => `views/${name}`);
     expect(viewSources()).toEqual(views);
     // Today's listing, spelled out so a view appearing or disappearing is a visible edit here too.
+    // `AdminSettings.tsx` is Task 8's settings page — the direct successor of the deleted
+    // `components/SettingsPanel.tsx`, which was the one component that still contained 站点口令 four
+    // times. It is in scope by construction (the scan reads the directory) and by name here, so the
+    // day the settings form drifts back to a password field this file says so.
     expect(views).toEqual([
       "views/AdminLogin.tsx",
+      "views/AdminSettings.tsx",
       "views/AdminView.tsx",
       "views/AuthorizeView.tsx",
       "views/BrowserView.tsx",
@@ -165,10 +170,12 @@ describe("the admin page handles its own state", () => {
     expect(admin).toContain("AdminLogin");
   });
 
-  it("leaves the signed-in placeholder for Task 8 to replace", () => {
-    // Deliberately not a settings UI: this task ships the contract, the routing and the login. The
-    // placeholder is the seam Task 8 fills, and pinning its exact wording is what makes that visible.
-    expect(admin).toContain("设置加载中…");
+  it("mounts the settings page on the signed-in branch", () => {
+    // Task 7 pinned the placeholder as the seam Task 8 fills; this is the other side of that pin. The
+    // signed-in branch must be the settings page itself — a placeholder that survived would be a
+    // 管理员设置 card with no controls, and the component that owned them was deleted with it.
+    expect(admin).toMatch(/<AdminSettings/);
+    expect(admin).not.toContain("设置加载中…");
   });
 
   it("offers all three ways in: a code, the old password, a recovery token", () => {

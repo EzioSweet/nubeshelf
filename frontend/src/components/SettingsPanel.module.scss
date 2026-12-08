@@ -1,0 +1,232 @@
+/* 设置浮层的表单. Tokens only — see styles/theme.scss; this file never @uses the theme, or the token
+   blocks would be re-emitted into this module's CSS.
+
+   The card itself — its anchor, its width, its header, its z-index — belongs to StatePanel.module.scss,
+   which `PanelShell` renders. Only the form inside it is styled here. */
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* Two columns of inputs on a wide screen, one on a narrow one — the same split the wizard uses. */
+.grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-4);
+
+  @media (min-width: 640px) {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+/*
+ * A grid item's default `min-width: auto` lets an input's intrinsic width (the `size` attribute, ~20
+ * characters) push its track past the card, so the pair overflows side by side. The theme ships no
+ * `box-sizing` reset, so the field opts out on its own.
+ */
+.grid > .field {
+  min-width: 0;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.label {
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.95rem;
+}
+
+.input:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent-soft);
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+}
+
+/* A section heading between the two halves of the form: 站点 and Azure 应用凭据. */
+.section {
+  margin: 0;
+  color: var(--text);
+  font-size: 0.85rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+/*
+ * The connection row: the state, what it means, and the one action that changes it.
+ *
+ * `authorized` comes from `/api/config`, i.e. from whether a refresh token exists — the same fact the
+ * landing guard uses, so the panel and the guard cannot disagree about whether the drive is connected.
+ */
+.status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  font-size: 0.85rem;
+}
+
+.ok {
+  color: var(--success);
+  font-weight: 600;
+}
+
+.off {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.statusText {
+  flex: 1;
+  min-width: 8rem;
+  color: var(--muted);
+}
+
+.reauth {
+  flex: none;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--accent);
+  font-family: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.reauth:hover {
+  background: var(--surface-hover);
+  color: var(--accent-hover);
+}
+
+/*
+ * The tick that lets a credential change through. Styled as a warning for the same reason the wizard's
+ * clear-the-secret tick is: it authorises something the user cannot undo by pressing 撤销 — the old
+ * refresh token is gone, and only a Microsoft login brings a drive back.
+ */
+.confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--warning);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  color: var(--warning);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.confirm input[type="checkbox"] {
+  flex: none;
+  margin: 2px 0 0;
+  accent-color: var(--warning);
+}
+
+.saved {
+  padding: var(--space-3);
+  border: 1px solid var(--success);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  color: var(--success);
+  font-size: 0.85rem;
+}
+
+/*
+ * The post-credential-change notice: the save worked, and the drive is now disconnected because that is
+ * what the save meant. It is a warning rather than the green 已保存 box because the visitor's next action
+ * is mandatory, not optional.
+ */
+.reauthNotice {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border: 1px solid var(--warning);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  color: var(--warning);
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
+.reauthTitle {
+  margin: 0;
+  font-weight: 600;
+}
+
+.reauthNotice p {
+  margin: 0;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  /*
+   * Sticky to the bottom of the panel's scroll container, so 保存 is on screen whatever the viewport
+   * height. Without it the button sits below the fold on a short window, and a click where the user
+   * expects it lands on the click-away layer instead — which closes the panel and loses the edit.
+   * The negative margins buy the padding back: the scroll container pads itself, and a sticky element
+   * would otherwise inherit that inset and float a strip of unpainted card behind the bar.
+   */
+  position: sticky;
+  bottom: 0;
+  margin: 0 calc(-1 * var(--space-4)) calc(-1 * var(--space-4));
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--hairline);
+  background: var(--surface);
+}
+
+.submit {
+  padding: var(--space-2) var(--space-5);
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-family: inherit;
+  font-size: 0.95rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.submit:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.submit:disabled {
+  background: var(--surface-hover);
+  color: var(--text-faint);
+  cursor: not-allowed;
+}

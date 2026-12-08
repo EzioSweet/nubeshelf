@@ -1,0 +1,48 @@
+/* The listing container, in both layouts. Tokens only — see styles/theme.scss.
+ *
+ * The list header's columns come from styles/listing, the same partial FileCard's `.row` uses, so the
+ * labels cannot drift away from the values they label. */
+
+@use "../styles/listing" as *;
+
+/* --- grid layout ---
+ * `auto-fill` with a fluid track: the tiles reflow from one column on a phone to as many as fit,
+ * with no breakpoint of their own to keep in step with the tile's minimum width. */
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
+  gap: var(--space-3);
+}
+
+/* --- list layout --- */
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+/* The header labels the rows' columns, so it shares their geometry from styles/listing. */
+.head {
+  display: grid;
+  grid-template-columns: $row-columns;
+  gap: $row-gap;
+  padding: $row-padding;
+  border-bottom: 1px solid var(--hairline);
+  color: var(--text-faint);
+  font-size: 0.75rem;
+}
+
+.right {
+  text-align: right;
+}
+
+/* --- empty --- */
+
+.empty {
+  margin: 0;
+  padding: var(--space-6);
+  color: var(--muted);
+  text-align: center;
+}

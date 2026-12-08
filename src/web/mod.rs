@@ -1,0 +1,37 @@
+pub mod api;
+pub mod cookies;
+pub mod guard;
+pub mod r#static;
+pub mod stream;
+
+use actix_web::web::ServiceConfig;
+
+use crate::web::api::{
+    add_favorite, add_recent, auth_callback, auth_start, config, get_settings, list,
+    list_favorites, list_recent, login, logout, me, preview_file, put_progress, put_settings,
+    raw_text, remove_favorite, setup, stream_file, thumb_url, unlock,
+};
+
+pub fn configure_routes(cfg: &mut ServiceConfig) {
+    cfg.service(config)
+        .service(setup)
+        .service(login)
+        .service(logout)
+        .service(me)
+        .service(auth_start)
+        .service(auth_callback)
+        .service(get_settings)
+        .service(put_settings)
+        .service(list)
+        .service(unlock)
+        .service(stream_file)
+        .service(preview_file)
+        .service(raw_text)
+        .service(thumb_url)
+        .service(put_progress)
+        .service(list_favorites)
+        .service(add_favorite)
+        .service(remove_favorite)
+        .service(list_recent)
+        .service(add_recent);
+}

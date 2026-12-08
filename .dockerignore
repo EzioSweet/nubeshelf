@@ -1,0 +1,16 @@
+# The build context is the whole repo, and the two stages copy `frontend/` and `src`/`tests` out of
+# it. Everything below is either a build artefact the stages regenerate or something that must never
+# reach an image.
+#
+# `node_modules` and `frontend/dist` matter most: a host `node_modules` copied into the context makes
+# the COPY layer enormous and can ship a tree built for the wrong platform, and a host `dist` would
+# be copied into the backend stage in place of the one the frontend stage just built.
+.git
+.github
+.superpowers
+docs
+target
+**/node_modules
+frontend/dist
+data
+*.db

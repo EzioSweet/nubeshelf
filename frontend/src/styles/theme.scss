@@ -1,0 +1,121 @@
+// Design tokens — the single theme entry point (spec §7.4).
+//
+// Every colour, radius, shadow and font family the UI uses is declared here and nowhere else.
+// Components read these variables from their own `*.module.scss`; they must not hardcode a colour,
+// and nothing in this file styles a component. Changing the look of one-go means editing this file.
+//
+// The `:root` block is the dark default (the shipped theme); `[data-theme="light"]` overrides the
+// same set — the token lists are kept identical on purpose, so switching themes never leaves a dark
+// value behind. Task 17 adds the toggle that sets the attribute and remembers it in localStorage.
+
+:root {
+  color-scheme: dark;
+
+  // Surfaces, darkest to lightest.
+  --bg: #0d1117;
+  --surface: #161b22;
+  --surface-raised: #1c2129;
+  --surface-hover: #22282f;
+  // Scrim behind an overlay, with alpha so the page stays readable underneath.
+  --overlay: rgba(6, 8, 12, 0.72);
+
+  // Text.
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --text-faint: #6e7681;
+
+  // Accent, and the text that sits on it.
+  --accent: #4c8dff;
+  --accent-hover: #6ea3ff;
+  --accent-soft: rgba(76, 141, 255, 0.16);
+  --accent-contrast: #08101d;
+
+  // Status colours.
+  --danger: #f85149;
+  --danger-soft: rgba(248, 81, 73, 0.16);
+  --success: #3fb950;
+  --warning: #d29922;
+
+  // Lines: a hairline for inner separators, a border for a raised edge.
+  --border: #30363d;
+  --hairline: #21262d;
+
+  // Progress bars: the unfilled part of a track.
+  --track: #262c33;
+
+  --radius: 10px;
+  --radius-sm: 6px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+
+  // The top bar's height, which the navbar panels anchor under. Not a colour, but it belongs here for
+  // the same reason the radii do: it is a single number several components must agree on. Declared
+  // identically in both theme blocks because the symmetry test requires the same token set.
+  --topbar-h: 3.5rem;
+
+  --shadow: 0 8px 24px rgba(1, 4, 9, 0.55);
+  --shadow-lg: 0 20px 48px rgba(1, 4, 9, 0.7);
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+    "Liberation Mono", monospace;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #f6f8fa;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --surface-hover: #eef1f4;
+  --overlay: rgba(27, 31, 36, 0.45);
+
+  --text: #1f2328;
+  --muted: #59636e;
+  --text-faint: #818b96;
+
+  --accent: #1f6feb;
+  --accent-hover: #1a5fd0;
+  --accent-soft: rgba(31, 111, 235, 0.12);
+  --accent-contrast: #ffffff;
+
+  --danger: #cf222e;
+  --danger-soft: rgba(207, 34, 46, 0.1);
+  --success: #1a7f37;
+  --warning: #9a6700;
+
+  --border: #d1d9e0;
+  --hairline: #e1e6eb;
+
+  --track: #e7ebef;
+
+  --radius: 10px;
+  --radius-sm: 6px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+
+  --topbar-h: 3.5rem;
+
+  --shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+  --shadow-lg: 0 20px 48px rgba(15, 23, 42, 0.18);
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+    "Liberation Mono", monospace;
+}

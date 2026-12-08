@@ -1,0 +1,121 @@
+/*
+ * 音频播放条. Tokens only — see styles/theme.scss.
+ *
+ * The bar shares its visual language with the video player's controls (spec §7.1: 与视频共用同一套视觉):
+ * the same accent for the filled track, the same surfaces, the same radii. It is a strip, not a dialog,
+ * so it sits at the bottom of the window and leaves everything above it clickable.
+ */
+
+.bar {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+/* The track name gets the leftover space and ellipsises; the full path is in its title attribute. */
+.name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 0.9rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.play,
+.close,
+.download {
+  flex: none;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+/* An anchor, so it must be told to read as the button next to it. */
+.download {
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.play {
+  min-width: 2.5rem;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 1rem;
+}
+
+.play:hover,
+.close:hover,
+.download:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.time {
+  flex: none;
+  min-width: 3rem;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  text-align: center;
+}
+
+/*
+ * The seek bar is a native range input, restyled rather than replaced: it is keyboard-operable and
+ * drag-friendly for free. The filled part is `--accent` and the rest `--track`, the same pairing
+ * xgplayer's progress bar is overridden to — but a native input has no "filled" pseudo-element, so the
+ * split is painted by an inline gradient the component builds from the current position (see
+ * `AudioBar.tsx`). This background is the fallback for a track whose duration is still unknown.
+ */
+.seek {
+  flex: 1;
+  min-width: 4rem;
+  height: 4px;
+  margin: 0 var(--space-2);
+  appearance: none;
+  background: var(--track);
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+}
+
+.seek:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.seek::-webkit-slider-thumb {
+  width: 12px;
+  height: 12px;
+  appearance: none;
+  background: var(--accent);
+  border-radius: var(--radius-pill);
+}
+
+.seek::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: 0;
+  background: var(--accent);
+  border-radius: var(--radius-pill);
+}
+
+.error {
+  flex: none;
+  color: var(--danger);
+  font-size: 0.8rem;
+}

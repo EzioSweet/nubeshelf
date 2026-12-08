@@ -1,0 +1,346 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  defaultRedirectUri,
+  joinTenant,
+  postLogin,
+  postSetup,
+  setupFormFromPrefill,
+  setupPayloadFromForm,
+  splitTenant,
+  type SetupForm,
+} from "./setup";
+import type { Prefill } from "../types";
+
+/** Every suite here drives `fetch` through a stub, exactly as `api/client.test.ts` does. */
+function stubFetch() {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn());
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+}
+
+/** Queue one canned response on the stubbed `fetch`. */
+function respondWith(init: { status: number; body?: string | null }) {
+  const { status, body = "" } = init;
+  vi.mocked(fetch).mockResolvedValue(
+    new Response(status === 204 ? null : body, {
+      status,
+      headers: { "content-type": "application/json" },
+    }),
+  );
+}
+
+/** The body the stubbed `fetch` was last called with, parsed back from JSON. */
+function lastBody(): Record<string, unknown> {
+  const calls = vi.mocked(fetch).mock.calls;
+  const [, init] = calls[calls.length - 1]!;
+  return JSON.parse(String((init as RequestInit).body)) as Record<string, unknown>;
+}
+
+describe("defaultRedirectUri", () => {
+  it("appends the callback path to a bare origin", () => {
+    expect(defaultRedirectUri("https://x")).toBe("https://x/api/auth/callback");
+    expect(defaultRedirectUri("http://localhost:8080")).toBe("http://localhost:8080/api/auth/callback");
+  });
+
+  it("does not double the slash when the origin already ends in one", () => {
+    expect(defaultRedirectUri("https://x/")).toBe("https://x/api/auth/callback");
+    // Repeated slashes are collapsed the same way; the backend compares byte for byte with Microsoft.
+    expect(defaultRedirectUri("https://x///")).toBe("https://x/api/auth/callback");
+  });
+
+  it("keeps a path or a port that belongs to the origin", () => {
+    expect(defaultRedirectUri("https://drive.example.com")).toBe("https://drive.example.com/api/auth/callback");
+    expect(defaultRedirectUri("http://127.0.0.1:3000/")).toBe("http://127.0.0.1:3000/api/auth/callback");
+  });
+
+  it("treats an empty origin as a same-origin path", () => {
+    // No origin to prefix with (a non-browser caller): the callback is still same-origin.
+    expect(defaultRedirectUri("")).toBe("/api/auth/callback");
+    expect(defaultRedirectUri("/")).toBe("/api/auth/callback");
+  });
+});
+
+describe("splitTenant / joinTenant", () => {
+  it("maps the two presets onto the select", () => {
+    expect(splitTenant("organizations")).toEqual({ choice: "organizations", custom: "" });
+    expect(splitTenant("consumers")).toEqual({ choice: "consumers", custom: "" });
+    expect(joinTenant({ choice: "consumers", custom: "" })).toBe("consumers");
+  });
+
+  it("routes anything else — a tenant id — through the custom field", () => {
+    expect(splitTenant("contoso.onmicrosoft.com")).toEqual({
+      choice: "custom",
+      custom: "contoso.onmicrosoft.com",
+    });
+    expect(splitTenant("8666f6a6-2e1a-4e1c-9c5f-1a1b1c1d1e1f")).toEqual({
+      choice: "custom",
+      custom: "8666f6a6-2e1a-4e1c-9c5f-1a1b1c1d1e1f",
+    });
+    expect(joinTenant({ choice: "custom", custom: "contoso.onmicrosoft.com" })).toBe(
+      "contoso.onmicrosoft.com",
+    );
+  });
+
+  it("falls back to organizations for an empty tenant, as the backend does", () => {
+    expect(splitTenant("")).toEqual({ choice: "organizations", custom: "" });
+    expect(splitTenant("   ")).toEqual({ choice: "organizations", custom: "" });
+  });
+
+  it("trims what the form submits", () => {
+    expect(joinTenant({ choice: "custom", custom: "  consumers  " })).toBe("consumers");
+    expect(joinTenant({ choice: "custom", custom: "   " })).toBe("");
+  });
+});
+
+describe("setupFormFromPrefill", () => {
+  /** A virgin instance: nothing stored but the defaults. */
+  function virgin(overrides: Partial<Prefill> = {}): Prefill {
+    return {
+      tenant: "organizations",
+      clientId: "",
+      redirectUri: "",
+      hasClientSecret: false,
+      siteTitle: "我的网盘",
+      siteLogo: "",
+      streamMode: "redirect",
+      ...overrides,
+    };
+  }
+
+  it("defaults the callback to the visiting origin when the backend has none stored", () => {
+    // The backend derives the callback from the Host header, so `prefill.redirectUri` is usually
+    // empty and the form has to show the address the user must register in Azure.
+    expect(setupFormFromPrefill(virgin(), "https://drive.example.com").redirectUri).toBe(
+      "https://drive.example.com/api/auth/callback",
+    );
+  });
+
+  it("keeps a stored callback verbatim", () => {
+    const form = setupFormFromPrefill(
+      virgin({ redirectUri: "https://other.example/api/auth/callback" }),
+      "https://drive.example.com",
+    );
+    expect(form.redirectUri).toBe("https://other.example/api/auth/callback");
+  });
+
+  it("never prefills the secret or the site password, whatever hasClientSecret says", () => {
+    const form = setupFormFromPrefill(virgin({ hasClientSecret: true }), "https://x");
+    // The secret is not on the wire, so the field starts empty even once one is stored.
+    expect(form.clientSecret).toBe("");
+    expect(form.sitePassword).toBe("");
+  });
+
+  it("carries the rest of the prefill through, including a custom tenant", () => {
+    const form = setupFormFromPrefill(
+      virgin({
+        tenant: "contoso.onmicrosoft.com",
+        clientId: "cid",
+        siteTitle: "相册",
+        siteLogo: "🗂️",
+        streamMode: "proxy",
+      }),
+      "https://x",
+    );
+    expect(form).toEqual({
+      tenant: { choice: "custom", custom: "contoso.onmicrosoft.com" },
+      clientId: "cid",
+      clientSecret: "",
+      redirectUri: "https://x/api/auth/callback",
+      siteTitle: "相册",
+      sitePassword: "",
+      siteLogo: "🗂️",
+      streamMode: "proxy",
+    });
+  });
+});
+
+describe("setupPayloadFromForm", () => {
+  it("fills every field the backend writes, so none is reset to its default", () => {
+    // POST /api/setup deserialises with `#[serde(default)]` on every field: a missing key silently
+    // stores an empty value. The payload must therefore always carry all eight.
+    const payload = setupPayloadFromForm({
+      tenant: { choice: "organizations", custom: "" },
+      clientId: "cid",
+      clientSecret: "",
+      redirectUri: "https://x/api/auth/callback",
+      siteTitle: "我的网盘",
+      sitePassword: "",
+      siteLogo: "",
+      streamMode: "redirect",
+    });
+    expect(Object.keys(payload).sort()).toEqual([
+      "clientId",
+      "clientSecret",
+      "redirectUri",
+      "siteLogo",
+      "sitePassword",
+      "siteTitle",
+      "streamMode",
+      "tenant",
+    ]);
+    expect(payload).toEqual({
+      tenant: "organizations",
+      clientId: "cid",
+      clientSecret: "",
+      redirectUri: "https://x/api/auth/callback",
+      siteTitle: "我的网盘",
+      sitePassword: "",
+      siteLogo: "",
+      streamMode: "redirect",
+    });
+  });
+
+  it("submits the joined tenant and the trimmed identifiers", () => {
+    const payload = setupPayloadFromForm({
+      tenant: { choice: "custom", custom: "contoso.onmicrosoft.com" },
+      clientId: "  cid  ",
+      clientSecret: " s3cret ",
+      redirectUri: " https://x/api/auth/callback ",
+      siteTitle: "我的网盘",
+      sitePassword: "pw",
+      siteLogo: "🗂️",
+      streamMode: "proxy",
+    });
+    expect(payload.tenant).toBe("contoso.onmicrosoft.com");
+    expect(payload.clientId).toBe("cid");
+    expect(payload.redirectUri).toBe("https://x/api/auth/callback");
+    // The secret and the password are secrets: trimming them would silently change what is stored.
+    expect(payload.clientSecret).toBe(" s3cret ");
+    expect(payload.sitePassword).toBe("pw");
+  });
+});
+
+describe("the two secrets are submitted as typed, blank included", () => {
+  /**
+   * What the payload does — and the honest answer is "nothing clever".
+   *
+   * The keep-if-empty rule lives in the backend (`setup` in `src/web/api.rs`), not here: a blank
+   * `clientSecret` or `sitePassword` is sent as `""` and the server reads that as "keep what is stored",
+   * exactly as `PUT /api/settings` does. An earlier version of this file asserted a UI-side blocker list
+   * instead, because the write used to be destructive; the rule moved to where it belongs and the
+   * confirmation ticks went with it. What is pinned here is the half that could silently regress: the
+   * payload must keep sending the raw value, untrimmed, because trimming a blank into nothing would be
+   * indistinguishable from omitting it, and a whitespace secret must stay a whitespace secret.
+   */
+  function form(overrides: Partial<SetupForm> = {}): SetupForm {
+    return {
+      tenant: { choice: "organizations", custom: "" },
+      clientId: "cid",
+      clientSecret: "",
+      redirectUri: "https://x/api/auth/callback",
+      siteTitle: "我的网盘",
+      sitePassword: "",
+      siteLogo: "",
+      streamMode: "redirect",
+      ...overrides,
+    };
+  }
+
+  it("sends a blank secret as a blank, which the server reads as keep", () => {
+    const payload = setupPayloadFromForm(form());
+    expect(payload.clientSecret).toBe("");
+    expect(payload.sitePassword).toBe("");
+  });
+
+  it("sends a typed secret verbatim, without trimming", () => {
+    // The secret and the password are opaque: trimming them would change what is stored, and a
+    // whitespace password is a real password, not an absence of one.
+    const payload = setupPayloadFromForm(
+      form({ clientSecret: " s3cret ", sitePassword: " " }),
+    );
+    expect(payload.clientSecret).toBe(" s3cret ");
+    expect(payload.sitePassword).toBe(" ");
+  });
+
+  it("still trims the identifiers the backend compares or parses", () => {
+    const payload = setupPayloadFromForm(
+      form({ clientId: "  cid  ", redirectUri: " https://x/api/auth/callback " }),
+    );
+    expect(payload.clientId).toBe("cid");
+    expect(payload.redirectUri).toBe("https://x/api/auth/callback");
+  });
+});
+
+describe("postSetup", () => {
+  stubFetch();
+
+  it("posts the whole body to /api/setup", async () => {
+    respondWith({ status: 200, body: JSON.stringify({ ok: true }) });
+    const payload = setupPayloadFromForm({
+      tenant: { choice: "consumers", custom: "" },
+      clientId: "cid",
+      clientSecret: "secret",
+      redirectUri: "https://x/api/auth/callback",
+      siteTitle: "我的网盘",
+      sitePassword: "pw",
+      siteLogo: "🗂️",
+      streamMode: "proxy",
+    });
+    await expect(postSetup(payload)).resolves.toEqual({ ok: true });
+    expect(fetch).toHaveBeenCalledWith("/api/setup", expect.objectContaining({ method: "POST" }));
+    expect(lastBody()).toEqual({
+      tenant: "consumers",
+      clientId: "cid",
+      clientSecret: "secret",
+      redirectUri: "https://x/api/auth/callback",
+      siteTitle: "我的网盘",
+      sitePassword: "pw",
+      siteLogo: "🗂️",
+      streamMode: "proxy",
+    });
+  });
+
+  it("surfaces the backend's own reason for refusing", async () => {
+    respondWith({
+      status: 403,
+      body: JSON.stringify({ error: { code: "unauthorized", message: "请先登录后再修改初始化设置" } }),
+    });
+    const error = await postSetup(setupPayloadFromForm({
+      tenant: { choice: "organizations", custom: "" },
+      clientId: "cid",
+      clientSecret: "",
+      redirectUri: "https://x/api/auth/callback",
+      siteTitle: "t",
+      sitePassword: "",
+      siteLogo: "",
+      streamMode: "redirect",
+    })).catch((reason: unknown) => reason);
+    expect((error as Error).message).toBe("请先登录后再修改初始化设置");
+  });
+});
+
+describe("postLogin", () => {
+  stubFetch();
+
+  it("posts the password to /api/login", async () => {
+    respondWith({ status: 200, body: JSON.stringify({ ok: true }) });
+    await expect(postLogin("hunter2")).resolves.toEqual({ ok: true });
+    expect(fetch).toHaveBeenCalledWith("/api/login", expect.objectContaining({ method: "POST" }));
+    expect(lastBody()).toEqual({ password: "hunter2" });
+  });
+
+  it("keeps a wrong password distinguishable by its code", async () => {
+    respondWith({
+      status: 401,
+      body: JSON.stringify({ error: { code: "unauthorized", message: "口令错误" } }),
+    });
+    const error = await postLogin("nope").catch((reason: unknown) => reason);
+    expect((error as { code: string }).code).toBe("unauthorized");
+    expect((error as Error).message).toBe("口令错误");
+  });
+
+  it("reports the backend's message when the site has no password at all", async () => {
+    // A 400, not a 401: nothing to check the typed password against.
+    respondWith({
+      status: 400,
+      body: JSON.stringify({ error: { code: "bad_request", message: "站点未设置口令" } }),
+    });
+    const error = await postLogin("nope").catch((reason: unknown) => reason);
+    expect((error as { code: string }).code).toBe("bad_request");
+    expect((error as Error).message).toBe("站点未设置口令");
+  });
+});

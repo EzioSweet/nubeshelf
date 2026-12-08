@@ -1,0 +1,132 @@
+/* Skeleton layout only: every value comes from the tokens in styles/theme.scss, which index.tsx
+   loads once for the whole app. Component styles never @use the theme file — that would re-emit the
+   token blocks into every module's CSS. */
+
+.shell {
+  display: flex;
+  min-height: 100vh;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  /*
+   * `border-box` is load-bearing, not cosmetic: the app ships no global box-sizing reset, so without it
+   * `min-height` sizes the *content* box and the bar renders 25px taller than `--topbar-h` (padding +
+   * border on top of it). The navbar panels anchor at `top: var(--topbar-h)` under a bar that paints
+   * above them, so a too-tall bar hides each panel's title and 关闭 button behind it — and the ⚙ panel is
+   * the only recovery path for a configured-but-unauthorised instance. `styles/layers.test.ts` pins this
+   * declaration for exactly that reason.
+   */
+  box-sizing: border-box;
+  min-height: var(--topbar-h);
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--hairline);
+  background: var(--surface);
+  font-weight: 600;
+  /*
+   * Above the navbar panels' click-away layer (`.backdrop`, z-index 15 in StatePanel.module.scss), and
+   * that ordering is load-bearing rather than decorative. A fixed, inset-0 backdrop paints over a static
+   * element whatever the source order, so without a positioned navbar the layer swallows every click in
+   * the top bar: the 收藏 / 最近访问 toggles stop working (the first click only hits the backdrop and
+   * closes the open panel), switching between the two panels costs two clicks instead of one, and the
+   * theme toggle goes dead while a panel is open. `relative` + a higher z-index puts the bar itself back
+   * on top; the panel still closes on an outside click anywhere below it.
+   */
+  position: relative;
+  z-index: 16;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* The logo is free text from settings — an emoji or a word nobody should see spelled out in full. */
+.logo {
+  max-width: 8rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/*
+ * The same setting when it holds an image address instead of an emoji: a small square, capped so a
+ * 4000×4000 upload cannot stretch the bar. `flex: none` keeps it from being squeezed by a long title.
+ */
+.logoImg {
+  display: block;
+  width: 1.5rem;
+  height: 1.5rem;
+  flex: none;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+}
+
+/*
+ * The 收藏 / 最近访问 entries.
+ *
+ * A nav between the brand and the theme toggle rather than after it: the two entries belong with the
+ * site's name (they are about the visitor's own stuff on this drive), and putting them last would push
+ * the theme control to the middle of the bar on a wide screen.
+ */
+.navGroup {
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.nav,
+.navActive {
+  flex: none;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 0.85rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.nav:hover,
+.navActive:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.nav:focus-visible,
+.navActive:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* The open panel's own entry, marked the way the browser view marks its active layout control. */
+.navActive {
+  border-color: var(--border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* The one-line status the root shows while `/api/config` is in flight, or when it failed. */
+.notice {
+  margin: 0;
+  padding: var(--space-5);
+  color: var(--muted);
+  text-align: center;
+}

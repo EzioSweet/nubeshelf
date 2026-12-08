@@ -1,0 +1,22 @@
+/* The list layout's row geometry, shared by every row and by the header that labels them.
+ *
+ * `FileList.module.scss` draws the header and `FileCard.module.scss` draws the rows. They are two CSS
+ * Modules, so neither can read the other's declarations — and if the two column templates drift, the
+ * header silently misaligns against every row with nothing to catch it. Both files `@use` this partial
+ * instead, so there is exactly one place the shape is written.
+ *
+ * Variables only: this file emits no rules of its own, so importing it cannot change any output. */
+
+/**
+ * icon · name · 类型 · 大小 · 修改时间.
+ *
+ * The name column is `minmax(0, 1fr)` rather than `1fr` so a long name can shrink below its content
+ * width and ellipsize instead of pushing the numeric columns out of the row.
+ */
+$row-columns: 1.5rem minmax(0, 1fr) 4rem 6rem 10rem;
+
+/** Gutter between the columns above — the header and the rows must agree on this too. */
+$row-gap: var(--space-3);
+
+/** Row padding; a different inset would shift the columns relative to the header. */
+$row-padding: var(--space-2) var(--space-3);

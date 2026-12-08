@@ -20,7 +20,9 @@ pub const ENROLLMENT_TTL_SECS: i64 = 900;
 pub const RECOVERY_TTL_SECS: i64 = 900;
 
 /// RFC 6238 period in seconds; the test vectors and the authenticator apps all assume 30.
-pub const PERIOD_SECS: u64 = 30;
+/// Private on purpose: callers pass absolute timestamps to [`verify_code`], which owns the step
+/// arithmetic, so nothing outside this module needs the period.
+const PERIOD_SECS: u64 = 30;
 /// Digits in a one-time code.
 const DIGITS: usize = 6;
 /// One period of clock drift accepted on either side of the current step.

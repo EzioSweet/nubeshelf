@@ -22,16 +22,17 @@ const PER_SCOPE_LIMIT: usize = 5;
 /// Failures remembered for the `global` scope inside the window.
 const GLOBAL_LIMIT: usize = 30;
 /// The window every limit is measured over.
-pub const WINDOW_SECS: i64 = 300;
+const WINDOW_SECS: i64 = 300;
 /// The window the `global` scope is measured over; the same as the per-scope one by design.
-pub const GLOBAL_WINDOW_SECS: i64 = WINDOW_SECS;
+const GLOBAL_WINDOW_SECS: i64 = WINDOW_SECS;
 /// The scope every authentication failure also counts against, so a distributed caller cannot
-/// exceed the per-IP limit by spreading attempts across many addresses.
-pub const GLOBAL_SCOPE: &str = "global";
-/// Hard cap on distinct scopes. Once pruning expired entries does not free room, the limiter drops
-/// its records and refuses the attempt instead of growing: unbounded memory from anonymous IPs is
-/// the failure this bounds, at the cost of resetting counters (see `allow_attempt`).
-pub const MAX_SCOPES: usize = 1024;
+/// exceed the per-IP limit by spreading attempts across many addresses. Handlers record it
+/// explicitly alongside the IP (see the module docs).
+pub(crate) const GLOBAL_SCOPE: &str = "global";
+/// Hard cap on distinct scopes, so anonymous callers cannot grow the map without bound. It bounds
+/// memory only — it must never weaken a limit, so an overflow evicts the oldest non-global scopes
+/// rather than clearing records (see `make_room`).
+const MAX_SCOPES: usize = 1024;
 
 pub struct RateLimiter {
     /// scope -> failure timestamps (unix seconds), oldest first.
@@ -56,17 +57,13 @@ impl RateLimiter {
     ///
     /// Callers must ask before doing the work, and call `record_failure` only for a rejected
     /// attempt; a successful authentication calls `record_success`.
+    ///
+    /// Being at the scope cap is not by itself a reason to refuse: this method never inserts, so it
+    /// cannot grow the map, and refusing here would let a full map lock out honest users whose
+    /// records were just evicted. Room is made where entries are created, in `record_failure`.
     pub fn allow_attempt(&self, scope: &str, now: i64) -> bool {
         let mut failures = self.lock();
         prune(&mut failures, now);
-        if !failures.contains_key(scope) && failures.len() >= MAX_SCOPES {
-            // Full of in-window scopes. Refuse this attempt and drop the records rather than grow
-            // without bound: the map is keyed on caller-chosen names, so growth is attacker-chosen.
-            // Reaching this takes `MAX_SCOPES` distinct source addresses, each of which had to
-            // complete a TCP handshake — far more than the casual scanner the cap is here for.
-            failures.clear();
-            return false;
-        }
         if count(&failures, GLOBAL_SCOPE, now) >= GLOBAL_LIMIT {
             return false;
         }
@@ -78,8 +75,8 @@ impl RateLimiter {
     pub fn record_failure(&self, scope: &str, now: i64) {
         let mut failures = self.lock();
         prune(&mut failures, now);
-        if !failures.contains_key(scope) && failures.len() >= MAX_SCOPES {
-            failures.clear();
+        if !failures.contains_key(scope) {
+            make_room(&mut failures);
         }
         let stamps = failures.entry(scope.to_string()).or_default();
         let limit = limit_for(scope);
@@ -119,6 +116,45 @@ fn prune(failures: &mut HashMap<String, Vec<i64>>, now: i64) {
         retain_within(stamps, now, window_for(scope));
         !stamps.is_empty()
     });
+}
+
+/// Frees one slot so a new scope can be recorded, which is what keeps the map at `MAX_SCOPES`.
+///
+/// The global scope is never evicted. It is the backstop that survives exactly the address churn
+/// this eviction allows, so clearing it would hand an attacker a way to reset the instance-wide
+/// limit. Among the rest, the scope whose most recent failure is oldest goes first: that is the
+/// record closest to expiring on its own, so eviction costs the least it can.
+fn make_room(failures: &mut HashMap<String, Vec<i64>>) {
+    while failures.len() >= MAX_SCOPES {
+        // Ties break on the scope name, so eviction order is reproducible rather than HashMap order.
+        let mut victim: Option<(&str, i64)> = None;
+        for (scope, stamps) in failures.iter() {
+            if scope.as_str() == GLOBAL_SCOPE {
+                continue;
+            }
+            let Some(newest) = stamps.iter().copied().max() else {
+                continue;
+            };
+            let replace = match victim {
+                None => true,
+                Some((best_scope, best_newest)) => {
+                    newest < best_newest || (newest == best_newest && scope.as_str() < best_scope)
+                }
+            };
+            if replace {
+                victim = Some((scope.as_str(), newest));
+            }
+        }
+        let Some((victim, _)) = victim else {
+            // Defensive: only reachable if the map holds nothing but the global scope, which needs
+            // `MAX_SCOPES` of 1. Over-committing one slot is still the right answer there, since the
+            // alternative is paying for it with the global counter.
+            break;
+        };
+        // Borrow ends here, so the name is taken out in a second step.
+        let victim = victim.to_string();
+        failures.remove(&victim);
+    }
 }
 
 /// Failures of `scope` still inside its window.
@@ -271,37 +307,102 @@ mod tests {
     }
 
     #[test]
-    fn the_map_stays_bounded_and_refuses_when_full() {
+    fn the_map_stays_bounded_by_evicting_the_oldest_scope() {
         let limiter = RateLimiter::new();
         let t0 = 10_000;
-        // Two rounds: fill past the cap, get refused, and fill again. The bound has to hold every
-        // time the map refills, not only the first time.
+        // Two rounds: fill past the cap and fill again. The bound has to hold every time the map
+        // refills, not only the first time.
         for round in 0..2 {
             let base = t0 + round * 10;
-            let mut refused = 0;
             for i in 0..MAX_SCOPES + 8 {
-                if limiter.allow_attempt(&scope(i), base) {
-                    limiter.record_failure(&scope(i), base);
-                } else {
-                    refused += 1;
-                    limiter.record_failure(&scope(i), base);
-                }
+                limiter.record_failure(&scope(i), base);
                 assert!(
                     limiter.scope_count() <= MAX_SCOPES,
                     "round {round} scope {i}"
                 );
             }
-            // Nothing expired, so the cap was hit and the overflow attempts were refused rather than
-            // silently allowed.
-            assert!(refused > 0, "round {round}: overflow was allowed through");
         }
 
-        // The cap is a memory bound, not a permanent lockout: once the recorded failures have aged
-        // out, ordinary traffic is judged on its own record again.
-        let later = t0 + 10 + WINDOW_SECS;
-        assert!(limiter.allow_attempt("fresh", later));
-        limiter.record_failure("fresh", later);
-        assert!(limiter.allow_attempt("fresh-2", later));
+        // The cap is a memory bound, not a lockout: a scope whose record was evicted is judged on its
+        // own (now empty) record again, exactly as if it had simply aged out.
+        assert!(limiter.allow_attempt(&scope(0), t0));
+        assert!(limiter.allow_attempt("fresh", t0));
+    }
+
+    #[test]
+    fn overflow_evicts_the_oldest_record_and_keeps_the_newest() {
+        let limiter = RateLimiter::new();
+        let base = 100_000;
+        // Fill the map with one failure per scope, all inside the window; only `scope(0)` is older
+        // than the rest, which makes it the closest to expiring on its own.
+        for i in 0..MAX_SCOPES {
+            let at = if i == 0 { base - 100 } else { base };
+            limiter.record_failure(&scope(i), at);
+        }
+        assert_eq!(limiter.scope_count(), MAX_SCOPES);
+        assert!(limiter.contains(&scope(0)));
+
+        // A new scope pushes out the one whose most recent failure is oldest.
+        limiter.record_failure("newcomer", base + 1);
+        assert_eq!(limiter.scope_count(), MAX_SCOPES);
+        assert!(
+            !limiter.contains(&scope(0)),
+            "oldest scope should have been evicted"
+        );
+        assert!(
+            limiter.contains(&scope(1)),
+            "newer scope should have survived"
+        );
+        assert!(limiter.contains("newcomer"));
+    }
+
+    #[test]
+    fn overflow_cannot_reset_the_global_counter() {
+        // The regression this whole policy exists for: address churn must not buy an attacker a reset
+        // of the instance-wide limit.
+        let limiter = RateLimiter::new();
+        let now = 50_000;
+        for i in 0..GLOBAL_LIMIT as i64 {
+            limiter.record_failure(GLOBAL_SCOPE, now - GLOBAL_LIMIT as i64 + i);
+        }
+        // Global is at its limit and every failure is still inside the window.
+        assert!(!limiter.allow_attempt(&scope(0), now));
+
+        // Churn more distinct source addresses than the map can hold, each recording a failure.
+        for i in 0..MAX_SCOPES + 64 {
+            limiter.record_failure(&scope(i), now);
+            assert!(limiter.scope_count() <= MAX_SCOPES, "scope {i}");
+        }
+
+        // The global record survived, so a brand-new address is still refused.
+        assert!(limiter.contains(GLOBAL_SCOPE));
+        assert_eq!(limiter.failure_count(GLOBAL_SCOPE), GLOBAL_LIMIT);
+        assert!(!limiter.allow_attempt("never-seen-before", now));
+        assert!(!limiter.allow_attempt(GLOBAL_SCOPE, now));
+        // ...and it only releases when the global failures actually age out.
+        assert!(limiter.allow_attempt("never-seen-before", now + WINDOW_SECS));
+    }
+
+    #[test]
+    fn the_global_scope_survives_a_full_map_of_other_scopes() {
+        let limiter = RateLimiter::new();
+        let now = 60_000;
+        // Every non-global slot is filled with a failure older than the global one, so the global
+        // scope is the newest record on the map and is the last thing eviction would reach — and it
+        // is not reachable at all, since eviction skips it by rule.
+        for i in 0..MAX_SCOPES {
+            limiter.record_failure(&scope(i), now - 100);
+        }
+        limiter.record_failure(GLOBAL_SCOPE, now);
+        assert!(limiter.contains(GLOBAL_SCOPE));
+        assert!(limiter.scope_count() <= MAX_SCOPES);
+
+        limiter.record_failure("another", now);
+        assert!(
+            limiter.contains(GLOBAL_SCOPE),
+            "the global record must never be evicted"
+        );
+        assert_eq!(limiter.failure_count(GLOBAL_SCOPE), 1);
         assert!(limiter.scope_count() <= MAX_SCOPES);
     }
 

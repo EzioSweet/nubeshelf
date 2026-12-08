@@ -1161,6 +1161,138 @@ pub async fn admin_recover(
         }))
 }
 
+/// The body of `POST /api/admin/otp/start`: the six digits the *current* authenticator is showing.
+///
+/// A separate type from [`ConfirmBody`] on purpose, even though both are one string: the two codes
+/// belong to two different secrets, and a body threaded into the wrong handler would otherwise type
+/// check.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtpStartBody {
+    #[serde(default)]
+    pub current_code: String,
+}
+
+/// `POST /api/admin/otp/start`: prove the current authenticator, then stage a replacement QR
+/// (spec §5.4 OTP 重置).
+///
+/// Two credentials gate this, and both are checked before anything is staged:
+///
+/// 1. **The admin session** ([`require_admin`]). A reset is administered by the person already logged
+///    in; there is no anonymous path to replacing the second factor. Read under `settings_write`, so
+///    the version it reports is the one the record captures — nothing can bump the counter between
+///    the read and the write that consumes the slot.
+/// 2. **The code from the current authenticator** (`currentCode`), verified against the *committed*
+///    secret and metered by §5.6's rule, which is the login's: the limiter is asked first, a wrong or
+///    replayed code charges the caller's address **and** the instance-wide budget, and a body that
+///    cannot be a code charges only the address, because it never reached the cryptography.
+///
+/// The accepted step is then advanced and **flushed before the QR is returned**, exactly as `login`
+/// does, and for a sharper reason: here the code is the credential that authorises replacing the
+/// second factor. A step that were only buffered could come back after a crash and buy the same
+/// replacement twice. §5.6 makes the point explicitly ("验证成功时立即推进 last step，即使随后新绑定
+/// 过期，该时间步也不能重复使用"), which is also why nothing below ever rolls the step back: an
+/// enrollment that expires strands its code just as a confirmed one does.
+///
+/// What is *not* done here is the replacement. The old secret and the session version are untouched
+/// until [`admin_enrollment_confirm`] accepts a code from the new QR, so an abandoned reset changes
+/// nothing at all.
+#[post("/api/admin/otp/start")]
+pub async fn admin_otp_start(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<OtpStartBody>,
+) -> Result<HttpResponse, ApiError> {
+    // The directly-connected address, never `X-Forwarded-For`: a header the caller writes cannot be
+    // the identity a brute-force budget is measured against.
+    let scope = peer_scope(&req);
+    let now = unix_now();
+    if !state.auth_rate_limiter.allow_attempt(&scope, now) {
+        return Err(ApiError::rate_limited("尝试次数过多，请稍后再试"));
+    }
+    let body = body.into_inner();
+
+    let _write_guard = state.settings_write.lock().await;
+
+    // The gate, under the lock: the version this admits is the version `stage_enrollment` will
+    // capture a moment later, so the record's base is provably the caller's own.
+    require_admin(&req, &state)?;
+
+    // An instance with no committed secret has nothing to replace; that is a first-run install, and
+    // the answer is the wizard rather than a 401 (same shape as `login`).
+    let secret = state
+        .store
+        .admin_secret()
+        .map_err(internal_store("读取管理员状态失败"))?
+        .ok_or_else(|| ApiError::bad_request("实例尚未初始化，请先完成初始化"))?;
+    let last_step = state
+        .store
+        .last_totp_step()
+        .map_err(internal_store("读取动态码状态失败"))?;
+    let step = match admin::verify_code(&secret, &body.current_code, now, last_step) {
+        Ok(step) => step,
+        // Both of these are a credential that was really checked, so both count — on the address and
+        // on the instance-wide budget. A brute-force guess is by definition six digits, so charging a
+        // wrong guess to the address alone would leave the 30/300 s shared cap untouched by this
+        // endpoint, and a distributed attacker would get five guesses per address, unbounded.
+        Err(admin::AdminError::ReplayedCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::otp_replayed("该动态码已使用，请稍后再试"));
+        }
+        Err(admin::AdminError::InvalidCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::unauthorized("动态码错误"));
+        }
+        // The one arm that never presents a code: a body that cannot be a code never reached the
+        // cryptography, so it is not a guess and must not be able to fill the shared budget. §5.6
+        // makes this the login's rule verbatim ("与登录使用相同的限速和重放规则"); the caller's own
+        // address is still charged, because address churn is what that budget bounds.
+        Err(admin::AdminError::MalformedCode) => {
+            state.auth_rate_limiter.record_failure(&scope, now);
+            return Err(ApiError::unauthorized("动态码错误"));
+        }
+        // The committed secret is one this instance generated, so this is a server fault.
+        Err(admin::AdminError::InvalidSecret) | Err(admin::AdminError::QrEncoding) => {
+            return Err(ApiError::internal("管理员认证状态无效"))
+        }
+    };
+
+    // Durable before it is acknowledged, and before the record exists: a crash must not hand this step
+    // back, or the code that authorised the replacement could authorise a second one. `set_str` is a
+    // bare insert sled may still be buffering, so the flush is what makes that true — same pair, same
+    // reasoning, as `login`. §5.6 asks for exactly this ordering ("验证成功时立即推进 last step"), which
+    // is why the flush precedes even the conflict check below: from the moment a code checks out it is
+    // spent, whatever this request goes on to answer.
+    state
+        .store
+        .set_str(ADMIN_LAST_TOTP_STEP_KEY, &step.to_string())
+        .map_err(internal_store("保存动态码状态失败"))?;
+    state
+        .store
+        .flush()
+        .map_err(internal_store("保存动态码状态失败"))?;
+
+    // One enrollment at a time (spec §5.3). Checked after the code, like `admin_migrate`, so the
+    // conflict is only ever visible to a caller who has proved the current code — and an expired
+    // record is dropped first, so a stale one cannot block a legitimate reset.
+    admin::clear_expired_pending(&state.store).map_err(internal_store("读取绑定状态失败"))?;
+    if admin::load_pending(&state.store)
+        .map_err(internal_store("读取绑定状态失败"))?
+        .is_some()
+    {
+        return Err(ApiError::enrollment_in_progress(
+            "已有进行中的绑定，请先完成或等待其过期",
+        ));
+    }
+
+    // `Reset` stages no settings: it replaces the second factor, not the configuration.
+    let response = stage_enrollment(&req, &state, admin::EnrollmentKind::Reset)?;
+    // A correct code is a successful authentication for this address, so its failures stop counting.
+    // Only this address: clearing `GLOBAL_SCOPE` would hand a distributed attacker a reset button.
+    state.auth_rate_limiter.record_success(&scope);
+    Ok(response)
+}
+
 /// `GET /api/admin/enrollment`: re-read the QR of the enrollment this browser started.
 ///
 /// The gate is kind-dependent, because the flows differ in whether a session can exist at all:
@@ -1185,17 +1317,35 @@ pub async fn admin_enrollment(
     }))
 }
 
-/// `POST /api/admin/enrollment/confirm`: check the new code, then commit the migration or recovery.
+/// `POST /api/admin/enrollment/confirm`: check the new code, then commit the migration, recovery or
+/// reset.
 ///
-/// The commit is one sled batch — new secret, `version = current + 1`, the spent step, the
-/// materialised public-access flag, and the removal of the pending record, the legacy site password
-/// and any recovery ticket — followed by a flush. Either every key lands or none does, so there is no
-/// window in which the instance is enrolled but still holding the old credential, or revoked but
-/// still carrying the old secret.
+/// The commit is one sled batch — new secret, `version = current + 1`, the spent step, and the removal
+/// of the pending record — followed by a flush. The migration and recovery arms add the materialised
+/// public-access flag and the removal of the legacy site password and any recovery ticket. Either
+/// every key lands or none does, so there is no window in which the instance is enrolled but still
+/// holding the old credential, or revoked but still carrying the old secret.
 ///
 /// The version is `current + 1`, read here rather than taken from the record: the record captured the
 /// version at *start* time, and a bump that already happened in between must not be undone by
 /// writing a stale number back.
+///
+/// **The reset arm differs in three ways, all of them deliberate:**
+///
+/// 1. It demands the admin session, and specifically the one that *started* it: the live version must
+///    equal the record's captured `session_version`, checked under `settings_write` so no bump can
+///    slip between the check and the commit. A session minted after some other revocation did not
+///    authorise this replacement and must not be able to complete it.
+/// 2. The new secret's code is verified against a step counter of **0**, not the instance's live
+///    `meta:admin_last_totp_step`. Starting the reset spent the current code's step, and the new QR's
+///    first code is almost always in that same 30-second window — so verifying against the old counter
+///    would refuse every reset performed inside one window as `otp_replayed`. The step budget is
+///    per-secret ("重置 OTP 后从新 secret 重新开始"), and the old secret is discarded in the batch below,
+///    so restarting at 0 costs nothing: the old step can never be compared against a secret again.
+/// 3. Nothing about the configuration is touched. The legacy password and the recovery ticket belong
+///    to the migration and recovery arms; a reset replaces the second factor and the session version,
+///    and — unlike a migration — must not materialise `meta:public_access`, because it deletes
+///    nothing that `Settings::load` derives from.
 #[post("/api/admin/enrollment/confirm")]
 pub async fn admin_enrollment_confirm(
     req: HttpRequest,
@@ -1208,21 +1358,35 @@ pub async fn admin_enrollment_confirm(
         return Err(ApiError::rate_limited("尝试次数过多，请稍后再试"));
     }
     let record = admin_enrollment_for(&req, &state)?;
-
-    // Task 6 owns the reset arm. Until the reset start endpoint exists, a `Reset` record can only be
-    // forged in the store, and a 400 is the honest answer — committing it here would replace a live
-    // authenticator through a door that is supposed to require the current code first.
-    if record.kind == admin::EnrollmentKind::Reset {
-        return Err(ApiError::bad_request("重置认证器尚未开放"));
-    }
+    let is_reset = record.kind == admin::EnrollmentKind::Reset;
 
     // Serialised with every other writer from here on: two confirms racing each other would both read
     // the same `last_totp_step`, both accept the same code and both commit, spending one code twice.
     let write_guard = state.settings_write.lock().await;
-    let last_step = state
-        .store
-        .last_totp_step()
-        .map_err(internal_store("读取动态码状态失败"))?;
+
+    // The reset's session gate, and it comes *before* the code: the caller must be the admin whose
+    // session the start captured. `require_admin` reports the version now current, so comparing it
+    // with the record's base is exactly "this is the session that started the reset".
+    if is_reset {
+        let current = require_admin(&req, &state)?;
+        if current != record.session_version {
+            return Err(ApiError::unauthorized(
+                "重置由其它会话发起，请重新输入当前动态码",
+            ));
+        }
+    }
+
+    // Ruling: a reset's new secret restarts its step budget at 0 (see the doc comment). Every other
+    // kind verifies against the instance's live counter, because their staged secret replaces nothing
+    // that was ever accepted a code.
+    let last_step = if is_reset {
+        0
+    } else {
+        state
+            .store
+            .last_totp_step()
+            .map_err(internal_store("读取动态码状态失败"))?
+    };
     let step = match admin::verify_code(&record.secret, &body.code, now, last_step) {
         Ok(step) => step,
         Err(admin::AdminError::ReplayedCode) => {
@@ -1241,11 +1405,15 @@ pub async fn admin_enrollment_confirm(
         }
     };
 
-    // Read the current settings through the one loader that owns the legacy derivation: deleting
-    // `meta:site_password` without materialising `meta:public_access` first would make
-    // `Settings::load` derive "public" and silently open a site that was closed.
-    let current = Settings::load(&state.store).map_err(internal_store("读取设置失败"))?;
-    let version = session_version(&state)?
+    // A reset's base version was just proved equal to the live one under this lock, so it is also the
+    // right number to increment; the other kinds re-read it, because for them the record's captured
+    // version is only informative.
+    let base = if is_reset {
+        record.session_version
+    } else {
+        session_version(&state)?
+    };
+    let version = base
         .checked_add(1)
         .ok_or_else(|| ApiError::internal("会话版本已溢出"))?;
 
@@ -1259,15 +1427,31 @@ pub async fn admin_enrollment_confirm(
         ADMIN_LAST_TOTP_STEP_KEY.as_bytes(),
         step.to_string().as_bytes(),
     );
-    batch.insert(
-        PUBLIC_ACCESS_KEY.as_bytes(),
-        public_access_literal(current.public_access),
-    );
     batch.remove(admin::PENDING_ENROLLMENT_KEY.as_bytes());
-    batch.remove(SITE_PASSWORD_KEY.as_bytes());
-    // The ticket was consumed at redemption; removing it again makes "the flow is over" true even if
-    // the operator ran the command a second time between redeeming and confirming.
-    batch.remove(ADMIN_RECOVERY_TICKET_KEY.as_bytes());
+    // The configuration half of the commit belongs to the flows that *end an instance's old
+    // authentication model*. A reset replaces a live secret on an already-enrolled instance, so it has
+    // no legacy password to drop, no ticket to consume, and no derived `publicAccess` to materialise.
+    let published = if is_reset {
+        None
+    } else {
+        // Read the current settings through the one loader that owns the legacy derivation: deleting
+        // `meta:site_password` without materialising `meta:public_access` first would make
+        // `Settings::load` derive "public" and silently open a site that was closed.
+        let current = Settings::load(&state.store).map_err(internal_store("读取设置失败"))?;
+        batch.insert(
+            PUBLIC_ACCESS_KEY.as_bytes(),
+            public_access_literal(current.public_access),
+        );
+        batch.remove(SITE_PASSWORD_KEY.as_bytes());
+        // The ticket was consumed at redemption; removing it again makes "the flow is over" true even
+        // if the operator ran the command a second time between redeeming and confirming.
+        batch.remove(ADMIN_RECOVERY_TICKET_KEY.as_bytes());
+        let mut published = current;
+        // Blanked as well as removed on disk: `Settings::save` writes it back from the snapshot, so a
+        // stale copy would resurrect it on the next settings change.
+        published.site_password = String::new();
+        Some(published)
+    };
     state
         .store
         .apply_batch(&batch)
@@ -1279,15 +1463,16 @@ pub async fn admin_enrollment_confirm(
         .flush()
         .map_err(internal_store("提交绑定失败"))?;
 
-    // The process agrees with the disk, and the write lock is released with it. The legacy password
-    // is blanked in memory as well as removed on disk: `Settings::save` writes it back from the
-    // snapshot, so a stale copy would resurrect it on the next settings change.
-    let mut published = current;
-    published.site_password = String::new();
-    *state.settings.write().await = published.clone();
-    state.tokens.update_settings(&published);
+    // The process agrees with the disk, and the write lock is released with it. Only the kinds that
+    // changed the configuration have anything to publish.
+    if let Some(published) = published {
+        *state.settings.write().await = published.clone();
+        state.tokens.update_settings(&published);
+    }
     drop(write_guard);
 
+    // Only the caller's own budget recovers. Clearing `GLOBAL_SCOPE` here would let one honest
+    // authentication wipe the instance-wide limit a distributed attacker is being held back by.
     state.auth_rate_limiter.record_success(&scope);
 
     let session = sign_session(&state.secret, now.saturating_add(COOKIE_TTL_SECS), version);

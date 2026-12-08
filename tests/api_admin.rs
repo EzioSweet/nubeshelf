@@ -19,10 +19,11 @@ use actix_web::http::StatusCode;
 use actix_web::web::Data;
 use actix_web::{test as web_test, App};
 use one_go::admin::{
-    clear_expired_pending, delete_pending, load_pending, store_pending, EnrollmentKind,
+    clear_expired_pending, delete_pending, hash_token, load_pending, store_pending, EnrollmentKind,
     PendingEnrollment, ENROLLMENT_TTL_SECS, PENDING_ENROLLMENT_KEY,
 };
 use one_go::store::Settings;
+use one_go::web::cookies::verify_session;
 use one_go::{build_app_state_with, AppState};
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -1401,4 +1402,967 @@ async fn the_settings_view_carries_the_switch_and_no_secret() {
     ] {
         assert!(!text.contains(leak), "{leak} leaked: {text}");
     }
+}
+
+// ============================================================================================
+// OTP reset (spec §5.4 OTP 重置, §5.5 会话, §5.6 限速与重放)
+// ============================================================================================
+//
+// The reset is the one flow that *replaces* a live second factor, so it has two credentials on the
+// start (the admin session and the code from the current authenticator) and two on the confirm (the
+// session that started it, and the code from the new one). Everything below is about a credential
+// that is missing, wrong, spent, or too old.
+
+/// The enrollment cookie the migration/reset/recovery flows share (spec §5.3).
+const ENROLL_COOKIE: &str = "onego_enroll";
+const QR_PREFIX: &str = "data:image/svg+xml;base64,";
+const SESSION_VERSION_KEY: &str = "meta:admin_session_version";
+
+impl Fixture {
+    /// A session cookie minted at `ver`, so a test can hold a cookie from *before* a revocation.
+    fn session_at(&self, ver: u64) -> String {
+        one_go::web::cookies::sign_session(
+            &self.state.secret,
+            one_go::web::api::unix_now() + 60,
+            ver,
+        )
+    }
+
+    /// `POST /api/admin/otp/start` from `from`, with `session` when one is given.
+    async fn otp_start(&self, from: SocketAddr, session: Option<&str>, code: &str) -> Res {
+        self.send(with_session(
+            web_test::TestRequest::post()
+                .uri("/api/admin/otp/start")
+                .peer_addr(from)
+                .set_json(json!({ "currentCode": code })),
+            session,
+        ))
+        .await
+    }
+
+    /// The QR of the live enrollment behind `cookie`.
+    async fn enrollment_qr(&self, cookie: Option<&str>, session: Option<&str>) -> Res {
+        let req = web_test::TestRequest::get().uri("/api/admin/enrollment");
+        self.send(with_enroll(req, cookie, session)).await
+    }
+
+    async fn enrollment_confirm(
+        &self,
+        from: SocketAddr,
+        cookie: Option<&str>,
+        session: Option<&str>,
+        code: &str,
+    ) -> Res {
+        self.send(with_enroll(
+            web_test::TestRequest::post()
+                .uri("/api/admin/enrollment/confirm")
+                .peer_addr(from)
+                .set_json(json!({ "code": code })),
+            cookie,
+            session,
+        ))
+        .await
+    }
+
+    /// The pending enrollment as persisted.
+    fn pending(&self) -> PendingEnrollment {
+        let raw = self
+            .state
+            .store
+            .get_str(PENDING_ENROLLMENT_KEY)
+            .expect("read pending")
+            .expect("a pending enrollment exists");
+        serde_json::from_str(&raw).expect("the pending record decodes")
+    }
+
+    fn pending_exists(&self) -> bool {
+        self.state
+            .store
+            .get_str(PENDING_ENROLLMENT_KEY)
+            .expect("read pending")
+            .is_some()
+    }
+
+    /// Ages the pending record past its deadline — the only way to reach the expired state in a test.
+    fn expire_pending(&self) {
+        let mut record = self.pending();
+        record.expires_at = one_go::web::api::unix_now() - 1;
+        self.state
+            .store
+            .set_str(
+                PENDING_ENROLLMENT_KEY,
+                &serde_json::to_string(&record).unwrap(),
+            )
+            .expect("age the pending record");
+    }
+
+    /// `GET /api/settings` with `session` — the cheapest private endpoint to prove a session works.
+    async fn settings_as(&self, session: &str) -> Res {
+        self.send(with_session(
+            web_test::TestRequest::get().uri("/api/settings"),
+            Some(session),
+        ))
+        .await
+    }
+
+    fn stored_secret(&self) -> Option<String> {
+        self.state.store.admin_secret().expect("read the secret")
+    }
+
+    fn stored_version(&self) -> u64 {
+        self.state.store.session_version().expect("session version")
+    }
+
+    fn stored_step(&self) -> u64 {
+        self.state.store.last_totp_step().expect("last step")
+    }
+}
+
+/// Attaches whichever of the two cookies are supplied, so a test can be explicit about which
+/// credential it withholds.
+fn with_enroll(
+    req: web_test::TestRequest,
+    cookie: Option<&str>,
+    session: Option<&str>,
+) -> web_test::TestRequest {
+    let req = match cookie {
+        Some(token) => req.cookie(Cookie::new(ENROLL_COOKIE, token.to_string())),
+        None => req,
+    };
+    with_session(req, session)
+}
+
+impl Res {
+    /// The enrollment body's two fields, and no third: the secret and the `otpauth://` URI are never
+    /// on the wire (spec §5.2).
+    fn enrollment(&self) -> (String, i64) {
+        let body = self.json();
+        assert_eq!(
+            body.as_object().expect("object body").len(),
+            2,
+            "only qrDataUrl and expiresAt: {}",
+            self.text()
+        );
+        let qr = body["qrDataUrl"].as_str().unwrap_or_default().to_string();
+        assert!(qr.starts_with(QR_PREFIX), "qrDataUrl: {qr}");
+        assert!(!self.text().contains("otpauth"), "the URI leaked");
+        (qr, body["expiresAt"].as_i64().expect("expiresAt"))
+    }
+
+    fn cookie_value(&self, name: &str) -> String {
+        self.cookie(name)
+            .expect("cookie present")
+            .value()
+            .to_string()
+    }
+
+    /// Whether a cookie is present with a non-empty value (a clearing cookie carries none).
+    fn has_cookie(&self, name: &str) -> bool {
+        self.cookie(name)
+            .is_some_and(|cookie| !cookie.value().is_empty())
+    }
+
+    fn no_store(&self) {
+        assert_eq!(
+            self.headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store"),
+            "an enrollment artifact must not be cacheable: {}",
+            self.text()
+        );
+    }
+}
+
+/// The reset start is a credential check behind an admin session, so it needs both — and a caller
+/// with neither is a plain 401 that stages nothing.
+#[actix_web::test]
+async fn reset_start_requires_both_an_admin_session_and_the_current_code() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+
+    // No session at all: the route is admin-only, and it says so before looking at any code.
+    let anonymous = f.otp_start(peer(101), None, &code_now(ADMIN_SECRET)).await;
+    assert_eq!(
+        anonymous.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        anonymous.text()
+    );
+    assert_eq!(anonymous.error_code(), "unauthorized");
+    assert!(!anonymous.has_cookie(ENROLL_COOKIE));
+
+    // A session, but the code belongs to a different authenticator.
+    let session = f.session();
+    for wrong in ["000000", "12345", "abcdef", ""] {
+        let res = f.otp_start(peer(101), Some(&session), wrong).await;
+        assert_eq!(
+            res.status,
+            StatusCode::UNAUTHORIZED,
+            "code {wrong:?}: {}",
+            res.text()
+        );
+        assert_eq!(res.error_code(), "unauthorized", "code {wrong:?}");
+        assert!(!res.has_cookie(ENROLL_COOKIE), "code {wrong:?}");
+    }
+
+    // Nothing was staged by any of it, and the live secret is untouched.
+    assert!(
+        !f.pending_exists(),
+        "a refused start must not stage a record"
+    );
+    assert_eq!(f.stored_secret().as_deref(), Some(ADMIN_SECRET));
+    assert_eq!(f.stored_version(), 0);
+    // Nothing consumed a step either: a wrong code never is one.
+    assert_eq!(f.stored_step(), 0);
+}
+
+/// The happy start: the current code buys a new QR behind the `onego_enroll` cookie, the spent step
+/// is persisted, and — crucially — the **old secret and version are still what the instance runs on**
+/// until the new code is confirmed.
+#[actix_web::test]
+async fn reset_start_returns_a_new_qr_and_spends_the_current_code() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+    let session = f.session();
+    let code = code_now(ADMIN_SECRET);
+
+    let res = f.otp_start(peer(102), Some(&session), &code).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    res.no_store();
+    let (qr, expires_at) = res.enrollment();
+    assert_ne!(
+        qr,
+        one_go::admin::qr_data_url(ADMIN_SECRET).expect("the old secret's QR"),
+        "the reset must show a QR for a NEW secret, not the lost authenticator's"
+    );
+    assert!(
+        (one_go::web::api::unix_now() + ENROLLMENT_TTL_SECS - 5
+            ..=one_go::web::api::unix_now() + ENROLLMENT_TTL_SECS)
+            .contains(&expires_at),
+        "expiresAt {expires_at} is not the pending deadline"
+    );
+    assert!(!res.text().contains(ADMIN_SECRET), "the old secret leaked");
+
+    // The cookie: HttpOnly, Lax, path=/, dying with the record.
+    let cookie = res.cookie(ENROLL_COOKIE).expect("onego_enroll cookie");
+    assert_eq!(cookie.http_only(), Some(true));
+    assert_eq!(cookie.same_site(), Some(SameSite::Lax));
+    assert_eq!(cookie.path(), Some("/"));
+    assert_eq!(
+        cookie.max_age().map(|age| age.whole_seconds()),
+        Some(ENROLLMENT_TTL_SECS)
+    );
+
+    // The staged record is a reset: a fresh secret, the hash of the cookie token, and the version the
+    // admin was shown the QR against.
+    let pending = f.pending();
+    assert_eq!(pending.kind, EnrollmentKind::Reset);
+    assert_eq!(pending.settings, None);
+    assert_ne!(
+        pending.secret, ADMIN_SECRET,
+        "the record must stage a NEW secret"
+    );
+    assert!(
+        !res.text().contains(&pending.secret),
+        "the staged secret leaked"
+    );
+    assert_eq!(
+        pending.token_hash,
+        hash_token(&f.state.secret, &res.cookie_value(ENROLL_COOKIE))
+    );
+    assert_eq!(pending.session_version, 0);
+
+    // Started, not committed: the old authenticator is still the instance's, and the version has not
+    // moved — so nothing has been revoked yet.
+    assert_eq!(f.stored_secret().as_deref(), Some(ADMIN_SECRET));
+    assert_eq!(f.stored_version(), 0);
+    // But the code really was spent, durably.
+    assert_eq!(f.stored_step(), current_step() as u64);
+
+    // The same six digits cannot buy a second reset inside the window.
+    let replayed = f.otp_start(peer(102), Some(&session), &code).await;
+    assert_eq!(
+        replayed.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        replayed.text()
+    );
+    assert_eq!(replayed.error_code(), "otp_replayed");
+    assert!(!replayed.has_cookie(ENROLL_COOKIE));
+    // The live record is the first one's, not a second one's.
+    assert_eq!(f.pending().secret, pending.secret);
+}
+
+/// A spent step stays spent: when the new enrollment expires, the code that opened it must not become
+/// usable again. §5.6: "验证成功时立即推进 last step，即使随后新绑定过期，该时间步也不能重复使用".
+#[actix_web::test]
+async fn an_expired_reset_enrollment_does_not_revive_the_spent_code() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+    let session = f.session();
+    let code = code_now(ADMIN_SECRET);
+
+    let started = f.otp_start(peer(103), Some(&session), &code).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let cookie = started.cookie_value(ENROLL_COOKIE);
+    let staged = f.pending().secret;
+
+    f.expire_pending();
+
+    // The enrollment is gone as far as the routes are concerned …
+    let confirm = f
+        .enrollment_confirm(peer(103), Some(&cookie), Some(&session), &code_now(&staged))
+        .await;
+    assert_eq!(
+        confirm.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        confirm.text()
+    );
+    assert_eq!(confirm.error_code(), "enrollment_expired");
+
+    // … and the current code, well inside its 30-second window, is still refused as spent, so the
+    // expiry did not hand the credential back.
+    let again = f.otp_start(peer(103), Some(&session), &code).await;
+    assert_eq!(again.status, StatusCode::UNAUTHORIZED, "{}", again.text());
+    assert_eq!(
+        again.error_code(),
+        "otp_replayed",
+        "an expired enrollment made its start code replayable"
+    );
+    assert_eq!(f.stored_secret().as_deref(), Some(ADMIN_SECRET));
+    assert_eq!(f.stored_version(), 0);
+}
+
+/// A wrong new code commits nothing: the old secret, the old version and the pending record all stay
+/// exactly where they were, so the admin can simply type the next code.
+#[actix_web::test]
+async fn a_wrong_reset_confirm_code_changes_nothing() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+    let session = f.session();
+    let started = f
+        .otp_start(peer(104), Some(&session), &code_now(ADMIN_SECRET))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let cookie = started.cookie_value(ENROLL_COOKIE);
+    let staged = f.pending().secret;
+    let step_before = f.stored_step();
+
+    for code in ["000000", "12345", "abcdef", "", &code_now(ADMIN_SECRET)] {
+        let res = f
+            .enrollment_confirm(peer(104), Some(&cookie), Some(&session), code)
+            .await;
+        assert_eq!(
+            res.status,
+            StatusCode::UNAUTHORIZED,
+            "code {code:?}: {}",
+            res.text()
+        );
+        assert_eq!(res.error_code(), "unauthorized", "code {code:?}");
+        assert!(!res.has_cookie(SESSION_COOKIE), "code {code:?}");
+    }
+
+    assert_eq!(f.stored_secret().as_deref(), Some(ADMIN_SECRET));
+    assert_eq!(f.stored_version(), 0);
+    assert_eq!(f.stored_step(), step_before);
+    assert!(
+        f.pending_exists(),
+        "a wrong code leaves the enrollment open"
+    );
+    assert_eq!(f.pending().secret, staged);
+}
+
+/// The commit: the new secret replaces the old one, the version goes up by one, the accepted step is
+/// recorded, the record goes — and the response carries a session at the *new* version.
+#[actix_web::test]
+async fn reset_confirm_rotates_the_secret_and_returns_a_new_version_session() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+    let session = f.session();
+    let started = f
+        .otp_start(peer(105), Some(&session), &code_now(ADMIN_SECRET))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let cookie = started.cookie_value(ENROLL_COOKIE);
+    let staged = f.pending().secret;
+
+    let res = f
+        .enrollment_confirm(peer(105), Some(&cookie), Some(&session), &code_now(&staged))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    assert_eq!(res.json(), json!({ "ok": true }));
+    res.no_store();
+    assert!(
+        !res.has_cookie(ENROLL_COOKIE),
+        "the enrollment cookie is cleared by the confirm"
+    );
+
+    // The rotation.
+    assert_eq!(f.stored_secret().as_deref(), Some(&*staged));
+    assert_eq!(f.stored_version(), 1);
+    assert_eq!(f.stored_step(), current_step() as u64);
+    assert!(!f.pending_exists());
+
+    // Ruling 1: the new secret's step budget restarts at 0, so the confirm accepted the step the QR's
+    // authenticator is showing *now* — the same 30-second step the start consumed from the old secret.
+    // An implementation that verified the new code against the old counter refused this as replayed.
+
+    // The response's session is minted at the committed version, and works.
+    let renewed = res.cookie_value(SESSION_COOKIE);
+    assert!(
+        verify_session(&f.state.secret, &renewed, one_go::web::api::unix_now(), 1).is_some(),
+        "the minted session must carry the committed version"
+    );
+    assert_eq!(f.settings_as(&renewed).await.status, StatusCode::OK);
+
+    // The old authenticator authenticates nothing any more; the new one logs in, one step ahead of
+    // the step the confirm spent.
+    let old_code = f
+        .login(peer(106), &code_at(current_step() + 1, ADMIN_SECRET))
+        .await;
+    assert_eq!(
+        old_code.status,
+        StatusCode::UNAUTHORIZED,
+        "the rotated-away secret still logs in: {}",
+        old_code.text()
+    );
+    let new_code = f
+        .login(peer(106), &code_at(current_step() + 1, &staged))
+        .await;
+    assert_eq!(new_code.status, StatusCode::OK, "{}", new_code.text());
+}
+
+/// Every session issued before the reset stops working, and the ones issued after it work. The second
+/// cookie is minted **before** the reset on purpose: reading the version afterwards and signing a
+/// cookie with it would prove nothing about revocation.
+#[actix_web::test]
+async fn a_reset_revokes_sessions_minted_before_it() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+    let before = f.session_at(0);
+    // A second browser, logged in before the reset, at the version then current.
+    let other_browser = f.session_at(0);
+    assert_eq!(
+        f.settings_as(&before).await.status,
+        StatusCode::OK,
+        "the fixture cookie must work before the reset"
+    );
+    assert_eq!(f.settings_as(&other_browser).await.status, StatusCode::OK);
+
+    let started = f
+        .otp_start(peer(107), Some(&before), &code_now(ADMIN_SECRET))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let cookie = started.cookie_value(ENROLL_COOKIE);
+    let staged = f.pending().secret;
+    // Starting is not revoking: both cookies still work while the enrollment is live.
+    assert_eq!(f.settings_as(&before).await.status, StatusCode::OK);
+    assert_eq!(f.settings_as(&other_browser).await.status, StatusCode::OK);
+
+    let res = f
+        .enrollment_confirm(peer(107), Some(&cookie), Some(&before), &code_now(&staged))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+
+    // The pre-reset cookies are dead …
+    assert_eq!(
+        f.settings_as(&before).await.status,
+        StatusCode::UNAUTHORIZED,
+        "the starting browser's own old cookie must be revoked"
+    );
+    assert_eq!(
+        f.settings_as(&other_browser).await.status,
+        StatusCode::UNAUTHORIZED,
+        "another browser's pre-reset cookie must be revoked"
+    );
+    // … and the one the response minted is alive.
+    assert_eq!(
+        f.settings_as(&res.cookie_value(SESSION_COOKIE))
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+/// A valid `onego_enroll` cookie is not a substitute for the admin session. The reset confirm replaces
+/// a live second factor, so it demands the session that started it — and the *version* it demands is
+/// the one the start captured, not whatever is current.
+#[actix_web::test]
+async fn reset_confirm_requires_the_session_that_started_it() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+    let session = f.session();
+    let started = f
+        .otp_start(peer(108), Some(&session), &code_now(ADMIN_SECRET))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let cookie = started.cookie_value(ENROLL_COOKIE);
+    let staged = f.pending().secret;
+    let code = code_now(&staged);
+
+    // The cookie is genuinely valid: the admin can read the QR with it.
+    assert_eq!(
+        f.enrollment_qr(Some(&cookie), Some(&session)).await.status,
+        StatusCode::OK
+    );
+
+    // No session at all — a stolen or leaked enrollment cookie gets nowhere.
+    let no_session = f
+        .enrollment_confirm(peer(108), Some(&cookie), None, &code)
+        .await;
+    assert_eq!(
+        no_session.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        no_session.text()
+    );
+    assert_eq!(no_session.error_code(), "unauthorized");
+
+    // A session whose version is not the one the start captured — because some other revocation
+    // happened in between — must not complete a reset it did not start.
+    f.state
+        .store
+        .set_str(SESSION_VERSION_KEY, "1")
+        .expect("bump the version behind the reset's back");
+    let current_but_wrong = f
+        .enrollment_confirm(peer(108), Some(&cookie), Some(&f.session()), &code)
+        .await;
+    assert_eq!(
+        current_but_wrong.status,
+        StatusCode::UNAUTHORIZED,
+        "a session minted after the bump completed a reset it did not start: {}",
+        current_but_wrong.text()
+    );
+
+    // Nothing about the second factor moved through any of it.
+    assert_eq!(f.stored_secret().as_deref(), Some(ADMIN_SECRET));
+    assert_eq!(f.stored_step(), current_step() as u64);
+    assert_eq!(f.pending().secret, staged);
+}
+
+/// The reset start shares the login's metering rules: a code that was really checked charges the
+/// caller's address **and** the instance-wide budget, and only a success clears the address.
+#[actix_web::test]
+async fn reset_start_rejects_a_spent_code_without_reading_anything_else() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+    let from = peer(109);
+    let code = code_now(ADMIN_SECRET);
+
+    // Four wrong guesses first, so the address has a record of its own.
+    for attempt in 0..4 {
+        let res = f.otp_start(from, Some(&f.session()), "000000").await;
+        assert_eq!(
+            res.status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}: {}",
+            res.text()
+        );
+    }
+    // The correct code clears that record, so it really is read …
+    let ok = f.otp_start(from, Some(&f.session()), &code).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    // … which is why a *second* start from the same address reaches the replay check (401
+    // `otp_replayed`) rather than the limiter (429): the four failures were refunded.
+    let replayed = f.otp_start(from, Some(&f.session()), &code).await;
+    assert_eq!(
+        replayed.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        replayed.text()
+    );
+    assert_eq!(replayed.error_code(), "otp_replayed");
+}
+
+/// Both ends of the reset are metered: five failures spend the address's budget, and the sixth is
+/// refused *before* a credential is looked at — which is asserted with a correct code, so the refusal
+/// cannot be the credential check.
+#[actix_web::test]
+async fn reset_start_and_confirm_are_rate_limited() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+    let session = f.session();
+
+    // Each end gets its own address: one address's spent budget would otherwise answer the other end's
+    // first attempt, which is the limiter working but not what this test is about.
+    let start_from = peer(110);
+    for attempt in 0..5 {
+        let res = f.otp_start(start_from, Some(&session), "000000").await;
+        assert_eq!(
+            res.status,
+            StatusCode::UNAUTHORIZED,
+            "start attempt {attempt}: {}",
+            res.text()
+        );
+    }
+    let limited = f
+        .otp_start(start_from, Some(&session), &code_now(ADMIN_SECRET))
+        .await;
+    assert_eq!(
+        limited.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "start: {}",
+        limited.text()
+    );
+    assert_eq!(limited.error_code(), "rate_limited");
+    assert!(!limited.has_cookie(ENROLL_COOKIE));
+
+    // A different address is unaffected, so the budget above was the caller's own.
+    let started = f
+        .otp_start(peer(111), Some(&session), &code_now(ADMIN_SECRET))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let cookie = started.cookie_value(ENROLL_COOKIE);
+    let staged = f.pending().secret;
+
+    // The confirm is metered on its own address.
+    let confirm_from = peer(112);
+    for attempt in 0..5 {
+        let res = f
+            .enrollment_confirm(confirm_from, Some(&cookie), Some(&session), "000000")
+            .await;
+        assert_eq!(
+            res.status,
+            StatusCode::UNAUTHORIZED,
+            "confirm attempt {attempt}: {}",
+            res.text()
+        );
+    }
+    let limited = f
+        .enrollment_confirm(
+            confirm_from,
+            Some(&cookie),
+            Some(&session),
+            &code_now(&staged),
+        )
+        .await;
+    assert_eq!(
+        limited.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "confirm: {}",
+        limited.text()
+    );
+    assert_eq!(limited.error_code(), "rate_limited");
+    assert_eq!(f.stored_secret().as_deref(), Some(ADMIN_SECRET));
+    assert_eq!(f.stored_version(), 0);
+    assert!(f.pending_exists());
+
+    // The record is still good for an address that has not spent its budget.
+    let ok = f
+        .enrollment_confirm(peer(113), Some(&cookie), Some(&session), &code_now(&staged))
+        .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+}
+
+/// A wrong reset-start code is a real guess at the second factor, so it feeds the instance-wide
+/// budget as well as the caller's: six addresses spending five each exhaust the 30/300 s cap, and an
+/// address with no record of its own is then refused by that cap alone.
+#[actix_web::test]
+async fn a_wrong_reset_start_code_charges_the_instance_wide_budget() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+    let session = f.session();
+
+    for attacker in 1..=6u8 {
+        for attempt in 0..5 {
+            let res = f
+                .otp_start(peer(120 + attacker), Some(&session), "000000")
+                .await;
+            assert_eq!(
+                res.status,
+                StatusCode::UNAUTHORIZED,
+                "address {attacker} attempt {attempt}: {}",
+                res.text()
+            );
+        }
+    }
+
+    let fresh = f
+        .otp_start(peer(130), Some(&session), &code_now(ADMIN_SECRET))
+        .await;
+    assert_eq!(
+        fresh.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a distributed attacker is only bounded per address: {}",
+        fresh.text()
+    );
+    assert_eq!(fresh.error_code(), "rate_limited");
+}
+
+/// The counterpart of [`a_wrong_reset_start_code_charges_the_instance_wide_budget`]: a body that
+/// cannot be a code never reached the cryptography, so it is charged only to the caller's own
+/// address. Otherwise a caller holding a session could fill the instance-wide bucket with garbage and
+/// lock the owner out of their own instance. §5.6 makes this the login's rule verbatim.
+#[actix_web::test]
+async fn a_malformed_reset_start_code_never_charges_the_instance_wide_budget() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+    let session = f.session();
+
+    for attacker in 1..=6u8 {
+        for attempt in 0..5 {
+            let res = f
+                .otp_start(peer(170 + attacker), Some(&session), "12345")
+                .await;
+            assert_eq!(
+                res.status,
+                StatusCode::UNAUTHORIZED,
+                "address {attacker} attempt {attempt}: {}",
+                res.text()
+            );
+        }
+    }
+
+    // Thirty malformed bodies later, an address with no record of its own is still judged on that
+    // (empty) record: it may try, so this is a 401 and not the global cap's 429.
+    let fresh = f.otp_start(peer(180), Some(&session), "000000").await;
+    assert_eq!(
+        fresh.status,
+        StatusCode::UNAUTHORIZED,
+        "a malformed body filled the instance-wide budget: {}",
+        fresh.text()
+    );
+}
+
+/// One honest reset start must not wipe the instance-wide failure budget that exists to bound a
+/// distributed attacker — only the address it came from recovers.
+///
+/// Falsifiable against both mistakes: a start that never feeds the shared budget leaves it short, so
+/// the closing attempt is still read (and answered 409/401); a start that clears `GLOBAL_SCOPE` on
+/// success leaves it empty, so the closing attempt is read too. Only "feeds it, then does not clear
+/// it" reaches the 429.
+#[actix_web::test]
+async fn a_successful_reset_start_clears_only_its_own_address() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+    let session = f.session();
+
+    // Five addresses spend their whole per-address budget: 25 of the 30 instance-wide slots.
+    for attacker in 1..=5u8 {
+        for _ in 0..5 {
+            assert_eq!(
+                f.otp_start(peer(150 + attacker), Some(&session), "000000")
+                    .await
+                    .status,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+    }
+    // The owner has three failures of their own — under their cap, so a correct code is still read.
+    for _ in 0..3 {
+        assert_eq!(
+            f.otp_start(peer(156), Some(&session), "000000")
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    // 28 slots are spent, so the honest start from the owner's address is allowed …
+    let ok = f
+        .otp_start(peer(156), Some(&session), &code_now(ADMIN_SECRET))
+        .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+
+    // … and two failures from two fresh addresses put the shared budget exactly at its limit.
+    for attacker in 157..=158u8 {
+        assert_eq!(
+            f.otp_start(peer(attacker), Some(&session), "000000")
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // An address that never failed before is nonetheless refused: the shared budget is what refused
+    // it, and the owner's success did not clear that budget.
+    let blocked = f
+        .otp_start(peer(159), Some(&session), &code_now(ADMIN_SECRET))
+        .await;
+    assert_eq!(
+        blocked.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a successful reset start reset the instance-wide budget: {}",
+        blocked.text()
+    );
+    assert_eq!(blocked.error_code(), "rate_limited");
+}
+
+/// One enrollment at a time (§5.3): a live record from another flow blocks a reset, and it is a 409
+/// rather than a 401 — the current code was right, so the request was legitimate and the answer is
+/// "wait or finish that one". The code is still spent by it (§5.6), because the code checked out
+/// before the slot was asked about.
+#[actix_web::test]
+async fn reset_start_refuses_while_another_enrollment_is_live() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+    let session = f.session();
+
+    // A recovery record staged by some other browser, so the slot is taken by a *different* flow.
+    let staged_secret = one_go::admin::new_secret();
+    store_pending(
+        &f.state.store,
+        &PendingEnrollment {
+            kind: EnrollmentKind::Recovery,
+            secret: staged_secret.clone(),
+            token_hash: hash_token(&f.state.secret, "some-other-browsers-token"),
+            expires_at: one_go::web::api::unix_now() + ENROLLMENT_TTL_SECS,
+            session_version: 0,
+            settings: None,
+        },
+    )
+    .expect("stage a recovery record");
+
+    let res = f
+        .otp_start(peer(160), Some(&session), &code_now(ADMIN_SECRET))
+        .await;
+    assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.text());
+    assert_eq!(res.error_code(), "enrollment_in_progress");
+    assert!(!res.has_cookie(ENROLL_COOKIE));
+    // The live record is untouched: this start must not have replaced its secret.
+    assert_eq!(f.pending().secret, staged_secret);
+    assert_eq!(f.pending().kind, EnrollmentKind::Recovery);
+    // Nothing was rotated.
+    assert_eq!(f.stored_secret().as_deref(), Some(ADMIN_SECRET));
+    assert_eq!(f.stored_version(), 0);
+    // The code that bought the refusal is spent, not handed back: the step advanced before the
+    // conflict was asked about (§5.6: "验证成功时立即推进 last step").
+    assert_eq!(f.stored_step(), current_step() as u64);
+
+    // Once the slot is clear, the same session can start a real reset with the next code.
+    f.state
+        .store
+        .del(PENDING_ENROLLMENT_KEY)
+        .expect("clear the slot");
+    let started = f
+        .otp_start(
+            peer(160),
+            Some(&session),
+            &code_at(current_step() + 1, ADMIN_SECRET),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    assert_eq!(f.pending().kind, EnrollmentKind::Reset);
+}
+
+/// A reset replaces the second factor and the session version, and nothing else. The migration and
+/// recovery arms drop the legacy password, consume the recovery ticket and materialise
+/// `meta:public_access`; a reset must do none of that, because it deletes nothing that
+/// `Settings::load` derives the flag from and it is not an authentication-model change.
+#[actix_web::test]
+async fn a_reset_leaves_the_configuration_untouched() {
+    let f = Fixture::new().await;
+    // A deliberate leftover: `Settings::save` writes `meta:site_password` on every save, so an
+    // enrolled instance can legitimately carry the key (empty) — and a private site is the case where
+    // a stray `publicAccess` write would be visible.
+    f.configured(false).await;
+    f.state
+        .store
+        .set_str(SITE_PASSWORD_KEY, "")
+        .expect("seed an empty legacy password key");
+    let before = f.stored_settings();
+    assert!(!before.public_access, "the fixture site must start private");
+
+    let session = f.session();
+    let started = f
+        .otp_start(peer(141), Some(&session), &code_now(ADMIN_SECRET))
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.text());
+    let cookie = started.cookie_value(ENROLL_COOKIE);
+    let staged = f.pending().secret;
+
+    let res = f
+        .enrollment_confirm(peer(141), Some(&cookie), Some(&session), &code_now(&staged))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+
+    assert_eq!(f.stored_secret().as_deref(), Some(&*staged));
+    assert_eq!(f.stored_settings(), before, "the reset rewrote settings");
+    assert_eq!(
+        f.state.store.get_str(SITE_PASSWORD_KEY).expect("read key"),
+        Some(String::new()),
+        "a reset has no legacy password to drop"
+    );
+    // And the site is still private in memory as well, so the reset cannot have widened access.
+    assert!(!f.state.settings.read().await.public_access);
+}
+
+/// The environment variable that turns [`reset_start_crash_child`] into the child of
+/// [`the_reset_start_step_survives_an_unclean_exit`], carrying the data dir to use.
+const RESET_CRASH_CHILD_ENV: &str = "ONEGO_RESET_CRASH_CHILD";
+
+/// The child half of [`the_reset_start_step_survives_an_unclean_exit`]: start a reset with a valid
+/// session and current code, then die the way a power cut would — no drop, no flush of the harness's
+/// own, nothing that could stand in for the handler's.
+///
+/// A no-op unless `ONEGO_RESET_CRASH_CHILD` is set, so a normal run of this file runs nothing here.
+#[actix_web::test]
+async fn reset_start_crash_child() {
+    let Some(dir) = std::env::var_os(RESET_CRASH_CHILD_ENV) else {
+        return;
+    };
+    let state = Data::new(
+        build_app_state_with(
+            std::path::Path::new(&dir),
+            one_go::graph::OAuthEndpoints {
+                base: "http://127.0.0.1:1".to_string(),
+            },
+            "http://127.0.0.1:1/v1.0".to_string(),
+            100,
+        )
+        .expect("build app state"),
+    );
+    state
+        .store
+        .set_str("meta:admin_totp_secret", ADMIN_SECRET)
+        .expect("seed the admin secret");
+    // The session the reset is administered with, minted over this instance's own secret.
+    let session =
+        one_go::web::cookies::sign_session(&state.secret, one_go::web::api::unix_now() + 60, 0);
+
+    let res = send(
+        &state,
+        web_test::TestRequest::post()
+            .uri("/api/admin/otp/start")
+            .peer_addr(peer(140))
+            .cookie(Cookie::new(SESSION_COOKIE, session))
+            .set_json(json!({ "currentCode": code_now(ADMIN_SECRET) })),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+
+    // No unwinding, no `Drop`, no flush: the handler is the only thing that could have made the step
+    // durable, which is exactly what is under test.
+    std::process::abort();
+}
+
+/// The code that authorises replacing the second factor must not survive a crash unspent. Ruling 2:
+/// the reset start flushes the consumed step *before* it returns the QR, exactly as `login` does —
+/// and here it matters more, because this code is the one credential that admits a replacement.
+///
+/// Without the flush the accepted step is only in sled's buffer, so after an unclean exit the same
+/// six digits start a second reset for the rest of the skew window. The child starts a reset and
+/// aborts; the parent reopens the data dir and looks for the step.
+#[actix_web::test]
+async fn the_reset_start_step_survives_an_unclean_exit() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let exe = std::env::current_exe().expect("test binary");
+    let child = std::process::Command::new(exe)
+        .args(["--exact", "reset_start_crash_child"])
+        .env(RESET_CRASH_CHILD_ENV, dir.path())
+        .output()
+        .expect("spawn the crashing child");
+    assert!(
+        !child.status.success(),
+        "the child was supposed to abort, not exit cleanly"
+    );
+
+    let store = one_go::store::Store::open(dir.path()).expect("reopen the data dir");
+    assert_ne!(
+        store.last_totp_step().expect("read the step"),
+        0,
+        "the reset's accepted step did not survive the crash, so the code that authorised the \
+         replacement can start a second one"
+    );
 }

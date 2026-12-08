@@ -6,9 +6,9 @@
 //! and commit *nothing* until `POST /api/admin/enrollment/confirm` accepts a code from the newly
 //! generated secret — the same two-phase shape the first-run wizard uses.
 //!
-//! The third flow here is deliberately absent: `EnrollmentKind::Reset` is Task 6's, and this suite
-//! pins that a `Reset` record can be neither read nor confirmed through the endpoints this task
-//! ships.
+//! The third flow, `EnrollmentKind::Reset`, is Task 6's and is covered in `tests/api_admin.rs`. What
+//! this suite still pins about it is the boundary: a `Reset` record can be neither read nor confirmed
+//! through the enrollment door without the admin session that started it.
 
 use actix_web::cookie::Cookie;
 use actix_web::http::header::{self, HeaderMap};
@@ -1234,8 +1234,14 @@ async fn recover_is_rate_limited_per_address() {
 // The Reset kind belongs to Task 6
 // ============================================================================================
 
-/// A `Reset` record can be forged in the store today, and neither endpoint this task ships may act
-/// on it: the QR is admin-only, and the confirm answers 400 rather than pretending to reset.
+/// A `Reset` record can be forged in the store, and neither endpoint this task ships may act on it
+/// without the credential a reset demands: the QR is admin-only, and so is the confirm.
+///
+/// Task 6 replaced the `400` this test used to assert with the real reset arm, whose gate is the
+/// admin session *and* the session version the record captured. The invariant asserted here is the
+/// one that belongs to this suite — a `Reset` record is not confirmable through the enrollment door
+/// by a caller who does not hold that session — while the arm's own behaviour (rotating the secret,
+/// bumping the version, revoking older sessions) is pinned in `tests/api_admin.rs`.
 #[actix_web::test]
 async fn a_forged_reset_record_cannot_be_read_or_confirmed() {
     let f = Fixture::new().await;
@@ -1274,10 +1280,11 @@ async fn a_forged_reset_record_cannot_be_read_or_confirmed() {
         "expiresAt {expires_at} is the record's own deadline"
     );
 
-    // Confirming it is Task 6's arm; until then the honest answer is a 400, and nothing changes.
+    // The confirm demands the same session, and this request holds only the enrollment cookie — the
+    // one credential every other kind is confirmable with. It is refused, and nothing changes.
     let res = f.enrollment_confirm(token, &code_now(&secret)).await;
-    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.text());
-    assert_eq!(res.error_code(), "bad_request");
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{}", res.text());
+    assert_eq!(res.error_code(), "unauthorized");
     assert_eq!(
         f.state.store.admin_secret().unwrap().as_deref(),
         Some(EXISTING_SECRET)

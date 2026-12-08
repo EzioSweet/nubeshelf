@@ -6,6 +6,7 @@ use actix_web::{test, App};
 use one_go::store::{Settings, StreamMode};
 use one_go::{build_app_state_with, AppState};
 use serde_json::{json, Value};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use url::Url;
 use wiremock::matchers::{body_string_contains, method, path as request_path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -13,7 +14,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const TENANT: &str = "contoso-tenant";
 const CLIENT_ID: &str = "client-id-123";
 const CLIENT_SECRET: &str = "client-secret-456";
-const SITE_PASSWORD: &str = "site-pw";
+/// A fixed, valid Base32 TOTP secret, so the login tests can derive their codes.
+const ADMIN_SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const TOKEN_PATH: &str = "/contoso-tenant/oauth2/v2.0/token";
 const REFRESH_TOKEN_KEY: &str = "meta:refresh_token";
 const SESSION_COOKIE: &str = "session";
@@ -22,6 +24,22 @@ const START: &str = "/api/auth/start";
 const CALLBACK: &str = "/api/auth/callback";
 /// A callback address registered in Azure, deliberately not the one the request would derive.
 const CONFIGURED_REDIRECT: &str = "https://drive.example/api/auth/callback";
+
+/// The code a correct authenticator shows during `step`.
+fn code_at(step: i64) -> String {
+    one_go::admin::totp_for_secret(ADMIN_SECRET)
+        .expect("the fixture secret is usable")
+        .generate((step * 30) as u64)
+}
+
+fn current_step() -> i64 {
+    one_go::web::api::unix_now().max(0) / 30
+}
+
+/// The code a correct authenticator shows right now.
+fn code_now() -> String {
+    code_at(current_step())
+}
 
 struct Fixture {
     state: Data<AppState>,
@@ -47,13 +65,15 @@ impl Fixture {
         }
     }
 
-    /// Seeds a configured instance: Azure credentials, an optional site password and an optional
-    /// explicit `redirect_uri` (empty means "derive it from the request").
-    async fn configured(&self, site_password: &str, redirect_uri: &str) {
+    /// Seeds a configured instance: Azure credentials, an admin TOTP secret and an optional explicit
+    /// `redirect_uri` (empty means "derive it from the request").
+    ///
+    /// The mechanics of `POST /api/login` are covered in `tests/api_admin.rs`; this fixture mints the
+    /// admin session directly so each OAuth test says what it is about.
+    async fn configured(&self, redirect_uri: &str) {
         let settings = Settings {
             site_title: "我的网盘".to_string(),
             site_logo: "/logo.png".to_string(),
-            site_password: site_password.to_string(),
             tenant: TENANT.to_string(),
             client_id: CLIENT_ID.to_string(),
             client_secret: CLIENT_SECRET.to_string(),
@@ -63,6 +83,10 @@ impl Fixture {
         settings.save(&self.state.store).expect("save settings");
         *self.state.settings.write().await = settings.clone();
         self.state.tokens.update_settings(&settings);
+        self.state
+            .store
+            .set_str("meta:admin_totp_secret", ADMIN_SECRET)
+            .expect("seed the admin secret");
     }
 
     fn session(&self) -> String {
@@ -92,7 +116,14 @@ impl Fixture {
         Settings::load(&self.state.store).expect("reload settings")
     }
 
+    /// `/api/auth/start` as the admin — the only caller the route accepts (spec §5.4).
     async fn start(&self, req: test::TestRequest) -> Res {
+        self.start_as(req.cookie(Cookie::new(SESSION_COOKIE, self.session())))
+            .await
+    }
+
+    /// The same request with no session at all, which is what the gate tests send.
+    async fn start_as(&self, req: test::TestRequest) -> Res {
         send(&self.state, req).await
     }
 
@@ -106,8 +137,18 @@ impl Fixture {
     }
 
     /// Sends the callback through an already-built request, so it can carry the same host/proto
-    /// context `/api/auth/start` saw.
+    /// context `/api/auth/start` saw. The admin session is always attached: the route demands one.
     async fn callback_req(&self, state: &str, cookie: Option<&str>, req: test::TestRequest) -> Res {
+        self.callback_as(
+            state,
+            cookie,
+            req.cookie(Cookie::new(SESSION_COOKIE, self.session())),
+        )
+        .await
+    }
+
+    /// The callback exactly as the transport delivers it: only the cookies the caller names.
+    async fn callback_as(&self, state: &str, cookie: Option<&str>, req: test::TestRequest) -> Res {
         let req = req.uri(&format!("{CALLBACK}?code=the-code&state={state}"));
         let req = match cookie {
             Some(cookie) => req.cookie(Cookie::new(STATE_COOKIE, cookie.to_string())),
@@ -129,12 +170,17 @@ impl Fixture {
         send(&self.state, with_session(req, session)).await
     }
 
-    async fn login(&self, password: &str) -> Res {
+    /// An admin login with `code`, from `from`.
+    ///
+    /// Every login in this file comes from a distinct directly-connected address, so one test's
+    /// failure budget is never another's.
+    async fn login_as(&self, from: SocketAddr, code: &str) -> Res {
         send(
             &self.state,
             test::TestRequest::post()
                 .uri("/api/login")
-                .set_json(json!({ "password": password })),
+                .peer_addr(from)
+                .set_json(json!({ "code": code })),
         )
         .await
     }
@@ -241,6 +287,11 @@ async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
     }
 }
 
+/// A distinct directly-connected peer per use, so one test's failure budget is never another's.
+fn peer(n: u8) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, n)), 4321)
+}
+
 /// The request context the callback must see for a derived redirect_uri to match `/api/auth/start`.
 fn behind_a_tls_proxy(req: test::TestRequest) -> test::TestRequest {
     req.insert_header(("Host", "drive.example"))
@@ -248,11 +299,13 @@ fn behind_a_tls_proxy(req: test::TestRequest) -> test::TestRequest {
 }
 
 #[actix_web::test]
-async fn start_requires_a_session_once_a_site_password_is_set() {
+async fn start_requires_an_admin_session() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, "").await;
+    f.configured("").await;
 
-    let anonymous = f.start(test::TestRequest::get().uri(START)).await;
+    // Considering the "passwordless" case too: no instance state opens this route to a visitor — the
+    // session is the only thing that does (spec §5.4: `GET /api/auth/start` 要求管理员会话).
+    let anonymous = f.start_as(test::TestRequest::get().uri(START)).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
     assert_eq!(anonymous.error_code(), "unauthorized");
     assert!(anonymous.location().is_empty());
@@ -260,7 +313,7 @@ async fn start_requires_a_session_once_a_site_password_is_set() {
 
     let session = f.session();
     let allowed = f
-        .start(with_session(
+        .start_as(with_session(
             test::TestRequest::get().uri(START),
             Some(&session),
         ))
@@ -270,18 +323,9 @@ async fn start_requires_a_session_once_a_site_password_is_set() {
 }
 
 #[actix_web::test]
-async fn start_is_open_on_a_passwordless_instance() {
-    let f = Fixture::new().await;
-    f.configured("", CONFIGURED_REDIRECT).await;
-
-    let res = f.start(test::TestRequest::get().uri(START)).await;
-    assert_eq!(res.status, StatusCode::FOUND);
-}
-
-#[actix_web::test]
 async fn start_redirects_to_the_authorize_page_with_a_matching_state_cookie() {
     let f = Fixture::new().await;
-    f.configured("", CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
 
     let res = f.start(test::TestRequest::get().uri(START)).await;
     assert_eq!(res.status, StatusCode::FOUND);
@@ -308,7 +352,7 @@ async fn start_redirects_to_the_authorize_page_with_a_matching_state_cookie() {
 #[actix_web::test]
 async fn two_starts_issue_different_states() {
     let f = Fixture::new().await;
-    f.configured("", CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
 
     let first = f.start(test::TestRequest::get().uri(START)).await;
     let second = f.start(test::TestRequest::get().uri(START)).await;
@@ -321,7 +365,7 @@ async fn two_starts_issue_different_states() {
 #[actix_web::test]
 async fn the_redirect_uri_is_derived_from_the_host_and_the_forwarded_proto() {
     let f = Fixture::new().await;
-    f.configured("", "").await;
+    f.configured("").await;
 
     let https = f
         .start(behind_a_tls_proxy(test::TestRequest::get().uri(START)))
@@ -353,7 +397,7 @@ async fn the_redirect_uri_is_derived_from_the_host_and_the_forwarded_proto() {
 #[actix_web::test]
 async fn a_configured_redirect_uri_wins_over_the_request_origin() {
     let f = Fixture::new().await;
-    f.configured("", CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
 
     let res = f
         .start(
@@ -371,7 +415,7 @@ async fn a_configured_redirect_uri_wins_over_the_request_origin() {
 #[actix_web::test]
 async fn callback_without_a_state_cookie_is_400() {
     let f = Fixture::new().await;
-    f.configured("", CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
     f.forbid_token_endpoint().await;
 
     let res = f.callback("deadbeef", None).await;
@@ -383,7 +427,7 @@ async fn callback_without_a_state_cookie_is_400() {
 #[actix_web::test]
 async fn callback_with_a_mismatched_state_is_400() {
     let f = Fixture::new().await;
-    f.configured("", CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
     f.forbid_token_endpoint().await;
 
     let res = f.callback("deadbeef", Some("feedface")).await;
@@ -406,7 +450,7 @@ async fn callback_with_a_mismatched_state_is_400() {
 #[actix_web::test]
 async fn callback_exchanges_the_code_and_clears_the_state_cookie() {
     let f = Fixture::new().await;
-    f.configured("", "").await;
+    f.configured("").await;
 
     let start = f
         .start(behind_a_tls_proxy(test::TestRequest::get().uri(START)))
@@ -452,7 +496,7 @@ async fn callback_exchanges_the_code_and_clears_the_state_cookie() {
 #[actix_web::test]
 async fn a_callback_that_microsoft_rejects_is_502() {
     let f = Fixture::new().await;
-    f.configured("", CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
 
     for status in [400, 500] {
         Mock::given(method("POST"))
@@ -489,7 +533,7 @@ async fn a_callback_on_an_unconfigured_instance_is_502() {
 #[actix_web::test]
 async fn settings_get_never_returns_the_client_secret() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
 
     let session = f.session();
     let res = f.get_settings(Some(&session)).await;
@@ -498,12 +542,13 @@ async fn settings_get_never_returns_the_client_secret() {
     let body = res.text();
     assert!(!body.contains(CLIENT_SECRET), "body: {body}");
     assert!(!body.contains("clientSecret"), "body: {body}");
-    assert!(!body.contains(SITE_PASSWORD), "body: {body}");
+    assert!(!body.contains(ADMIN_SECRET), "body: {body}");
+    assert!(!body.contains("sitePassword"), "body: {body}");
 
     let json = res.json();
     assert_eq!(json["siteTitle"], "我的网盘");
     assert_eq!(json["siteLogo"], "/logo.png");
-    assert_eq!(json["siteAuthRequired"], true);
+    assert_eq!(json["publicAccess"], true);
     assert_eq!(json["streamMode"], "redirect");
     assert_eq!(json["tenant"], TENANT);
     assert_eq!(json["clientId"], CLIENT_ID);
@@ -522,8 +567,8 @@ async fn settings_get_never_returns_the_client_secret() {
         vec![
             "clientId",
             "hasClientSecret",
+            "publicAccess",
             "redirectUri",
-            "siteAuthRequired",
             "siteLogo",
             "siteTitle",
             "streamMode",
@@ -532,10 +577,12 @@ async fn settings_get_never_returns_the_client_secret() {
     );
 }
 
+/// Settings are admin-only, and no instance state ("no password", "no clientId") widens that: the
+/// anonymous-writable branch that used to exist here is exactly the takeover spec §5.4 removes.
 #[actix_web::test]
-async fn settings_require_a_session_once_a_site_password_is_set() {
+async fn settings_always_require_an_admin_session() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
 
     let anonymous = f.get_settings(None).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
@@ -547,19 +594,33 @@ async fn settings_require_a_session_once_a_site_password_is_set() {
     assert_eq!(forbidden.status, StatusCode::UNAUTHORIZED);
     assert_eq!(forbidden.error_code(), "unauthorized");
     assert_eq!(f.stored_settings().site_title, "我的网盘");
+
+    // A virgin instance is not an exception either: setup is the only first-run write path, and it
+    // commits nothing until a code is confirmed.
+    let virgin = Fixture::new().await;
+    let forbidden = virgin
+        .put_settings(
+            None,
+            json!({ "clientId": "attacker-id", "siteTitle": "劫持" }),
+        )
+        .await;
+    assert_eq!(forbidden.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(forbidden.error_code(), "unauthorized");
+    assert_eq!(virgin.stored_settings().client_id, "");
+    assert_eq!(virgin.stored_settings().site_title, "我的网盘");
 }
 
 #[actix_web::test]
 async fn settings_put_with_an_empty_or_omitted_secret_keeps_the_stored_one() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
     f.seed_refresh_token();
 
     let session = f.session();
     let res = f
         .put_settings(
             Some(&session),
-            json!({ "siteTitle": "新标题", "clientSecret": "", "sitePassword": "" }),
+            json!({ "siteTitle": "新标题", "clientSecret": "" }),
         )
         .await;
     assert_eq!(res.status, StatusCode::OK);
@@ -569,7 +630,6 @@ async fn settings_put_with_an_empty_or_omitted_secret_keeps_the_stored_one() {
 
     let stored = f.stored_settings();
     assert_eq!(stored.client_secret, CLIENT_SECRET);
-    assert_eq!(stored.site_password, SITE_PASSWORD);
     assert_eq!(stored.site_title, "新标题");
     assert_eq!(stored.client_id, CLIENT_ID);
     assert_eq!(f.stored_refresh_token().as_deref(), Some("rt1"));
@@ -584,7 +644,7 @@ async fn settings_put_with_an_empty_or_omitted_secret_keeps_the_stored_one() {
     assert_eq!(f.stored_settings().site_title, "新标题");
     assert_eq!(f.stored_refresh_token().as_deref(), Some("rt1"));
 
-    // The unchanged password still guards the site.
+    // Settings stayed private throughout.
     let anonymous = f.get_settings(None).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
 }
@@ -592,7 +652,7 @@ async fn settings_put_with_an_empty_or_omitted_secret_keeps_the_stored_one() {
 #[actix_web::test]
 async fn settings_put_keeps_every_omitted_field() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
     f.seed_refresh_token();
     let before = f.stored_settings();
 
@@ -615,7 +675,7 @@ async fn settings_put_keeps_every_omitted_field() {
 #[actix_web::test]
 async fn a_settings_write_is_serialised_against_a_concurrent_writer() {
     let f = Fixture::new().await;
-    f.configured("", "").await;
+    f.configured("").await;
 
     // Take the write lock the handler is supposed to hold for its whole mutation. While it is held
     // elsewhere, a `PUT /api/settings` must not run its write phase — that is what stops two
@@ -624,9 +684,12 @@ async fn a_settings_write_is_serialised_against_a_concurrent_writer() {
     let guard = f.state.settings_write.lock().await;
     let put = send(
         &f.state,
-        test::TestRequest::put()
-            .uri(SETTINGS)
-            .set_json(json!({ "siteTitle": "另一个标题" })),
+        with_session(
+            test::TestRequest::put()
+                .uri(SETTINGS)
+                .set_json(json!({ "siteTitle": "另一个标题" })),
+            Some(&f.session()),
+        ),
     );
     futures_util::pin_mut!(put);
 
@@ -649,7 +712,7 @@ async fn a_settings_write_is_serialised_against_a_concurrent_writer() {
 #[actix_web::test]
 async fn settings_put_with_a_new_secret_replaces_it_and_forces_reauthorization() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
     f.seed_refresh_token();
 
     let session = f.session();
@@ -675,7 +738,7 @@ async fn settings_put_with_a_new_secret_replaces_it_and_forces_reauthorization()
 #[actix_web::test]
 async fn settings_put_changing_only_the_title_keeps_the_refresh_token() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
     f.seed_refresh_token();
 
     let session = f.session();
@@ -683,7 +746,7 @@ async fn settings_put_changing_only_the_title_keeps_the_refresh_token() {
         json!({ "siteTitle": "我的新网盘" }),
         json!({ "siteLogo": "/other.png" }),
         json!({ "streamMode": "proxy" }),
-        json!({ "sitePassword": "another-pw" }),
+        json!({ "publicAccess": false }),
     ] {
         let res = f.put_settings(Some(&session), body.clone()).await;
         assert_eq!(res.status, StatusCode::OK, "body: {body}");
@@ -695,30 +758,32 @@ async fn settings_put_changing_only_the_title_keeps_the_refresh_token() {
     }
 }
 
+/// The site password is gone from the wire: a body that still sends one is simply not a field any
+/// more, and it must not be able to set anything (least of all a credential nobody reads).
 #[actix_web::test]
-async fn settings_put_with_a_new_password_replaces_the_login_password() {
+async fn a_legacy_site_password_field_is_ignored() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
-    let session = f.session();
+    f.configured(CONFIGURED_REDIRECT).await;
+    let before = f.stored_settings();
 
+    let session = f.session();
     let res = f
         .put_settings(Some(&session), json!({ "sitePassword": "new-pw" }))
         .await;
-    assert_eq!(res.status, StatusCode::OK);
-    assert_eq!(res.json()["siteAuthRequired"], true);
-    assert_eq!(f.stored_settings().site_password, "new-pw");
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+    assert_eq!(f.stored_settings().site_password, "");
+    assert_eq!(f.stored_settings().site_title, before.site_title);
 
-    assert_eq!(
-        f.login(SITE_PASSWORD).await.status,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(f.login("new-pw").await.status, StatusCode::OK);
+    // And the login no longer reads a password at all: it wants a six-digit code.
+    let res = f.login_as(peer(2), "new-pw").await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(res.error_code(), "unauthorized");
 }
 
 #[actix_web::test]
 async fn settings_put_with_an_invalid_stream_mode_is_400() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
 
     let session = f.session();
     let res = f
@@ -738,7 +803,7 @@ async fn settings_put_with_an_invalid_stream_mode_is_400() {
 #[actix_web::test]
 async fn settings_put_with_an_empty_client_id_is_400() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
 
     let session = f.session();
     let res = f
@@ -752,7 +817,7 @@ async fn settings_put_with_an_empty_client_id_is_400() {
 #[actix_web::test]
 async fn settings_put_with_an_empty_tenant_keeps_the_current_one() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
     f.seed_refresh_token();
 
     let session = f.session();
@@ -768,7 +833,7 @@ async fn settings_put_with_an_empty_tenant_keeps_the_current_one() {
 #[actix_web::test]
 async fn settings_put_with_an_empty_redirect_uri_switches_back_to_the_derived_one() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
 
     let session = f.session();
     let res = f
@@ -794,7 +859,7 @@ async fn settings_put_with_an_empty_redirect_uri_switches_back_to_the_derived_on
 #[actix_web::test]
 async fn settings_put_is_reflected_by_the_next_get() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
     f.seed_refresh_token();
 
     let session = f.session();
@@ -823,7 +888,7 @@ async fn settings_put_is_reflected_by_the_next_get() {
         assert_eq!(json[key], body[key], "field {key}");
     }
     assert_eq!(json["hasClientSecret"], true);
-    assert_eq!(json["siteAuthRequired"], true);
+    assert_eq!(json["publicAccess"], true);
 
     // The Azure credentials changed, so the stored authorization no longer applies.
     assert_eq!(f.stored_refresh_token(), None);
@@ -834,7 +899,7 @@ async fn settings_put_is_reflected_by_the_next_get() {
 #[actix_web::test]
 async fn a_credential_change_leaves_no_stale_refresh_token_beside_the_new_credentials() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
     f.seed_refresh_token();
 
     let session = f.session();
@@ -883,7 +948,7 @@ async fn a_credential_change_leaves_no_stale_refresh_token_beside_the_new_creden
 #[actix_web::test]
 async fn settings_put_with_an_unusable_redirect_uri_is_400() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
     let before = f.stored_settings();
 
     let session = f.session();
@@ -919,7 +984,7 @@ async fn settings_put_with_an_unusable_redirect_uri_is_400() {
 #[actix_web::test]
 async fn settings_put_with_a_valid_https_redirect_uri_persists_it() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
 
     let session = f.session();
     let res = f
@@ -936,72 +1001,6 @@ async fn settings_put_with_a_valid_https_redirect_uri_persists_it() {
     );
 }
 
-/// A virgin install (no `clientId`) stays writable without a session, which is how the owner
-/// configures it in the first place.
-#[actix_web::test]
-async fn an_anonymous_put_configures_a_virgin_instance() {
-    let f = Fixture::new().await;
-
-    // Virgin install: no `clientId` yet, so the owner must be able to configure it without a session.
-    let first = f
-        .put_settings(
-            None,
-            json!({ "clientId": "first-id", "siteTitle": "初始站点" }),
-        )
-        .await;
-    assert_eq!(first.status, StatusCode::OK);
-    let stored = f.stored_settings();
-    assert_eq!(stored.client_id, "first-id");
-    assert_eq!(stored.site_title, "初始站点");
-}
-
-/// The gate must not be a terminal lockout: an instance that is configured (non-empty `clientId`)
-/// but has no site password is unreachable through `/api/login` (which 400s without a password), so
-/// if the gate also demanded a session there, nobody could ever set one. A passwordless instance is
-/// open by design anyway (`session_ok` lets anyone read the drive), so configuration writes are open
-/// too — and the first write that sets a password closes the door behind it.
-#[actix_web::test]
-async fn an_anonymous_put_can_close_a_configured_passwordless_instance() {
-    let f = Fixture::new().await;
-    f.configured("", CONFIGURED_REDIRECT).await;
-    f.seed_refresh_token();
-
-    // No session exists and none can be minted: `/api/login` refuses to run without a password.
-    let login = f.login("").await;
-    assert_eq!(login.status, StatusCode::BAD_REQUEST);
-    assert!(login.cookie(SESSION_COOKIE).is_none());
-
-    let res = f
-        .put_settings(None, json!({ "sitePassword": "s3cret" }))
-        .await;
-    assert_eq!(res.status, StatusCode::OK);
-    // The secret is never echoed, only its presence.
-    assert!(!res.text().contains("s3cret"));
-    assert_eq!(f.stored_settings().site_password, "s3cret");
-    assert_eq!(f.state.settings.read().await.site_password, "s3cret");
-    // Changing the password is not a credential change, so authorization survives.
-    assert_eq!(f.stored_refresh_token().as_deref(), Some("rt1"));
-
-    // The instance is now protected: the same anonymous write is refused (401, the same status the
-    // password-protected gate already answered before this fix), and nothing is overwritten.
-    let after = f
-        .put_settings(
-            None,
-            json!({ "sitePassword": "hijack-pw", "siteTitle": "劫持" }),
-        )
-        .await;
-    assert_eq!(after.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(after.error_code(), "unauthorized");
-    assert_eq!(f.stored_settings().site_password, "s3cret");
-    assert_ne!(f.stored_settings().site_title, "劫持");
-
-    // The new password really is the one that opens it.
-    let login = f.login("s3cret").await;
-    assert_eq!(login.status, StatusCode::OK);
-    let session = login.cookie_value(SESSION_COOKIE);
-    assert_eq!(f.get_settings(Some(&session)).await.status, StatusCode::OK);
-}
-
 /// `/api/setup` is a first-run route: once a `clientId` exists it is closed, and no credential opens
 /// it again. Reconfiguration goes through `PUT /api/settings`.
 ///
@@ -1012,7 +1011,7 @@ async fn an_anonymous_put_can_close_a_configured_passwordless_instance() {
 #[actix_web::test]
 async fn setup_stays_closed_on_a_configured_instance_even_with_a_session() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
     let before = f.stored_settings();
 
     let anonymous = f
@@ -1046,9 +1045,9 @@ async fn setup_stays_closed_on_a_configured_instance_even_with_a_session() {
 }
 
 #[actix_web::test]
-async fn settings_put_succeeds_with_a_session_on_a_password_protected_instance() {
+async fn settings_put_succeeds_with_an_admin_session() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
 
     let session = f.session();
     let res = f
@@ -1065,11 +1064,11 @@ async fn settings_put_succeeds_with_a_session_on_a_password_protected_instance()
 #[actix_web::test]
 async fn a_corrupt_session_version_refuses_both_login_and_an_existing_session() {
     let f = Fixture::new().await;
-    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+    f.configured(CONFIGURED_REDIRECT).await;
 
     // A healthy instance: login mints a cookie, and that cookie opens a session-gated route.
-    let session = f.login(SITE_PASSWORD).await;
-    assert_eq!(session.status, StatusCode::OK);
+    let session = f.login_as(peer(3), &code_now()).await;
+    assert_eq!(session.status, StatusCode::OK, "{}", session.text());
     let token = session.cookie_value(SESSION_COOKIE);
     assert_eq!(f.get_settings(Some(&token)).await.status, StatusCode::OK);
 
@@ -1078,14 +1077,21 @@ async fn a_corrupt_session_version_refuses_both_login_and_an_existing_session() 
         .set_str("meta:admin_session_version", "not-a-number")
         .expect("corrupt the version");
 
-    // Verification: the very same, unexpired cookie is now refused.
+    // Verification: the very same, unexpired cookie is now refused. A 500, not a 401: the caller's
+    // credential is not the problem, the version it must be compared against is unreadable — and the
+    // SPA must not answer that with a login form, which cannot repair a corrupt counter. Verified
+    // against `meta:admin_session_version` itself, so it is a server fault by construction.
     let res = f.get_settings(Some(&token)).await;
-    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(res.error_code(), "unauthorized");
+    assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(res.error_code(), "internal");
+    assert!(res.json()["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("会话版本"));
 
-    // Issuance: the correct password no longer mints a cookie, and the failure is a server fault
-    // rather than a silently version-`0` session.
-    let res = f.login(SITE_PASSWORD).await;
+    // Issuance: the correct code no longer mints a cookie, and the failure is a server fault rather
+    // than a silently version-`0` session.
+    let res = f.login_as(peer(4), &code_at(current_step() + 1)).await;
     assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(res.error_code(), "internal");
     assert!(res.cookie(SESSION_COOKIE).is_none());

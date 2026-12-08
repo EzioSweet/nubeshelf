@@ -10,7 +10,6 @@ use actix_web::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::RwLockReadGuard;
 
 use crate::admin;
 use crate::graph::{GraphError, Item, ItemKind, ListResult, REFRESH_TOKEN_KEY, TOO_LARGE};
@@ -183,6 +182,20 @@ impl ApiError {
             message,
         )
     }
+
+    /// 403 `recovery_required`: the instance can only be enrolled from the machine it runs on.
+    ///
+    /// An instance that is configured but has no admin secret *and* no legacy site password has no
+    /// credential left to prove ownership with. The answer is `one-go admin recovery`, which mints a
+    /// one-shot token on the host itself — so the code names that route instead of letting a caller
+    /// start an enrollment nobody can authorise (spec §5.4: 无口令旧实例 … 不接受匿名自选绑定).
+    pub fn recovery_required(message: impl Into<String>) -> Self {
+        Self::new(
+            actix_web::http::StatusCode::FORBIDDEN,
+            "recovery_required",
+            message,
+        )
+    }
 }
 
 impl fmt::Display for ApiError {
@@ -309,14 +322,62 @@ fn session_cookie_valid(req: &HttpRequest, state: &AppState) -> bool {
         .is_some()
 }
 
-/// An empty site password opens the site; otherwise the signed `session` cookie must be valid.
-pub fn session_ok(req: &HttpRequest, state: &AppState) -> bool {
-    let settings: RwLockReadGuard<'_, Settings> = match state.settings.try_read() {
-        Ok(settings) => settings,
-        // A write is in flight: fail closed rather than read a half-applied password.
-        Err(_) => return false,
-    };
-    settings.site_password.is_empty() || session_cookie_valid(req, state)
+/// The admin session version this request bears, or 401 when it bears none.
+///
+/// Built on the one verifier rather than a second copy of it: if signing, [`session_cookie_valid`]
+/// and this function ever disagreed about what a session is, a cookie would be minted that the next
+/// request refuses. A corrupt counter is a 500 here and not a 401 — "we cannot say which version is
+/// current" is a server fault, and [`session_version`] owns that decision.
+fn admin_session_version(req: &HttpRequest, state: &AppState) -> Result<u64, ApiError> {
+    let ver = session_version(state)?;
+    if session_cookie_valid(req, state) {
+        Ok(ver)
+    } else {
+        Err(ApiError::unauthorized("请先登录"))
+    }
+}
+
+/// Whether the request carries an admin session: a signed, unexpired cookie minted at the version
+/// now current.
+fn admin_authenticated(req: &HttpRequest, state: &AppState) -> bool {
+    session_cookie_valid(req, state)
+}
+
+/// The admin gate: 401 unless the request carries a valid admin session, and the version it carries.
+///
+/// This is the *only* way into a private endpoint. There is deliberately no "no credential is
+/// configured yet, so let them in" arm: an instance with no admin enrolled has no legitimate caller
+/// for these routes at all, which is exactly the anonymous-write takeover that spec §5.4 removes.
+fn require_admin(req: &HttpRequest, state: &AppState) -> Result<u64, ApiError> {
+    admin_session_version(req, state)
+}
+
+/// The in-memory public-access switch, failing closed while a settings write is in flight.
+///
+/// "Closed" is the safe answer: a half-applied write must not be read as "the owner just opened the
+/// site", and the very next request after the publish sees the committed value.
+fn public_access(state: &AppState) -> bool {
+    match state.settings.try_read() {
+        Ok(settings) => settings.public_access,
+        Err(_) => false,
+    }
+}
+
+/// The read gate: `publicAccess || adminAuthenticated` (spec §5.4), reporting whether the caller is
+/// the admin.
+///
+/// The answer matters, not only that the call is allowed: a public listing must carry
+/// `progress: null` while the admin's listing carries their playback positions, so the caller needs
+/// to know *which* of the two arms let them in. Checked against the session first — a public
+/// instance's admin still gets the admin view.
+fn require_read(req: &HttpRequest, state: &AppState) -> Result<bool, ApiError> {
+    if admin_authenticated(req, state) {
+        return Ok(true);
+    }
+    if public_access(state) {
+        return Ok(false);
+    }
+    Err(ApiError::unauthorized("站点已关闭公开访问，请管理员登录"))
 }
 
 /// Whether the instance is still virgin, i.e. the in-memory settings carry no `clientId`.
@@ -330,23 +391,25 @@ fn client_id_is_empty(state: &AppState) -> bool {
     }
 }
 
-/// The settings gate: a valid session, or "the instance has no site password yet".
+/// Whether a legacy instance still has to be migrated: a stored site password and no admin secret.
 ///
-/// Rationale: a passwordless instance is open by documented design — `session_ok` already lets
-/// anyone read the whole drive — so refusing configuration writes there buys nothing and costs
-/// recoverability.
-///
-/// Without the extra arm the gate is a terminal lockout: `POST /api/login` answers 400 while
-/// `site_password` is empty, so no session cookie can be minted, and an empty `sitePassword` means
-/// "keep", so the password can never be added either. A configured-but-passwordless instance (the
-/// state a pre-gate anonymous PUT left behind) would be permanently unreachable for
-/// `PUT /api/settings`. The first write that sets a password closes the door behind it, because
-/// `session_ok` then demands a session for everyone.
-///
-/// `POST /api/setup` deliberately does *not* use this gate: it is a first-run route, closed for good
-/// once an enrollment has been committed (see `setup`).
-fn settings_writable(req: &HttpRequest, state: &AppState) -> bool {
-    session_ok(req, state) || client_id_is_empty(state)
+/// Both halves are needed. A password alone means the instance has never been enrolled through the
+/// new flow, which is what `POST /api/admin/migrate` (Task 5) exists for; a password *beside* an
+/// admin secret is the leftover of an enrollment whose commit is already past, so it is not a state
+/// the UI should act on.
+fn migration_required(state: &AppState) -> Result<bool, ApiError> {
+    let legacy = state
+        .store
+        .get_str(SITE_PASSWORD_KEY)
+        .map_err(|error| ApiError::internal(format!("读取口令状态失败：{error}")))?;
+    if legacy.is_none_or(|password| password.is_empty()) {
+        return Ok(false);
+    }
+    let enrolled = state
+        .store
+        .admin_secret()
+        .map_err(|error| ApiError::internal(format!("读取管理员状态失败：{error}")))?;
+    Ok(enrolled.is_none())
 }
 
 /// Compares two secrets through fixed-width HMACs, so the comparison itself is constant-time.
@@ -384,56 +447,47 @@ fn authorized(state: &AppState) -> Result<bool, ApiError> {
         .map_err(|error| ApiError::internal(format!("读取授权状态失败：{error}")))
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Prefill {
-    tenant: String,
-    client_id: String,
-    redirect_uri: String,
-    has_client_secret: bool,
-    site_title: String,
-    site_logo: String,
-    stream_mode: &'static str,
-}
-
+/// The public landing contract (spec §5.4). Seven fields, and deliberately no Azure prefill: a
+/// configuration that names the tenant, client id and callback address belongs to `/api/settings`,
+/// which is admin-only now.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigResponse {
     site_title: String,
     site_logo: String,
-    site_auth_required: bool,
-    authorized: bool,
+    /// `canRead` for an anonymous visitor; the switch the admin controls from `/admin`.
+    public_access: bool,
+    /// Whether an admin authenticator has been bound — the instance is enrolled.
+    admin_configured: bool,
+    /// Never configured: `/setup` is the screen.
     setup_required: bool,
-    prefill: Prefill,
+    /// A legacy site password with no authenticator yet: `/admin` must offer the migration.
+    migration_required: bool,
+    /// A refresh token exists, so the drive is reachable. Not the same fact as `setup_required`.
+    authorized: bool,
 }
 
 #[get("/api/config")]
 pub async fn config(state: web::Data<AppState>) -> Result<HttpResponse, ApiError> {
     let settings = settings_snapshot(&state).await;
-    let authorized = authorized(&state)?;
+    let admin_configured = state
+        .store
+        .admin_secret()
+        .map_err(|error| ApiError::internal(format!("读取管理员状态失败：{error}")))?
+        .is_some();
     Ok(HttpResponse::Ok().json(ConfigResponse {
         site_title: settings.site_title.clone(),
         site_logo: settings.site_logo.clone(),
-        site_auth_required: !settings.site_password.is_empty(),
-        authorized,
-        // "Needs setup" means *never configured*, which is the same predicate `settings_writable`
-        // already uses — not "no refresh token". Spec §7.2 lists four landings and
-        // calls `/setup` the 首次 wizard, reachable 仅 `setupRequired`; §6.3:158 then describes a
-        // separate 授权引导页 for `authorized: false`. Keying this on `!authorized` collapsed the two:
-        // the authorize page became unreachable, a configured-but-unauthorised owner was dumped into the
-        // wizard (whose blank fields *clear* what is stored, unlike the settings panel), and the ⚙ panel
-        // disappeared exactly when the credentials needed fixing. A token is a *later* fact than a
+        public_access: settings.public_access,
+        admin_configured,
+        // "Needs setup" means *never configured*, keyed on the committed `clientId` — not on
+        // `!authorized` (spec §7.2 lists four landings; collapsing the two made `/authorize`
+        // unreachable and dumped an owner who changed their Azure credentials into a first-run
+        // wizard whose blank fields *clear* what they just typed). A token is a *later* fact than a
         // clientId, so `setup_required` must not depend on it.
         setup_required: client_id_is_empty(&state),
-        prefill: Prefill {
-            tenant: settings.tenant.clone(),
-            client_id: settings.client_id.clone(),
-            redirect_uri: settings.redirect_uri.clone(),
-            has_client_secret: !settings.client_secret.is_empty(),
-            site_title: settings.site_title.clone(),
-            site_logo: settings.site_logo.clone(),
-            stream_mode: settings.stream_mode.as_str(),
-        },
+        migration_required: migration_required(&state)?,
+        authorized: authorized(&state)?,
     }))
 }
 
@@ -826,26 +880,90 @@ fn record_failure(state: &AppState, scope: &str, now: i64) {
     state.auth_rate_limiter.record_failure(GLOBAL_SCOPE, now);
 }
 
+/// The body of `POST /api/login`: six digits from the admin's authenticator, and nothing else.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LoginBody {
     #[serde(default)]
-    pub password: String,
+    pub code: String,
 }
 
+/// `POST /api/login`: verify a TOTP code and mint a 7-day admin session.
+///
+/// The single credential-checking endpoint a stranger can reach, so the shape here is the whole
+/// brute-force story:
+///
+/// 1. Ask the limiter *first*. A spent budget refuses without the code ever being read, or an
+///    attacker whose attempts are already refused still gets each guess verified for free.
+/// 2. Count a failure only where a well-formed credential was actually checked. A missing or
+///    malformed code is rejected as `unauthorized` *without* consuming the instance-wide budget:
+///    otherwise a cookieless attacker could fill the 30/300 s global bucket with garbage and lock
+///    every admin out. The per-address budget is still charged, because address churn is exactly
+///    what it exists to bound.
+/// 3. On success, advance `meta:admin_last_totp_step` and clear only *this address's* failures. The
+///    global scope is fed here and never cleared: wiping it on one honest login would hand a
+///    distributed attacker a reset button.
 #[post("/api/login")]
 pub async fn login(
     req: HttpRequest,
     state: web::Data<AppState>,
     body: web::Json<LoginBody>,
 ) -> Result<HttpResponse, ApiError> {
-    let settings = settings_snapshot(&state).await;
-    if settings.site_password.is_empty() {
-        return Err(ApiError::bad_request("站点未设置口令"));
+    // The directly-connected address, never `X-Forwarded-For`: a header the caller writes cannot be
+    // the identity a brute-force budget is measured against.
+    let scope = peer_scope(&req);
+    let now = unix_now();
+    if !state.auth_rate_limiter.allow_attempt(&scope, now) {
+        return Err(ApiError::rate_limited("尝试次数过多，请稍后再试"));
     }
-    if !constant_time_eq(&state.secret, &body.password, &settings.site_password) {
-        return Err(ApiError::unauthorized("口令错误"));
-    }
-    Ok(HttpResponse::Ok()
+    // An unenrolled instance has nothing to verify against: no admin has ever bound an authenticator,
+    // so this is a first-run install and setup is the screen. Not a 401 — the caller may well be the
+    // owner, and the answer they need is "there is nothing here yet".
+    //
+    // Read under the same lock as the code check below, so the secret and the step are the pair on
+    // disk: two logins racing each other would otherwise both accept the same code, and a login
+    // racing the enrollment commit would verify against a secret being replaced.
+    let _write_guard = state.settings_write.lock().await;
+    let secret = state
+        .store
+        .admin_secret()
+        .map_err(internal_store("读取管理员状态失败"))?
+        .ok_or_else(|| ApiError::bad_request("实例尚未初始化，请先完成初始化"))?;
+    let last_step = state
+        .store
+        .last_totp_step()
+        .map_err(internal_store("读取动态码状态失败"))?;
+    let step = match admin::verify_code(&secret, &body.code, now, last_step) {
+        Ok(step) => step,
+        // Both refusals are a credential that was really checked, so they count — on the address and
+        // on the instance-wide budget.
+        Err(admin::AdminError::ReplayedCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::otp_replayed("该动态码已使用，请稍后再试"));
+        }
+        Err(admin::AdminError::InvalidCode) => {
+            // A malformed code is not a guess at a secret, so it is charged only to the caller's own
+            // address — see the handler docs.
+            state.auth_rate_limiter.record_failure(&scope, now);
+            return Err(ApiError::unauthorized("动态码错误"));
+        }
+        // The stored secret is one we generated, so this is a server fault, not the caller's.
+        Err(admin::AdminError::InvalidSecret) | Err(admin::AdminError::QrEncoding) => {
+            return Err(ApiError::internal("管理员认证状态无效"))
+        }
+    };
+    // Persisted before the session is minted: a code that authenticated one request must never
+    // authenticate a second one, even if this process dies a moment later.
+    state
+        .store
+        .set_str(ADMIN_LAST_TOTP_STEP_KEY, &step.to_string())
+        .map_err(internal_store("保存动态码状态失败"))?;
+
+    // Only the caller's own budget recovers. Clearing `GLOBAL_SCOPE` here would let one honest login
+    // wipe the instance-wide limit a distributed attacker is being held back by.
+    state.auth_rate_limiter.record_success(&scope);
+
+    Ok(no_store(HttpResponse::Ok())
         .cookie(session_cookie(&state, &req)?)
         .json(json!({ "ok": true })))
 }
@@ -919,9 +1037,9 @@ pub async fn auth_start(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    // Admin only: the state cookie this mints is the one the callback trusts, so a visitor must not
+    // be able to start a flow whose completion would overwrite the owner's refresh token.
+    require_admin(&req, &state)?;
     let settings = settings_snapshot(&state).await;
     // `authorize_url` is synchronous and falls back to its own snapshot when the lock is busy; seed
     // that snapshot from the settings just read so the URL cannot be built from defaults mid-write.
@@ -947,12 +1065,18 @@ pub struct CallbackQuery {
 }
 
 /// `GET /api/auth/callback`: verifies the echoed `state`, trades the code for a refresh token.
+///
+/// The admin gate comes *first*, before the state cookie is even read. The state cookie only proves
+/// the caller started a flow; it is not a credential. A public visitor who somehow holds a correct
+/// `oauth_state` (a shared browser, a leaked URL) must not be able to drive a token exchange that
+/// would overwrite the owner's stored refresh token with one granted under their own account.
 #[get("/api/auth/callback")]
 pub async fn auth_callback(
     req: HttpRequest,
     state: web::Data<AppState>,
     query: web::Query<CallbackQuery>,
 ) -> Result<HttpResponse, ApiError> {
+    require_admin(&req, &state)?;
     let expected = req
         .cookie(OAUTH_STATE_COOKIE)
         .map(|cookie| cookie.value().to_string())
@@ -976,12 +1100,15 @@ pub async fn auth_callback(
         .finish())
 }
 
+/// The admin-only settings shape. It replaces the old `siteAuthRequired` with the switch that now
+/// *is* the access control; the site password is gone from the wire entirely.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsView {
     site_title: String,
     site_logo: String,
-    site_auth_required: bool,
+    /// Whether anonymous visitors may read files. Directory locks still apply in both modes.
+    public_access: bool,
     stream_mode: &'static str,
     tenant: String,
     client_id: String,
@@ -995,7 +1122,7 @@ impl SettingsView {
         Self {
             site_title: settings.site_title.clone(),
             site_logo: settings.site_logo.clone(),
-            site_auth_required: !settings.site_password.is_empty(),
+            public_access: settings.public_access,
             stream_mode: settings.stream_mode.as_str(),
             tenant: settings.tenant.clone(),
             client_id: settings.client_id.clone(),
@@ -1010,12 +1137,12 @@ pub async fn get_settings(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    // Admin always, whatever `publicAccess` says: this response names the tenant, the Azure client id
+    // and the callback address, and it is how the owner changes them.
+    require_admin(&req, &state)?;
     let settings = settings_snapshot(&state).await;
-    // A settings response names the tenant, client id and callback address, so it must not sit in a
-    // shared proxy's cache next to the owner's browser (spec §5.3).
+    // A settings response is owner-only material, so it must not sit in a shared proxy's cache next
+    // to the owner's browser (spec §5.3).
     Ok(no_store(HttpResponse::Ok()).json(SettingsView::new(&settings)))
 }
 
@@ -1041,6 +1168,11 @@ fn validate_redirect_uri(value: &str) -> Result<(), ApiError> {
 }
 
 /// Every field is optional so a partial update never erases what it did not mention.
+///
+/// `site_password` is gone: the site password is not a credential the product has any more, and a
+/// body that still sends one is simply an unknown field. `public_access` is a real `bool` on the wire
+/// so a wrongly-typed value is a 400 from serde (see `json_error_handler`) rather than a silent
+/// coerce that would open or close the site.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsBody {
@@ -1049,7 +1181,7 @@ pub struct SettingsBody {
     #[serde(default)]
     site_logo: Option<String>,
     #[serde(default)]
-    site_password: Option<String>,
+    public_access: Option<bool>,
     #[serde(default)]
     stream_mode: Option<String>,
     #[serde(default)]
@@ -1078,13 +1210,10 @@ pub async fn put_settings(
     state: web::Data<AppState>,
     body: web::Json<SettingsBody>,
 ) -> Result<HttpResponse, ApiError> {
-    // `session_ok` answers 401 for an anonymous caller on a password-protected instance, which is what
-    // the UI turns into the password screen; `settings_writable` widens that to the states where no
-    // session can exist in the first place (no password yet, or no `clientId` yet), so the gate can
-    // never become a lockout. See `settings_writable` for why that is safe.
-    if !settings_writable(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    // Admin always. There is no "no credential configured yet, so let them through" arm any more:
+    // that branch is what let an anonymous caller take a fresh install over, and the first-run write
+    // path is `POST /api/setup`, which commits nothing until a code is confirmed.
+    require_admin(&req, &state)?;
     let body = body.into_inner();
     // Only the two secrets treat an empty value as "keep"; every other field is taken literally, so
     // an unrecognised or missing mode is the caller's mistake rather than a silent no-op.
@@ -1124,8 +1253,10 @@ pub async fn put_settings(
     if let Some(value) = body.site_logo {
         settings.site_logo = value;
     }
-    if let Some(value) = SettingsBody::keep_if_empty(body.site_password) {
-        settings.site_password = value;
+    // The switch is presentation, not a credential: an admin may close their own site, and that
+    // must never invalidate the OneDrive authorization the way a new client secret does.
+    if let Some(value) = body.public_access {
+        settings.public_access = value;
     }
     if let Some(mode) = stream_mode {
         settings.stream_mode = mode;
@@ -1228,9 +1359,8 @@ pub async fn unlock(
     state: web::Data<AppState>,
     body: web::Json<UnlockBody>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    // A read: unlocking answers a directory's lock, which `publicAccess` governs like any other read.
+    require_read(&req, &state)?;
     let path = normalize_path(&body.path)
         .map_err(|error| ApiError::bad_request(format!("路径无效：{error}")))?;
 
@@ -1283,16 +1413,18 @@ pub async fn unlock(
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MeResponse {
-    authenticated: bool,
-    site_auth_required: bool,
+    /// The caller holds a valid, current-version admin session.
+    admin_authenticated: bool,
+    /// `publicAccess || adminAuthenticated`: whether file reads will be served at all.
+    can_read: bool,
 }
 
 #[get("/api/me")]
 pub async fn me(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResponse, ApiError> {
-    let settings = settings_snapshot(&state).await;
+    let is_admin = admin_authenticated(&req, &state);
     Ok(HttpResponse::Ok().json(MeResponse {
-        authenticated: session_ok(&req, &state),
-        site_auth_required: !settings.site_password.is_empty(),
+        admin_authenticated: is_admin,
+        can_read: is_admin || public_access(&state),
     }))
 }
 
@@ -1365,13 +1497,25 @@ impl ListResponse {
 
     /// Builds the wire view of one page, resolving the playback progress of its media items in a
     /// single store call.
+    ///
+    /// `is_admin` is a decision *this request* makes, not a property of the cached body: the list
+    /// cache holds a `ListResult` (item metadata, no progress), and every render resolves progress
+    /// afresh. A page cached by an admin's request is therefore still safe to serve to a public
+    /// visitor, and a page cached by a public request still yields progress to the admin.
+    /// `progress` is `null` for everyone else, which is what keeps a public listing from leaking what
+    /// the owner watched and how far they got.
     fn listed(
         path: String,
         result: &ListResult,
         store: &crate::store::Store,
+        is_admin: bool,
     ) -> Result<Self, ApiError> {
         let items = filter_hidden(result.items.clone());
-        let progress = page_progress(store, &items)?;
+        let progress = if is_admin {
+            page_progress(store, &items)?
+        } else {
+            HashMap::new()
+        };
         Ok(Self {
             path,
             locked: false,
@@ -1445,9 +1589,9 @@ pub async fn list(
     state: web::Data<AppState>,
     query: web::Query<ListQuery>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    // `publicAccess || adminAuthenticated`, and the answer decides whether the page carries the
+    // admin's playback positions (see `ListResponse::listed`).
+    let is_admin = require_read(&req, &state)?;
     let raw = if query.path.is_empty() {
         "/"
     } else {
@@ -1485,7 +1629,7 @@ pub async fn list(
             fetched
         }
     };
-    Ok(HttpResponse::Ok().json(ListResponse::listed(path, &result, &state.store)?))
+    Ok(HttpResponse::Ok().json(ListResponse::listed(path, &result, &state.store, is_admin)?))
 }
 
 /// The path of a single file, resolved for every content endpoint.
@@ -1498,9 +1642,7 @@ async fn file_path(
     state: &AppState,
     query_path: &str,
 ) -> Result<String, ApiError> {
-    if !session_ok(req, state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    require_read(req, state)?;
     let requested = if query_path.is_empty() {
         "/"
     } else {
@@ -1743,9 +1885,7 @@ pub async fn put_progress(
     state: web::Data<AppState>,
     body: web::Json<ProgressBody>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    require_admin(&req, &state)?;
     let body = body.into_inner();
     let item_id = required_item_id(&body.item_id)?;
     if body.duration_ms > 0 && body.position_ms >= body.duration_ms {
@@ -1921,9 +2061,7 @@ pub async fn list_favorites(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    require_admin(&req, &state)?;
     let favorites = state
         .store
         .list_favorites()
@@ -1947,9 +2085,7 @@ pub async fn add_favorite(
     state: web::Data<AppState>,
     body: web::Json<ItemBody>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    require_admin(&req, &state)?;
     let body = body.into_inner();
     let item_id = required_item_id(&body.item_id)?;
     state
@@ -1971,9 +2107,7 @@ pub async fn remove_favorite(
     state: web::Data<AppState>,
     query: web::Query<ItemQuery>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    require_admin(&req, &state)?;
     let item_id = required_item_id(&query.item_id)?;
     state
         .store
@@ -1987,9 +2121,7 @@ pub async fn list_recent(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    require_admin(&req, &state)?;
     let recents = state
         .store
         .list_recent()
@@ -2013,9 +2145,7 @@ pub async fn add_recent(
     state: web::Data<AppState>,
     body: web::Json<ItemBody>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    require_admin(&req, &state)?;
     let body = body.into_inner();
     let item_id = required_item_id(&body.item_id)?;
     let recent = Recent {
@@ -2062,13 +2192,12 @@ mod tests {
             .to_http_request()
     }
 
-    /// A corrupt `meta:admin_session_version` must reject every cookie on a password-protected
-    /// instance, including an unexpired `ver: 0` one: no version can match a value we cannot read.
+    /// A corrupt `meta:admin_session_version` must reject every cookie, including an unexpired
+    /// `ver: 0` one: no version can match a value we cannot read.
     #[actix_web::test]
     async fn a_corrupt_session_version_rejects_a_version_zero_cookie() {
         let dir = tempfile::tempdir().unwrap();
         let state = state_in(dir.path());
-        state.settings.write().await.site_password = "pw".to_string();
         state
             .store
             .set_str("meta:admin_session_version", "not-a-number")
@@ -2076,17 +2205,29 @@ mod tests {
 
         let token = sign_session(&state.secret, unix_now() + 60, 0);
         assert!(
-            !session_ok(&session_request(&token), &state),
+            !admin_authenticated(&session_request(&token), &state),
             "a ver:0 cookie authenticated against a corrupt version"
         );
 
-        // Not any other version either, and the raw check agrees with the gate.
+        // Not any other version either, and the gate agrees with the raw check — and both answer 500,
+        // not 401: "we cannot say which version is current" is a server fault, so the admin gate says
+        // so rather than pretending the caller simply is not logged in.
         for ver in [1, 7] {
             let token = sign_session(&state.secret, unix_now() + 60, ver);
+            let req = session_request(&token);
             assert!(
-                !session_ok(&session_request(&token), &state),
+                !admin_authenticated(&req, &state),
                 "a ver:{ver} cookie authenticated against a corrupt version"
             );
+            assert!(!session_cookie_valid(&req, &state));
+            let error = require_admin(&req, &state).expect_err("a corrupt version must refuse");
+            assert_eq!(
+                error.status_code(),
+                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
+            );
+            // A read on a *public* instance still succeeds: `publicAccess` needs no session at all,
+            // so a broken counter cannot take a public site's reads down with it.
+            assert!(!require_read(&req, &state).unwrap());
         }
     }
 
@@ -2123,7 +2264,6 @@ mod tests {
         let state = state_in(dir.path());
         assert_eq!(session_version(&state).unwrap(), 0);
 
-        state.settings.write().await.site_password = "pw".to_string();
         // The request only supplies the cookie flags for minting; its own cookie is irrelevant.
         let req = actix_web::test::TestRequest::post()
             .uri("/api/login")
@@ -2132,7 +2272,51 @@ mod tests {
             session_cookie(&state, &req).expect("a virgin instance mints a session cookie");
         let req = session_request(cookie.value());
         assert!(session_cookie_valid(&req, &state));
-        assert!(session_ok(&req, &state));
+        assert_eq!(admin_session_version(&req, &state).unwrap(), 0);
+        assert!(admin_authenticated(&req, &state));
+        assert_eq!(require_admin(&req, &state).unwrap(), 0);
+    }
+
+    /// `require_read` fails closed while a settings write is in flight: a half-applied write must not
+    /// be read as "public", and the very next request after the publish sees the committed value.
+    #[actix_web::test]
+    async fn public_access_fails_closed_during_a_settings_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path());
+        state.settings.write().await.public_access = true;
+        let req = session_request("no-such-cookie");
+        assert!(!require_read(&req, &state).unwrap());
+
+        let guard = state.settings.write().await;
+        assert!(
+            !public_access(&state),
+            "a held write lock must not read as an open site"
+        );
+        // And the gate agrees: closed, and the caller is not the admin, so it refuses.
+        assert_eq!(
+            require_read(&req, &state).unwrap_err().status_code(),
+            actix_web::http::StatusCode::UNAUTHORIZED
+        );
+        drop(guard);
+        assert!(!require_read(&req, &state).unwrap());
+    }
+
+    /// A private instance refuses an anonymous read; an admin session opens it. The switch is only
+    /// consulted when the session is absent, so a public instance's admin still counts as the admin.
+    #[actix_web::test]
+    async fn require_read_reports_whether_the_caller_is_the_admin() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path());
+        let anonymous = session_request("no-such-cookie");
+        let admin = session_request(&sign_session(&state.secret, unix_now() + 60, 0));
+
+        state.settings.write().await.public_access = false;
+        assert!(require_read(&anonymous, &state).is_err());
+        assert!(require_read(&admin, &state).unwrap());
+
+        state.settings.write().await.public_access = true;
+        assert!(!require_read(&anonymous, &state).unwrap());
+        assert!(require_read(&admin, &state).unwrap());
     }
 
     #[test]

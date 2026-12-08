@@ -13,7 +13,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const TENANT: &str = "contoso-tenant";
 const TOKEN_PATH: &str = "/contoso-tenant/oauth2/v2.0/token";
 const DOWNLOAD_SELECT: &str = "@microsoft.graph.downloadUrl,size";
-const SITE_PASSWORD: &str = "site-pw";
 /// Where the presigned download URL points, inside the mock server.
 const CDN: &str = "/cdn/file";
 const FULL_BODY: &[u8] = b"0123456789";
@@ -55,8 +54,8 @@ impl Fixture {
         }
     }
 
-    /// Seeds an authorized OneDrive (refresh token + credentials) and an optional site password.
-    async fn authorized(&self, site_password: &str, stream_mode: StreamMode) {
+    /// Seeds an authorized OneDrive (refresh token + credentials) and the public-access switch.
+    async fn authorized(&self, public_access: bool, stream_mode: StreamMode) {
         self.state
             .store
             .set_str("meta:refresh_token", "rt1")
@@ -65,7 +64,7 @@ impl Fixture {
             tenant: TENANT.to_string(),
             client_id: "client-id".to_string(),
             client_secret: "client-secret".to_string(),
-            site_password: site_password.to_string(),
+            public_access,
             stream_mode,
             ..Settings::default()
         };
@@ -315,7 +314,7 @@ fn partial(content_range: &str, body: &[u8]) -> ResponseTemplate {
 #[actix_web::test]
 async fn redirect_mode_answers_with_the_presigned_url_and_never_proxies() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Redirect).await;
+    f.authorized(true, StreamMode::Redirect).await;
     f.mount_download_url("/movie.mp4", 1).await;
     f.forbid_cdn().await;
 
@@ -332,7 +331,7 @@ async fn redirect_mode_answers_with_the_presigned_url_and_never_proxies() {
 #[actix_web::test]
 async fn proxy_mode_forwards_the_range_header_and_relays_206() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_download_url("/movie.mp4", 1).await;
     f.mount_cdn_range("bytes=0-1", partial("bytes 0-1/10", b"01"))
         .await;
@@ -357,7 +356,7 @@ async fn proxy_mode_forwards_the_range_header_and_relays_206() {
 #[actix_web::test]
 async fn proxy_mode_without_a_range_returns_the_full_body() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_download_url("/movie.mp4", 1).await;
     f.mount_cdn(
         ResponseTemplate::new(200)
@@ -382,7 +381,7 @@ async fn proxy_mode_without_a_range_returns_the_full_body() {
 #[actix_web::test]
 async fn proxied_responses_forbid_content_sniffing() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_download_url("/clip.mp4", 1).await;
     f.mount_cdn(
         ResponseTemplate::new(200)
@@ -401,7 +400,7 @@ async fn proxied_responses_forbid_content_sniffing() {
 #[actix_web::test]
 async fn a_non_http_presigned_url_is_refused_not_redirected_to() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Redirect).await;
+    f.authorized(true, StreamMode::Redirect).await;
     Mock::given(method("GET"))
         .and(request_path(item("/evil.mp4")))
         .and(query_param("$select", DOWNLOAD_SELECT))
@@ -424,7 +423,7 @@ async fn a_non_http_presigned_url_is_refused_not_redirected_to() {
 #[actix_web::test]
 async fn open_ended_and_suffix_ranges_are_forwarded_verbatim() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_download_url("/movie.mp4", 1).await;
     f.mount_cdn_range("bytes=0-", partial("bytes 0-9/10", FULL_BODY))
         .await;
@@ -462,7 +461,7 @@ async fn open_ended_and_suffix_ranges_are_forwarded_verbatim() {
 #[actix_web::test]
 async fn an_unsatisfiable_range_is_passed_through_as_416() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_download_url("/movie.mp4", 1).await;
     f.mount_cdn_range(
         "bytes=99-",
@@ -487,7 +486,7 @@ async fn an_unsatisfiable_range_is_passed_through_as_416() {
 async fn download_always_proxies_with_an_attachment_disposition() {
     let f = Fixture::new().await;
     // Redirect mode must not leak into downloads: the browser would save the presigned name.
-    f.authorized("", StreamMode::Redirect).await;
+    f.authorized(true, StreamMode::Redirect).await;
     f.mount_download_url("/a/\"\r\nb.mp4", 1).await;
     f.mount_cdn(
         ResponseTemplate::new(200)
@@ -515,7 +514,7 @@ async fn download_always_proxies_with_an_attachment_disposition() {
 #[actix_web::test]
 async fn download_percent_encodes_a_non_ascii_filename() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_download_url("/视频/电影 1.mp4", 1).await;
     f.mount_cdn(
         ResponseTemplate::new(200)
@@ -539,7 +538,7 @@ async fn download_percent_encodes_a_non_ascii_filename() {
 #[actix_web::test]
 async fn preview_forces_the_pdf_content_type_and_an_inline_disposition() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Redirect).await;
+    f.authorized(true, StreamMode::Redirect).await;
     f.mount_download_url("/docs/report.pdf", 1).await;
     // Upstream declares something else; the extension wins, because Microsoft's headers are not
     // trusted for inline rendering.
@@ -567,7 +566,7 @@ async fn preview_downgrades_every_scriptable_type_to_plain_text() {
     // One fixture per type keeps the CDN mock unambiguous: wiremock serves the first matching mock.
     for name in ["x.html", "x.xhtml", "x.svg", "x.xml"] {
         let f = Fixture::new().await;
-        f.authorized("", StreamMode::Proxy).await;
+        f.authorized(true, StreamMode::Proxy).await;
         f.mount_download_url(&format!("/docs/{name}"), 1).await;
         // Upstream claims to be a real document; the extension decides, and the answer is "text".
         f.mount_cdn(
@@ -595,7 +594,7 @@ async fn preview_downgrades_every_scriptable_type_to_plain_text() {
 #[actix_web::test]
 async fn preview_keeps_the_pdf_type_and_does_not_sandbox_away_the_viewer() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_download_url("/docs/report.pdf", 1).await;
     f.mount_cdn(
         ResponseTemplate::new(200).set_body_bytes(b"%PDF-1.4".to_vec()),
@@ -620,7 +619,7 @@ async fn download_of_a_scriptable_file_is_untouched_by_the_preview_downgrade() {
     // An attachment is never rendered, so neither the downgrade nor the preview CSP may leak in.
     for name in ["x.html", "x.xhtml", "x.svg", "x.xml"] {
         let f = Fixture::new().await;
-        f.authorized("", StreamMode::Proxy).await;
+        f.authorized(true, StreamMode::Proxy).await;
         f.mount_download_url(&format!("/docs/{name}"), 1).await;
         f.mount_cdn(
             ResponseTemplate::new(200)
@@ -653,7 +652,7 @@ async fn proxy_mode_streaming_a_scriptable_file_is_downgraded_to_plain_text() {
     // Playback is inline too, so `/api/stream` needs the same neutralisation `/api/preview` has:
     // otherwise a `.html` file in the drive renders as attacker markup at the app origin.
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_download_url("/docs/x.html", 1).await;
     f.mount_cdn(
         ResponseTemplate::new(200)
@@ -678,7 +677,7 @@ async fn an_upstream_scriptable_type_is_downgraded_even_for_a_harmless_extension
     // The extension says "not a document"; the CDN says `text/html`. Either one being scriptable is
     // enough, so a mislabelled or extensionless file cannot be rendered as markup.
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_download_url("/docs/no-extension", 1).await;
     f.mount_cdn(
         ResponseTemplate::new(200)
@@ -699,7 +698,7 @@ async fn an_upstream_scriptable_type_is_downgraded_even_for_a_harmless_extension
 async fn proxy_mode_streaming_a_video_keeps_its_type_and_carries_no_csp() {
     // A player needs the real type and must not inherit a policy meant for documents.
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_download_url("/clip.mp4", 1).await;
     f.mount_cdn(
         ResponseTemplate::new(200)
@@ -723,7 +722,7 @@ async fn proxy_mode_streaming_a_video_keeps_its_type_and_carries_no_csp() {
 #[actix_web::test]
 async fn a_download_keeps_the_filename_case_that_the_path_normalization_loses() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     // The Graph call uses the lowercased path; only the saved name keeps the original case.
     f.mount_download_url("/videos/myvideo.mp4", 1).await;
     f.mount_cdn(
@@ -748,7 +747,7 @@ async fn a_download_keeps_the_filename_case_that_the_path_normalization_loses() 
 #[actix_web::test]
 async fn a_download_filename_with_quotes_cr_and_lf_still_yields_a_clean_header() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     // The Graph path is normalized (lowercased); the saved name keeps the raw segment's `B`.
     f.mount_download_url("/a/\"\r\nb.mp4", 1).await;
     f.mount_cdn(
@@ -772,7 +771,7 @@ async fn a_download_filename_with_quotes_cr_and_lf_still_yields_a_clean_header()
 #[actix_web::test]
 async fn raw_returns_utf8_text() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_content("/notes.txt", b"hello".to_vec(), 1).await;
 
     let res = f.get("/api/raw?path=/notes.txt").await;
@@ -785,7 +784,7 @@ async fn raw_returns_utf8_text() {
 #[actix_web::test]
 async fn raw_declares_binary_bytes_as_binary_and_refuses_sniffing() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     // A PNG header: not text, however it got routed here (the frontend sends unknown types to the
     // text viewer by default, so this is reachable by clicking a file the drive did not classify).
     f.mount_content(
@@ -812,7 +811,7 @@ async fn raw_declares_binary_bytes_as_binary_and_refuses_sniffing() {
 #[actix_web::test]
 async fn raw_over_one_mebibyte_is_413_too_large() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_content("/big.txt", vec![b'x'; 1024 * 1024 + 1], 1)
         .await;
 
@@ -825,7 +824,7 @@ async fn raw_over_one_mebibyte_is_413_too_large() {
 #[actix_web::test]
 async fn thumb_redirects_to_the_presigned_url_and_caches_it() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_thumbnails(
         "/photos/a.png",
         ResponseTemplate::new(200).set_body_json(json!({
@@ -854,7 +853,7 @@ async fn thumb_redirects_to_the_presigned_url_and_caches_it() {
 #[actix_web::test]
 async fn thumb_without_an_upstream_thumbnail_is_404() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_thumbnails(
         "/doc.txt",
         ResponseTemplate::new(404).set_body_json(json!({"error": {"code": "itemNotFound"}})),
@@ -871,7 +870,7 @@ async fn thumb_without_an_upstream_thumbnail_is_404() {
 #[actix_web::test]
 async fn a_locked_path_is_403_locked_and_never_reaches_graph_content() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_locked("/secret").await;
     f.forbid_download_url("/secret/file.mp4").await;
     f.forbid_content("/secret/file.mp4").await;
@@ -894,7 +893,7 @@ async fn a_locked_path_is_403_locked_and_never_reaches_graph_content() {
 #[actix_web::test]
 async fn an_unlocked_cookie_opens_the_locked_subtree() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Redirect).await;
+    f.authorized(true, StreamMode::Redirect).await;
     f.mount_locked("/secret").await;
     f.mount_download_url("/secret/file.mp4", 1).await;
     f.forbid_cdn().await;
@@ -916,10 +915,12 @@ async fn an_unlocked_cookie_opens_the_locked_subtree() {
     assert_eq!(res.header("location"), f.cdn_url());
 }
 
+/// The read gate is `publicAccess || adminAuthenticated`, and it covers all four content endpoints
+/// (they share `file_path`), not only the one that streams bytes.
 #[actix_web::test]
-async fn streaming_requires_a_session_once_a_site_password_is_set() {
+async fn streaming_follows_the_public_access_switch() {
     let f = Fixture::new().await;
-    f.authorized(SITE_PASSWORD, StreamMode::Redirect).await;
+    f.authorized(false, StreamMode::Redirect).await;
     f.mount_download_url("/movie.mp4", 1).await;
     f.forbid_cdn().await;
 
@@ -943,12 +944,17 @@ async fn streaming_requires_a_session_once_a_site_password_is_set() {
         .get_with_session("/api/stream?path=/movie.mp4", &session)
         .await;
     assert_eq!(authenticated.status, StatusCode::FOUND);
+
+    // Opened, the same anonymous request is served — the gate, not the mock, was what refused it.
+    f.state.settings.write().await.public_access = true;
+    let anonymous = f.get("/api/stream?path=/movie.mp4").await;
+    assert_eq!(anonymous.status, StatusCode::FOUND, "{}", anonymous.status);
 }
 
 #[actix_web::test]
 async fn a_dot_segment_in_the_path_is_rejected() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.forbid_download_url("/a/b.mp4").await;
 
     let res = f.get("/api/stream?path=/a/%2e%2e/b.mp4").await;
@@ -960,7 +966,7 @@ async fn a_dot_segment_in_the_path_is_rejected() {
 #[actix_web::test]
 async fn a_missing_download_url_is_a_404_not_found() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     Mock::given(method("GET"))
         .and(request_path(item("/gone.mp4")))
         .and(query_param("$select", DOWNLOAD_SELECT))
@@ -980,7 +986,7 @@ async fn a_missing_download_url_is_a_404_not_found() {
 #[actix_web::test]
 async fn the_lock_walk_probes_the_file_itself_and_never_fails_open() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     // The self-inclusive walk probes the file path too; a 404 there means "no lock", anything else
     // means we do not know — and "do not know" must not be read as unlocked.
     f.mount_probe_failure("/movie.mp4").await;
@@ -996,7 +1002,7 @@ async fn the_lock_walk_probes_the_file_itself_and_never_fails_open() {
 #[actix_web::test]
 async fn the_presigned_request_carries_only_the_range_header() {
     let f = Fixture::new().await;
-    f.authorized("", StreamMode::Proxy).await;
+    f.authorized(true, StreamMode::Proxy).await;
     f.mount_download_url("/movie.mp4", 1).await;
     f.mount_cdn_range("bytes=0-1", partial("bytes 0-1/10", b"01"))
         .await;

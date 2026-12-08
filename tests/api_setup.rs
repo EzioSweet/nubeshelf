@@ -1425,9 +1425,12 @@ async fn confirm_without_a_code_leaves_the_enrollment_open() {
 }
 
 // ============================================================================================
-// `/api/config` shape (unchanged in this task; Task 4 replaces it)
+// `/api/config` shape after the gate replacement
 // ============================================================================================
 
+/// The whole public landing contract: seven fields, no Azure prefill, and nothing that names a
+/// credential. The wizard still reads the form's *defaults* locally (Task 7), because the API no
+/// longer hands an anonymous caller the owner's configuration.
 #[actix_web::test]
 async fn config_defaults_on_a_fresh_install() {
     let f = Fixture::new().await;
@@ -1437,16 +1440,35 @@ async fn config_defaults_on_a_fresh_install() {
     let body = res.json();
     assert_eq!(body["siteTitle"], "我的网盘");
     assert_eq!(body["siteLogo"], "");
-    assert_eq!(body["siteAuthRequired"], false);
+    assert_eq!(body["publicAccess"], true, "a fresh install is public");
+    assert_eq!(body["adminConfigured"], false);
     assert_eq!(body["authorized"], false);
     assert_eq!(body["setupRequired"], true);
+    assert_eq!(body["migrationRequired"], false);
 
-    let prefill = &body["prefill"];
-    assert_eq!(prefill["tenant"], "organizations");
-    assert_eq!(prefill["clientId"], "");
-    assert_eq!(prefill["redirectUri"], "");
-    assert_eq!(prefill["hasClientSecret"], false);
-    assert_eq!(prefill["streamMode"], "redirect");
+    let mut keys: Vec<&str> = body
+        .as_object()
+        .expect("config object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "adminConfigured",
+            "authorized",
+            "migrationRequired",
+            "publicAccess",
+            "setupRequired",
+            "siteLogo",
+            "siteTitle",
+        ]
+    );
+    assert!(
+        body.get("prefill").is_none(),
+        "an anonymous caller must not receive the Azure prefill"
+    );
 }
 
 /// A staged enrollment does not make the instance configured: `setupRequired` follows the committed
@@ -1461,8 +1483,9 @@ async fn config_still_reports_setup_required_while_an_enrollment_is_pending() {
         .await
         .json();
     assert_eq!(body["setupRequired"], true, "nothing is committed yet");
-    assert_eq!(body["prefill"]["clientId"], "");
+    assert_eq!(body["adminConfigured"], false, "no secret is committed");
     assert_eq!(body["authorized"], false);
+    assert_eq!(body["publicAccess"], true);
 }
 
 #[actix_web::test]
@@ -1500,7 +1523,6 @@ async fn config_separates_never_configured_from_configured_but_unauthorised() {
         .send(test::TestRequest::get().uri("/api/config"))
         .await
         .json();
-    assert_eq!(body["prefill"]["clientId"], "");
     assert_eq!(body["setupRequired"], true, "no clientId yet: the wizard");
     assert_eq!(body["authorized"], false);
 
@@ -1512,14 +1534,14 @@ async fn config_separates_never_configured_from_configured_but_unauthorised() {
         .send(test::TestRequest::get().uri("/api/config"))
         .await
         .json();
-    assert_eq!(body["prefill"]["clientId"], CLIENT_ID);
     assert_eq!(body["authorized"], false, "still no refresh token");
     assert_eq!(
         body["setupRequired"], false,
         "configured: /setup is closed, so the guard lands on /authorize"
     );
-    // Setup no longer sets a site password, so a committed enrollment leaves the site open.
-    assert_eq!(body["siteAuthRequired"], false);
+    // A committed enrollment leaves the site open and the admin enrolled.
+    assert_eq!(body["publicAccess"], true);
+    assert_eq!(body["adminConfigured"], true);
 
     // Authorising changes only `authorized`; the install stays configured.
     f.state
@@ -1545,43 +1567,50 @@ async fn config_reflects_the_committed_setup_values() {
         .json();
     assert_eq!(body["siteTitle"], "我的云盘");
     assert_eq!(body["siteLogo"], "/logo.png");
-    assert_eq!(
-        body["siteAuthRequired"], false,
-        "setup no longer owns a password"
-    );
+    assert_eq!(body["publicAccess"], true, "setup commits public access");
+    assert_eq!(body["adminConfigured"], true);
     assert_eq!(body["authorized"], false);
     assert_eq!(body["setupRequired"], false);
-
-    let prefill = &body["prefill"];
-    assert_eq!(prefill["tenant"], "consumers");
-    assert_eq!(prefill["clientId"], CLIENT_ID);
-    assert_eq!(prefill["redirectUri"], REDIRECT_URI);
-    assert_eq!(prefill["hasClientSecret"], true);
-    assert_eq!(prefill["streamMode"], "proxy");
+    assert_eq!(body["migrationRequired"], false);
 }
 
 /// A committed enrollment leaves the site public, so the drive stays readable without a session — the
-/// documented replacement for "no site password means open".
+/// documented replacement for "no site password means open" — while settings stay admin-only.
 #[actix_web::test]
-async fn a_committed_instance_is_public_and_readable_without_a_session() {
+async fn a_committed_instance_is_public_and_reads_open_but_settings_stay_private() {
     let f = Fixture::new().await;
-    assert!(f.enroll().await.status.is_success());
+    let confirmed = f.enroll().await;
+    assert!(confirmed.status.is_success(), "{}", confirmed.text());
+    let session = confirmed.cookie_value(SESSION_COOKIE);
 
-    // `/api/me` and `/api/config` keep their old shape in this task (Task 4 replaces both), so the
-    // only thing to pin here is that setup left no site password behind.
+    // `/api/me` names both halves of the read rule; an anonymous caller may read, not administer.
     let me = f.send(test::TestRequest::get().uri("/api/me")).await;
     assert_eq!(me.status, StatusCode::OK);
-    assert_eq!(me.json()["siteAuthRequired"], false);
+    assert_eq!(
+        me.json(),
+        json!({"adminAuthenticated": false, "canRead": true})
+    );
 
     let config = f.send(test::TestRequest::get().uri("/api/config")).await;
-    assert_eq!(config.json()["siteAuthRequired"], false);
+    assert_eq!(config.json()["publicAccess"], true);
 
     // Settings responses carry `no-store` too (spec §5.3): they name the tenant, client id and
-    // callback address, which no shared proxy should keep.
-    let settings = f.send(test::TestRequest::get().uri("/api/settings")).await;
+    // callback address, which no shared proxy should keep. And they are admin-only now.
+    let anonymous = f.send(test::TestRequest::get().uri("/api/settings")).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    let settings = f
+        .send(
+            test::TestRequest::get()
+                .uri("/api/settings")
+                .cookie(Cookie::new(SESSION_COOKIE, session)),
+        )
+        .await;
     assert_eq!(settings.status, StatusCode::OK);
     settings.no_store();
     assert_eq!(settings.json()["clientId"], CLIENT_ID);
+    assert_eq!(settings.json()["publicAccess"], true);
+    assert!(settings.json().get("siteAuthRequired").is_none());
 
     // `/api/list` reaches Graph, so only its gate is asserted: a public instance must not answer 401.
     let list = f

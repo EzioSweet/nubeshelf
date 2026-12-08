@@ -12,7 +12,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const TENANT: &str = "contoso-tenant";
 const TOKEN_PATH: &str = "/contoso-tenant/oauth2/v2.0/token";
 const LIST_SELECT: &str = "id,name,size,folder,file,image,video,audio,lastModifiedDateTime";
-const SITE_PASSWORD: &str = "site-pw";
 
 struct Fixture {
     state: Data<AppState>,
@@ -46,8 +45,8 @@ impl Fixture {
         }
     }
 
-    /// Seeds an authorized OneDrive (refresh token + credentials) and an optional site password.
-    async fn authorized(&self, site_password: &str) {
+    /// Seeds an authorized OneDrive (refresh token + credentials) and the public-access switch.
+    async fn authorized(&self, public_access: bool) {
         self.state
             .store
             .set_str("meta:refresh_token", "rt1")
@@ -56,7 +55,7 @@ impl Fixture {
             tenant: TENANT.to_string(),
             client_id: "client-id".to_string(),
             client_secret: "client-secret".to_string(),
-            site_password: site_password.to_string(),
+            public_access,
             ..Settings::default()
         };
         *self.state.settings.write().await = settings.clone();
@@ -251,7 +250,7 @@ fn file(id: &str, name: &str) -> Value {
 #[actix_web::test]
 async fn a_wrong_password_is_403_and_sets_no_unlock_cookie() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/a", "pw").await;
 
     let res = f.unlock("/a", "wrong").await;
@@ -265,7 +264,7 @@ async fn a_wrong_password_is_403_and_sets_no_unlock_cookie() {
 #[actix_web::test]
 async fn a_correct_password_unlocks_the_directory_for_the_next_listing() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/a", "pw").await;
     f.mount_children("/a", json!({"value": [file("1", "a.txt")]}), 1)
         .await;
@@ -295,7 +294,7 @@ async fn a_correct_password_unlocks_the_directory_for_the_next_listing() {
 #[actix_web::test]
 async fn unlocking_a_child_does_not_unlock_its_parent() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/a/b", "pw").await;
     // `/a` is locked by its own `.password`, which the `/a/b` unlock says nothing about.
     f.mount_probe(
@@ -319,7 +318,7 @@ async fn unlocking_a_child_does_not_unlock_its_parent() {
 async fn a_password_file_with_trailing_line_endings_still_matches() {
     for content in ["pw\n", "pw\r\n"] {
         let f = Fixture::new().await;
-        f.authorized("").await;
+        f.authorized(true).await;
         f.mount_locked("/a", content).await;
 
         let res = f.unlock("/a", "pw").await;
@@ -332,7 +331,7 @@ async fn a_password_file_with_trailing_line_endings_still_matches() {
 #[actix_web::test]
 async fn a_non_utf8_password_file_is_an_upstream_error() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_probe(
         "/a",
         ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})),
@@ -362,7 +361,7 @@ async fn a_non_utf8_password_file_is_an_upstream_error() {
 async fn an_empty_password_file_is_never_satisfiable() {
     for content in [Vec::new(), b"\n\n".to_vec(), b"\r\n".to_vec()] {
         let f = Fixture::new().await;
-        f.authorized("").await;
+        f.authorized(true).await;
         f.mount_content(
             "/a",
             ResponseTemplate::new(200).set_body_bytes(content.clone()),
@@ -388,7 +387,7 @@ async fn an_empty_password_file_is_never_satisfiable() {
 #[actix_web::test]
 async fn an_oversized_password_file_says_so_in_chinese() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_probe(
         "/a",
         ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})),
@@ -420,7 +419,7 @@ async fn an_oversized_password_file_says_so_in_chinese() {
 #[actix_web::test]
 async fn a_missing_password_file_after_a_locked_probe_is_404() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     // The probe says the directory is locked, but the file is gone by the time it is fetched.
     f.mount_content(
         "/a",
@@ -444,7 +443,7 @@ async fn a_missing_password_file_after_a_locked_probe_is_404() {
 #[actix_web::test]
 async fn trailing_spaces_in_the_password_file_are_significant() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/a", "pw ").await;
 
     let trimmed = f.unlock("/a", "pw").await;
@@ -459,7 +458,7 @@ async fn trailing_spaces_in_the_password_file_are_significant() {
 #[actix_web::test]
 async fn a_deep_path_unlocks_its_nearest_locked_ancestor() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/a", "pw").await;
     f.mount_probe(
         "/a/b",
@@ -488,7 +487,7 @@ async fn a_deep_path_unlocks_its_nearest_locked_ancestor() {
 #[actix_web::test]
 async fn unlocking_a_path_without_a_lock_is_404() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_unlocked_probe("/").await;
     f.mount_unlocked_probe("/a").await;
     f.mount_unlocked_probe("/a/b").await;
@@ -504,7 +503,7 @@ async fn unlocking_a_path_without_a_lock_is_404() {
 #[actix_web::test]
 async fn sequential_unlocks_keep_every_directory_in_the_cookie() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/a", "pw-a").await;
     f.mount_locked("/b", "pw-b").await;
 
@@ -542,7 +541,7 @@ async fn sequential_unlocks_keep_every_directory_in_the_cookie() {
 #[actix_web::test]
 async fn an_unlock_beyond_the_cap_drops_the_oldest_entries() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/new", "pw").await;
 
     // A cookie already at the cap: the newest unlock must not push it past the limit, and the entry
@@ -589,7 +588,7 @@ async fn an_unlock_beyond_the_cap_drops_the_oldest_entries() {
 #[actix_web::test]
 async fn unlocking_a_corrupt_cookie_path_list_still_succeeds() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/a", "pw").await;
 
     let res = f.unlock_with_cookie("/a", "pw", "garbage").await;
@@ -604,22 +603,44 @@ async fn unlocking_a_corrupt_cookie_path_list_still_succeeds() {
     assert_eq!(payload.paths, vec!["/a".to_string()]);
 }
 
+/// Unlocking is a *read* (`require_read`): the lock probe and the `.password` compare must be
+/// reachable to whoever may read, and refused to whoever may not. Public access never bypasses a
+/// lock — it only decides who is allowed to answer one.
 #[actix_web::test]
-async fn unlocking_requires_a_session_once_a_site_password_is_set() {
+async fn unlocking_follows_the_public_access_switch() {
     let f = Fixture::new().await;
-    f.authorized(SITE_PASSWORD).await;
+    f.authorized(false).await;
+    f.mount_locked("/a", "pw").await;
 
     let res = f.unlock("/a", "pw").await;
 
     assert_eq!(res.status, StatusCode::UNAUTHORIZED);
     assert_eq!(res.error_code(), "unauthorized");
     assert!(res.unlock_cookie().is_none());
+
+    // Opened, the same anonymous call succeeds and mints the cookie.
+    f.state.settings.write().await.public_access = true;
+    let res = f.unlock("/a", "pw").await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.json());
+    let payload = one_go::web::cookies::verify_unlock(
+        &f.state.secret,
+        &res.unlock_token(),
+        one_go::web::api::unix_now(),
+    )
+    .expect("valid unlock cookie");
+    assert_eq!(payload.paths, vec!["/a".to_string()]);
+
+    // A wrong password is still a wrong password: opening reads does not disable the lock.
+    let wrong = f.unlock("/a", "nope").await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN);
+    assert_eq!(wrong.error_code(), "unauthorized");
+    assert!(wrong.unlock_cookie().is_none());
 }
 
 #[actix_web::test]
 async fn an_invalid_path_is_400() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
 
     let res = f.unlock("/a/../b", "pw").await;
 
@@ -631,7 +652,7 @@ async fn an_invalid_path_is_400() {
 #[actix_web::test]
 async fn the_root_password_file_unlocks_the_root() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/", "pw").await;
     f.mount_children("/", json!({"value": [file("1", "a.txt")]}), 1)
         .await;

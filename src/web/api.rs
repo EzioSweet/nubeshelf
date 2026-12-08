@@ -193,28 +193,33 @@ fn cookie_builder(
         .finish()
 }
 
-fn session_cookie(state: &AppState, req: &HttpRequest) -> Cookie<'static> {
-    cookie_builder(
+fn session_cookie(state: &AppState, req: &HttpRequest) -> Result<Cookie<'static>, ApiError> {
+    Ok(cookie_builder(
         SESSION_COOKIE,
         sign_session(
             &state.secret,
             unix_now().saturating_add(COOKIE_TTL_SECS),
-            session_version(state),
+            session_version(state)?,
         ),
         req,
         COOKIE_TTL_SECS,
-    )
+    ))
 }
 
 /// The admin session version every session cookie is minted with and checked against.
 ///
 /// One reader for both halves on purpose: if signing and verifying disagreed about the current
-/// version, every cookie would be rejected. `0` is what an instance that has never enrolled reports,
-/// and a value that fails to parse degrades to the same `0` rather than locking everyone out —
-/// nothing writes this key until Task 3, so today it is always `0`. Task 4 replaces the fallback
-/// with a fallible gate once the key has a writer.
-fn session_version(state: &AppState) -> u64 {
-    state.store.session_version().unwrap_or(0)
+/// version, every cookie would be rejected. `Ok(0)` is the legitimate "no version yet" case — a key
+/// that has never been written — so a virgin instance still signs and accepts version-`0` sessions.
+///
+/// A key that exists but does not parse is an error, and both directions fail closed on it. Minting
+/// would hand out a version-`0` cookie, and verifying would compare every cookie against `0`, so a
+/// single corrupt byte would let any unexpired pre-bump cookie back in and defeat revocation.
+fn session_version(state: &AppState) -> Result<u64, ApiError> {
+    state
+        .store
+        .session_version()
+        .map_err(|error| ApiError::internal(format!("读取会话版本失败：{error}")))
 }
 
 fn cleared_session_cookie(req: &HttpRequest) -> Cookie<'static> {
@@ -237,8 +242,14 @@ fn unlock_cookie(state: &AppState, req: &HttpRequest, paths: &[String]) -> Cooki
 
 /// A valid, unexpired `session` cookie signed with the current session secret and carrying the
 /// current session version.
+///
+/// Fails closed when the stored version cannot be read: if we cannot say which version is current,
+/// no cookie can match it, so every session is refused rather than silently compared against `0`.
 fn session_cookie_valid(req: &HttpRequest, state: &AppState) -> bool {
-    let ver = session_version(state);
+    let ver = match session_version(state) {
+        Ok(ver) => ver,
+        Err(_) => return false,
+    };
     req.cookie(SESSION_COOKIE)
         .and_then(|cookie| {
             verify_session(&state.secret, cookie.value(), unix_now(), ver).map(|_| ())
@@ -455,6 +466,13 @@ pub async fn setup(
         client_secret: keep_if_empty(current.client_secret.clone(), body.client_secret),
         redirect_uri: body.redirect_uri,
     };
+    // The session cookie is minted *before* the write: a corrupt session version must fail the
+    // request outright, and it must not leave the settings applied with a 500 on top.
+    let session = if settings.site_password.is_empty() {
+        None
+    } else {
+        Some(session_cookie(&state, &req)?)
+    };
     settings
         .save(&state.store)
         .map_err(|error| ApiError::internal(format!("保存设置失败：{error}")))?;
@@ -462,8 +480,8 @@ pub async fn setup(
     state.tokens.update_settings(&settings);
 
     let mut response = HttpResponse::Ok();
-    if !settings.site_password.is_empty() {
-        response.cookie(session_cookie(&state, &req));
+    if let Some(cookie) = session {
+        response.cookie(cookie);
     }
     Ok(response.json(json!({ "ok": true })))
 }
@@ -488,7 +506,7 @@ pub async fn login(
         return Err(ApiError::unauthorized("口令错误"));
     }
     Ok(HttpResponse::Ok()
-        .cookie(session_cookie(&state, &req))
+        .cookie(session_cookie(&state, &req)?)
         .json(json!({ "ok": true })))
 }
 
@@ -1674,9 +1692,106 @@ pub async fn add_recent(
 
 #[cfg(test)]
 mod tests {
-    use super::{constant_time_eq, validate_redirect_uri};
+    use super::*;
+    use crate::graph::OAuthEndpoints;
 
     const SECRET: &[u8] = b"session-secret";
+
+    /// A live app state over an empty data dir, so the store-backed session helpers can be driven
+    /// without a mock Graph server (nothing here touches the network).
+    fn state_in(dir: &std::path::Path) -> web::Data<AppState> {
+        web::Data::new(
+            crate::build_app_state_with(
+                dir,
+                OAuthEndpoints {
+                    base: "http://127.0.0.1:1".to_string(),
+                },
+                "http://127.0.0.1:1/v1.0".to_string(),
+                100,
+            )
+            .expect("build app state"),
+        )
+    }
+
+    fn session_request(token: &str) -> HttpRequest {
+        actix_web::test::TestRequest::get()
+            .uri("/api/settings")
+            .cookie(actix_web::cookie::Cookie::new(SESSION_COOKIE, token))
+            .to_http_request()
+    }
+
+    /// A corrupt `meta:admin_session_version` must reject every cookie on a password-protected
+    /// instance, including an unexpired `ver: 0` one: no version can match a value we cannot read.
+    #[actix_web::test]
+    async fn a_corrupt_session_version_rejects_a_version_zero_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path());
+        state.settings.write().await.site_password = "pw".to_string();
+        state
+            .store
+            .set_str("meta:admin_session_version", "not-a-number")
+            .expect("corrupt the version");
+
+        let token = sign_session(&state.secret, unix_now() + 60, 0);
+        assert!(
+            !session_ok(&session_request(&token), &state),
+            "a ver:0 cookie authenticated against a corrupt version"
+        );
+
+        // Not any other version either, and the raw check agrees with the gate.
+        for ver in [1, 7] {
+            let token = sign_session(&state.secret, unix_now() + 60, ver);
+            assert!(
+                !session_ok(&session_request(&token), &state),
+                "a ver:{ver} cookie authenticated against a corrupt version"
+            );
+        }
+    }
+
+    /// Issuance fails closed too: a corrupt counter must not mint a fresh version-`0` cookie, which
+    /// is a cookie that would authenticate the moment the key is repaired to `0`.
+    #[actix_web::test]
+    async fn a_corrupt_session_version_refuses_to_mint_a_session_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path());
+        let req = actix_web::test::TestRequest::post()
+            .uri("/api/login")
+            .to_http_request();
+
+        state
+            .store
+            .set_str("meta:admin_session_version", "-1")
+            .expect("corrupt the version");
+        let error = session_cookie(&state, &req).expect_err("a corrupt version must not mint");
+        assert_eq!(
+            error.status_code(),
+            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            error.error_response().status(),
+            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    /// The absent-key case stays legitimate: `Ok(0)` means "no version yet", so a virgin instance
+    /// still mints and accepts version-`0` sessions.
+    #[actix_web::test]
+    async fn an_absent_session_version_is_zero_and_still_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path());
+        assert_eq!(session_version(&state).unwrap(), 0);
+
+        state.settings.write().await.site_password = "pw".to_string();
+        // The request only supplies the cookie flags for minting; its own cookie is irrelevant.
+        let req = actix_web::test::TestRequest::post()
+            .uri("/api/login")
+            .to_http_request();
+        let cookie =
+            session_cookie(&state, &req).expect("a virgin instance mints a session cookie");
+        let req = session_request(cookie.value());
+        assert!(session_cookie_valid(&req, &state));
+        assert!(session_ok(&req, &state));
+    }
 
     #[test]
     fn redirect_uri_validation_accepts_only_absolute_https_urls() {

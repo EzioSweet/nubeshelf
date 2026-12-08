@@ -1055,3 +1055,36 @@ async fn settings_put_succeeds_with_a_session_on_a_password_protected_instance()
     assert_eq!(res.status, StatusCode::OK);
     assert_eq!(f.stored_settings().site_title, "已登录");
 }
+
+/// A corrupt `meta:admin_session_version` fails closed in both directions over HTTP.
+///
+/// Defaulting the unreadable version to `0` would let any unexpired `ver: 0` cookie back in and mint
+/// new ones, which is exactly the revocation bypass the version field exists to prevent.
+#[actix_web::test]
+async fn a_corrupt_session_version_refuses_both_login_and_an_existing_session() {
+    let f = Fixture::new().await;
+    f.configured(SITE_PASSWORD, CONFIGURED_REDIRECT).await;
+
+    // A healthy instance: login mints a cookie, and that cookie opens a session-gated route.
+    let session = f.login(SITE_PASSWORD).await;
+    assert_eq!(session.status, StatusCode::OK);
+    let token = session.cookie_value(SESSION_COOKIE);
+    assert_eq!(f.get_settings(Some(&token)).await.status, StatusCode::OK);
+
+    f.state
+        .store
+        .set_str("meta:admin_session_version", "not-a-number")
+        .expect("corrupt the version");
+
+    // Verification: the very same, unexpired cookie is now refused.
+    let res = f.get_settings(Some(&token)).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(res.error_code(), "unauthorized");
+
+    // Issuance: the correct password no longer mints a cookie, and the failure is a server fault
+    // rather than a silently version-`0` session.
+    let res = f.login(SITE_PASSWORD).await;
+    assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(res.error_code(), "internal");
+    assert!(res.cookie(SESSION_COOKIE).is_none());
+}

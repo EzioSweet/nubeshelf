@@ -782,7 +782,10 @@ pub async fn setup_confirm(
             record_failure(&state, &scope, now);
             return Err(ApiError::otp_replayed("该动态码已使用，请稍后再试"));
         }
-        Err(admin::AdminError::InvalidCode) => {
+        // A valid enrollment cookie was presented, so any code here is a guess at its secret: both
+        // scopes, whether or not the guess was shaped like a code. Deliberately stricter than
+        // `login`, which has no cookie to gate on and must not let garbage fill the shared budget.
+        Err(admin::AdminError::MalformedCode) | Err(admin::AdminError::InvalidCode) => {
             record_failure(&state, &scope, now);
             return Err(ApiError::unauthorized("动态码错误"));
         }
@@ -895,14 +898,14 @@ pub struct LoginBody {
 ///
 /// 1. Ask the limiter *first*. A spent budget refuses without the code ever being read, or an
 ///    attacker whose attempts are already refused still gets each guess verified for free.
-/// 2. Count a failure only where a well-formed credential was actually checked. A missing or
-///    malformed code is rejected as `unauthorized` *without* consuming the instance-wide budget:
-///    otherwise a cookieless attacker could fill the 30/300 s global bucket with garbage and lock
-///    every admin out. The per-address budget is still charged, because address churn is exactly
-///    what it exists to bound.
-/// 3. On success, advance `meta:admin_last_totp_step` and clear only *this address's* failures. The
-///    global scope is fed here and never cleared: wiping it on one honest login would hand a
-///    distributed attacker a reset button.
+/// 2. Count a failure on **both** the caller's address and the instance-wide budget wherever a
+///    credential was actually checked: a replayed code and a well-formed wrong guess. Only a body that
+///    cannot be a code is charged to the address alone — it never reached the cryptography, and
+///    letting it feed the shared budget would give a cookieless caller a way to lock the owner out.
+///    The per-address budget is charged in every case, because address churn is what it bounds.
+/// 3. On success, advance `meta:admin_last_totp_step` durably and clear only *this address's*
+///    failures. The global scope is fed here and never cleared: wiping it on one honest login would
+///    hand a distributed attacker a reset button.
 #[post("/api/login")]
 pub async fn login(
     req: HttpRequest,
@@ -936,14 +939,22 @@ pub async fn login(
     let step = match admin::verify_code(&secret, &body.code, now, last_step) {
         Ok(step) => step,
         // Both refusals are a credential that was really checked, so they count — on the address and
-        // on the instance-wide budget.
+        // on the instance-wide budget. A brute-force guess is by definition six digits, so if a wrong
+        // guess were charged to the address alone the 30/300 s shared cap would never be fed by this
+        // endpoint at all, and a distributed attacker would get five guesses per address, unbounded.
         Err(admin::AdminError::ReplayedCode) => {
             record_failure(&state, &scope, now);
             return Err(ApiError::otp_replayed("该动态码已使用，请稍后再试"));
         }
         Err(admin::AdminError::InvalidCode) => {
-            // A malformed code is not a guess at a secret, so it is charged only to the caller's own
-            // address — see the handler docs.
+            record_failure(&state, &scope, now);
+            return Err(ApiError::unauthorized("动态码错误"));
+        }
+        // The one arm that never presents a code: a body that cannot be a code never reached the
+        // cryptography, so it is not a guess and must not be able to fill the shared budget with
+        // garbage. The caller's own address is still charged, because address churn is what that
+        // budget bounds.
+        Err(admin::AdminError::MalformedCode) => {
             state.auth_rate_limiter.record_failure(&scope, now);
             return Err(ApiError::unauthorized("动态码错误"));
         }
@@ -952,11 +963,18 @@ pub async fn login(
             return Err(ApiError::internal("管理员认证状态无效"))
         }
     };
-    // Persisted before the session is minted: a code that authenticated one request must never
-    // authenticate a second one, even if this process dies a moment later.
+    // Persisted *durably* before the session is minted: a code that authenticated one request must
+    // never authenticate a second one, even if this process dies a moment later. `set_str` is a bare
+    // insert that sled may still be holding in its buffer, so the flush is what makes the comment
+    // true — without it a crash inside the skew window lets the accepted step be replayed. Same
+    // reasoning, and the same two calls, as `setup_confirm`'s commit.
     state
         .store
         .set_str(ADMIN_LAST_TOTP_STEP_KEY, &step.to_string())
+        .map_err(internal_store("保存动态码状态失败"))?;
+    state
+        .store
+        .flush()
         .map_err(internal_store("保存动态码状态失败"))?;
 
     // Only the caller's own budget recovers. Clearing `GLOBAL_SCOPE` here would let one honest login

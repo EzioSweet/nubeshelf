@@ -893,48 +893,237 @@ async fn login_is_rate_limited_per_address() {
     );
 }
 
+/// A wrong but well-formed code is a genuine guess at the second factor, so it must feed the
+/// instance-wide budget (§5.6): six addresses spending their own five each is the whole 30/300 s cap,
+/// and an address that has never guessed must then be refused by that cap alone.
+///
+/// This is the endpoint half of the guarantee "反代后的共享 IP 由全局上限兜底": with the login charging
+/// only the caller's address, every attacker address gets five guesses per window and the shared
+/// ceiling is never touched, so this test cannot pass.
+#[actix_web::test]
+async fn a_wrong_login_code_charges_the_instance_wide_budget() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+
+    for attacker in 1..=6u8 {
+        for attempt in 0..5 {
+            let res = f.login(peer(10 + attacker), "000000").await;
+            assert_eq!(
+                res.status,
+                StatusCode::UNAUTHORIZED,
+                "address {attacker} attempt {attempt}: {}",
+                res.text()
+            );
+        }
+    }
+
+    // Six addresses × five failures is exactly `GLOBAL_LIMIT`, so an address with no record of its
+    // own is now refused by the instance-wide bucket — 429, not the 401 an unspent address gets.
+    let fresh = f.login(peer(20), "000000").await;
+    assert_eq!(
+        fresh.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a distributed attacker is only bounded per address: {}",
+        fresh.text()
+    );
+    assert_eq!(fresh.error_code(), "rate_limited");
+
+    // And no code is read while the shared budget is spent, for the owner either.
+    let correct = f.login(peer(21), &code_now(ADMIN_SECRET)).await;
+    assert_eq!(correct.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(correct.cookie(SESSION_COOKIE).is_none());
+}
+
+/// The counterpart of the test above: a body that cannot be a code never reached the cryptography,
+/// so it is charged only to the caller's own address. Otherwise a cookieless caller could fill the
+/// instance-wide bucket with garbage and lock the owner out of their own instance.
+#[actix_web::test]
+async fn a_malformed_login_code_never_charges_the_instance_wide_budget() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+
+    for attacker in 1..=6u8 {
+        for attempt in 0..5 {
+            let res = f.login(peer(30 + attacker), "12345").await;
+            assert_eq!(
+                res.status,
+                StatusCode::UNAUTHORIZED,
+                "address {attacker} attempt {attempt}: {}",
+                res.text()
+            );
+        }
+    }
+
+    // Thirty malformed bodies later, an address with no record of its own is still judged on that
+    // (empty) record: it may try, so this is a 401 and not the global cap's 429.
+    let fresh = f.login(peer(40), "000000").await;
+    assert_eq!(
+        fresh.status,
+        StatusCode::UNAUTHORIZED,
+        "a malformed body filled the instance-wide budget: {}",
+        fresh.text()
+    );
+}
+
 /// One honest login must not wipe the instance-wide failure budget that exists to bound a distributed
 /// attacker — only the address it came from recovers.
+///
+/// Falsifiable against both mistakes this file names: a login that never feeds the shared budget (the
+/// bug this fix round closes) leaves it empty, so the closing attempt is a 401; a login that clears
+/// `GLOBAL_SCOPE` on success (the shape `setup_confirm` legitimately has) leaves it short, so the
+/// closing attempt is a 401 too. Only "feeds it, then does not clear it" reaches the 429.
 #[actix_web::test]
 async fn a_successful_login_clears_only_its_own_address() {
     let f = Fixture::new().await;
     f.configured(false).await;
 
-    // One address spends its whole budget, which also feeds the instance-wide one.
-    for _ in 0..5 {
+    // Five addresses spend their whole per-address budget: 25 of the 30 instance-wide slots.
+    for attacker in 1..=5u8 {
+        for _ in 0..5 {
+            assert_eq!(
+                f.login(peer(50 + attacker), "000000").await.status,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+    }
+    // The owner has three failures of their own — under their cap, so a correct code is still read.
+    for _ in 0..3 {
         assert_eq!(
-            f.login(peer(5), "000000").await.status,
+            f.login(peer(56), "000000").await.status,
             StatusCode::UNAUTHORIZED
         );
     }
-    // A second attacker address gets four of its own, its fifth is the last one it may spend.
-    for _ in 0..5 {
-        assert_eq!(
-            f.login(peer(6), "000000").await.status,
-            StatusCode::UNAUTHORIZED
-        );
-    }
-    // ...and it is now blocked.
-    assert_eq!(
-        f.login(peer(6), "000000").await.status,
-        StatusCode::TOO_MANY_REQUESTS
-    );
-
-    // ...while the owner logs in honestly from their own address.
-    let ok = f.login(peer(7), &code_now(ADMIN_SECRET)).await;
+    // 28 slots are spent, so the honest login from the owner's address is allowed...
+    let ok = f.login(peer(56), &code_now(ADMIN_SECRET)).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
 
-    // The attacker's budget was not cleared by someone else's success.
+    // ...and two failures from two fresh addresses put the shared budget exactly at its limit.
+    for attacker in 57..=58u8 {
+        assert_eq!(
+            f.login(peer(attacker), "000000").await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // A ninth address never failed before and is nonetheless refused: the shared budget is what
+    // refused it, and the owner's success did not clear that budget. It is a 401 both when the login
+    // never fed the budget and when the login cleared it.
+    let blocked = f.login(peer(59), "000000").await;
     assert_eq!(
-        f.login(peer(6), "000000").await.status,
-        StatusCode::TOO_MANY_REQUESTS
+        blocked.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a successful login reset the instance-wide budget: {}",
+        blocked.text()
+    );
+    assert_eq!(blocked.error_code(), "rate_limited");
+}
+
+/// A success clears the failures of the address it came from, so a user who mistyped a few times and
+/// then got it right is not left at the limit on their next attempt.
+///
+/// Four failures, an honest login, then four more: with the record cleared the address has four and
+/// the next attempt still reaches the code (401); with it not cleared the address is already at its
+/// five and the next attempt is refused before the code is read (429).
+#[actix_web::test]
+async fn a_successful_login_restarts_its_own_failure_count_from_zero() {
+    let f = Fixture::new().await;
+    f.configured(false).await;
+    let from = peer(60);
+
+    for _ in 0..4 {
+        assert_eq!(
+            f.login(from, "000000").await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        f.login(from, &code_now(ADMIN_SECRET)).await.status,
+        StatusCode::OK
+    );
+    for attempt in 0..4 {
+        assert_eq!(
+            f.login(from, "000000").await.status,
+            StatusCode::UNAUTHORIZED,
+            "post-login attempt {attempt}"
+        );
+    }
+    assert_eq!(
+        f.login(from, "000000").await.status,
+        StatusCode::UNAUTHORIZED,
+        "a successful login did not clear its own address"
+    );
+}
+
+/// The environment variable that turns [`login_crash_child`] into the child of
+/// [`the_login_step_survives_an_unclean_exit`], carrying the data dir to use.
+const CRASH_CHILD_ENV: &str = "ONEGO_LOGIN_CRASH_CHILD";
+
+/// The child half of [`the_login_step_survives_an_unclean_exit`]: log in, then die the way a power
+/// cut would — no drop, no flush of the harness's own, nothing that could stand in for the handler's.
+///
+/// A no-op unless `ONEGO_LOGIN_CRASH_CHILD` is set, so a normal run of this file runs nothing here.
+#[actix_web::test]
+async fn login_crash_child() {
+    let Some(dir) = std::env::var_os(CRASH_CHILD_ENV) else {
+        return;
+    };
+    let state = Data::new(
+        build_app_state_with(
+            std::path::Path::new(&dir),
+            one_go::graph::OAuthEndpoints {
+                base: "http://127.0.0.1:1".to_string(),
+            },
+            "http://127.0.0.1:1/v1.0".to_string(),
+            100,
+        )
+        .expect("build app state"),
+    );
+    state
+        .store
+        .set_str("meta:admin_totp_secret", ADMIN_SECRET)
+        .expect("seed the admin secret");
+
+    let res = send(
+        &state,
+        web_test::TestRequest::post()
+            .uri("/api/login")
+            .peer_addr(peer(70))
+            .set_json(json!({ "code": code_now(ADMIN_SECRET) })),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text());
+
+    // No unwinding, no `Drop`, no flush: the handler is the only thing that could have made the step
+    // durable, which is exactly what is under test.
+    std::process::abort();
+}
+
+/// A code that authenticated one request must never authenticate a second one, "even if this process
+/// dies a moment later" — so the step `login` records has to be *flushed*, not merely inserted.
+///
+/// `Store::flush`'s own docs say an insert alone may be lost on an unclean exit, and `setup_confirm`
+/// flushes for this exact reason. The child logs in and aborts; the parent reopens the data dir and
+/// looks for the step. Without the flush the accepted step is gone, and the code that bought it can be
+/// replayed for the rest of the skew window after the restart.
+#[actix_web::test]
+async fn the_login_step_survives_an_unclean_exit() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let exe = std::env::current_exe().expect("test binary");
+    let child = std::process::Command::new(exe)
+        .args(["--exact", "login_crash_child"])
+        .env(CRASH_CHILD_ENV, dir.path())
+        .output()
+        .expect("spawn the crashing child");
+    assert!(
+        !child.status.success(),
+        "the child was supposed to abort, not exit cleanly"
     );
 
-    // The owner's own address was cleared, so a mistyped code there starts from zero again.
-    assert_eq!(
-        f.login(peer(7), "000000").await.status,
-        StatusCode::UNAUTHORIZED,
-        "the successful login did not clear its own address"
+    let store = one_go::store::Store::open(dir.path()).expect("reopen the data dir");
+    assert_ne!(
+        store.last_totp_step().expect("read the step"),
+        0,
+        "the accepted step did not survive the crash, so its code can be replayed"
     );
 }
 

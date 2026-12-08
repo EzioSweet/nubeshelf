@@ -51,7 +51,12 @@ pub enum AdminError {
     /// The stored or supplied secret is not usable Base32, or is shorter than the 128-bit floor.
     #[error("totp secret is not usable")]
     InvalidSecret,
-    /// The code is malformed, or does not match any accepted time step.
+    /// The code is not even a code: wrong length, or a non-digit. Rejected before any cryptography,
+    /// so it is a different answer from [`AdminError::InvalidCode`] to the caller that meters
+    /// attempts — a garbage body must never be able to fill an instance-wide budget.
+    #[error("code is not a code")]
+    MalformedCode,
+    /// A well-formed code that matches no accepted time step, i.e. a real guess at the secret.
     #[error("code does not match")]
     InvalidCode,
     /// The code is correct but its time step is at or before the last step already accepted.
@@ -228,11 +233,15 @@ fn decode_secret(secret: &str) -> Result<Vec<u8>, AdminError> {
 /// A step at or before `last_step` is rejected as `ReplayedCode` even though the code itself is
 /// correct: without this, the whole skew window could be replayed for 90 seconds, and a code spent
 /// on one action (an enrollment start) could be spent again on another.
+///
+/// The three refusals are distinct on purpose, because callers meter brute-force attempts by what was
+/// actually checked: [`AdminError::MalformedCode`] never reached the cryptography and is not an
+/// attempt at the secret, while [`AdminError::InvalidCode`] and [`AdminError::ReplayedCode`] both are.
 pub fn verify_code(secret: &str, code: &str, now: i64, last_step: u64) -> Result<u64, AdminError> {
     // Reject shape before cryptography: a code is exactly `DIGITS` ASCII digits. Anything else
-    // cannot match, and saying so keeps `InvalidCode` meaning "this was never a code".
+    // cannot match, and saying so separately keeps `InvalidCode` meaning "a real guess that missed".
     if code.len() != DIGITS || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(AdminError::InvalidCode);
+        return Err(AdminError::MalformedCode);
     }
     let secret_bytes = decode_secret(secret)?;
     let totp = totp_from_bytes(secret_bytes.clone())?;
@@ -361,17 +370,20 @@ mod tests {
     }
 
     #[test]
-    fn verify_code_rejects_wrong_and_malformed_codes() {
+    fn verify_code_distinguishes_a_missed_guess_from_a_body_that_is_not_a_code() {
+        // Well-formed but wrong: a real guess at the secret, and the caller meters it as one.
         assert_eq!(
             verify_code(SECRET, "000000", 59, 0),
             Err(AdminError::InvalidCode)
         );
+        // Never was a code, so it never reached the cryptography — and must be reported as such, or
+        // a caller metering attempts cannot tell an attacker's guesses from a garbage body.
         for bad in [
             "", "12345", "1234567", "abcdef", "28708a", "28 082", "+28708",
         ] {
             assert_eq!(
                 verify_code(SECRET, bad, 59, 0),
-                Err(AdminError::InvalidCode),
+                Err(AdminError::MalformedCode),
                 "input {bad:?}"
             );
         }

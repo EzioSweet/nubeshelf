@@ -271,6 +271,9 @@ impl Store {
         }
     }
 
+    /// A single insert. Not durable on its own: sled may answer from its buffer and lose the write on
+    /// an unclean exit, so callers that promise crash durability (a spent TOTP step, a committed
+    /// enrollment) must follow it with [`Store::flush`].
     pub fn set_str(&self, key: &str, value: &str) -> Result<()> {
         self.db.insert(key, value.as_bytes())?;
         Ok(())

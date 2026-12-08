@@ -476,12 +476,15 @@ async fn a_public_listing_reports_no_progress() {
 }
 
 #[actix_web::test]
-async fn a_missing_refresh_token_is_a_502_upstream() {
+async fn a_missing_refresh_token_is_a_503_unconfigured() {
     let f = Fixture::new().await;
-    // No refresh token in sled: the token manager reports `NotConfigured`.
+    // No refresh token in sled: the token manager reports `NotConfigured`. That is *not* an upstream
+    // failure — nothing was asked of Graph — so it gets its own code: a visitor seeing `upstream` would
+    // be told to retry a request that cannot succeed until an admin connects the drive, and a client
+    // that treats every 502 as "no drive connected" would say the same to a merely throttled one.
     let res = f.get("/api/list?path=/").await;
-    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
-    assert_eq!(res.error_code(), "upstream");
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.error_code(), "unconfigured");
     assert!(res.json()["error"]["message"]
         .as_str()
         .unwrap_or_default()
@@ -714,6 +717,29 @@ async fn an_upstream_listing_failure_is_a_502_upstream() {
     let res = f.get("/api/list?path=/").await;
     assert_eq!(res.status, StatusCode::BAD_GATEWAY);
     assert_eq!(res.error_code(), "upstream");
+}
+
+#[actix_web::test]
+async fn a_throttled_listing_stays_a_retryable_502_upstream() {
+    let f = Fixture::new().await;
+    f.authorized(true).await;
+    // Graph throttling is the case the *client* must not mistake for "no drive connected": a 429 is
+    // transient and a retry really does fix it, so it keeps the shared `upstream` code rather than the
+    // `unconfigured` one the SPA sends a visitor to the admin for.
+    Mock::given(method("GET"))
+        .and(request_path(children_path("/")))
+        .respond_with(ResponseTemplate::new(429).set_body_string("TooManyRequests"))
+        .expect(1)
+        .mount(&f.server)
+        .await;
+
+    let res = f.get("/api/list?path=/").await;
+    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(res.error_code(), "upstream");
+    assert!(res.json()["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("429"));
 }
 
 #[actix_web::test]

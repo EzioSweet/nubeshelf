@@ -103,6 +103,8 @@ describe("ApiErrorCode", () => {
           return "bad-request";
         case "reauthorize":
           return "reauthorize";
+        case "unconfigured":
+          return "connect-drive";
         case "forbidden":
           return "forbidden";
         case "conflict":
@@ -132,6 +134,7 @@ describe("ApiErrorCode", () => {
       "too_large",
       "bad_request",
       "reauthorize",
+      "unconfigured",
       "forbidden",
       "conflict",
       "otp_replayed",
@@ -149,6 +152,7 @@ describe("ApiErrorCode", () => {
       "too-large",
       "bad-request",
       "reauthorize",
+      "connect-drive",
       "forbidden",
       "conflict",
       "next-code",
@@ -230,6 +234,19 @@ describe("request", () => {
     expect((error as ApiError).code).toBe("upstream");
     expect((error as ApiError).message).toBeTruthy();
     expect((error as ApiError).message).not.toContain("<html>");
+  });
+
+  it("prefers the envelope's code over the status map, so a coded 503 is not read as upstream", async () => {
+    // The safety of giving "no OneDrive token" a 503 rests entirely on this: `CODE_BY_STATUS` reads a
+    // *codeless* 503 (a reverse proxy's page) as `upstream`, while the backend's own 503 names
+    // `unconfigured` in the envelope and that must win.
+    respondWith({
+      status: 503,
+      body: JSON.stringify({ error: { code: "unconfigured", message: "OneDrive 尚未授权" } }),
+    });
+    const error = await request("/api/list").catch((reason: unknown) => reason);
+    expect((error as ApiError).status).toBe(503);
+    expect((error as ApiError).code).toBe("unconfigured");
   });
 
   it("falls back to a status-shaped code for a status the backend never sends", async () => {

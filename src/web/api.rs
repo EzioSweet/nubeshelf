@@ -114,6 +114,24 @@ impl ApiError {
         )
     }
 
+    /// 503 with the `unconfigured` code: the instance holds no OneDrive authorization at all.
+    ///
+    /// Kept apart from `upstream` on purpose, because the two ask opposite things of the visitor: an
+    /// `upstream` failure (Graph 5xx, Graph throttling, a proxy's 502) is worth a retry, while this one
+    /// cannot succeed until an admin connects the drive. Sharing 502 would make every retryable 5xx look
+    /// like a permanently unconfigured instance, and sharing the code would be the same lie in reverse.
+    ///
+    /// 503 rather than 403 or 409: the SPA maps a codeless 403 to `unauthorized` (a login prompt that
+    /// cannot fix this) and a codeless 409 to `bad_request`. A *coded* 503 is safe — `toApiError` keeps
+    /// the server's code and only falls back to the status map when the body does not parse.
+    pub fn unconfigured(message: impl Into<String>) -> Self {
+        Self::new(
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+            "unconfigured",
+            message,
+        )
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(
             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -2074,13 +2092,16 @@ pub async fn me(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResp
 /// - `Unauthorized` → 500 `reauthorize`: the refresh token was rejected; the UI must ask for a new
 ///   authorization. Never a 401 — the browser treats 401 as "the site session is gone" and bounces
 ///   to the site-password screen, which cannot fix a dead refresh token.
-/// - `NotConfigured` → 502 `upstream`: no OneDrive authorization has been stored yet.
-/// - `Upstream(detail)` → 502 `upstream`: Graph answered with an error; `detail` is passed through.
+/// - `NotConfigured` → 503 `unconfigured`: no OneDrive authorization has been stored yet, so nothing was
+///   asked of Graph and no retry can help until an admin connects the drive.
+/// - `Upstream(detail)` → 502 `upstream`: Graph answered with an error; `detail` is passed through, and
+///   this one *is* worth a retry (a throttle, a Graph 5xx). Never collapse it into `unconfigured`: `upstream`
+///   is the code for every 5xx, so the distinction has to live here rather than in the client.
 pub(crate) fn graph_error(error: GraphError) -> ApiError {
     match error {
         GraphError::NotFound => ApiError::not_found("资源不存在"),
         GraphError::Unauthorized => ApiError::reauthorize("OneDrive 授权已失效，请重新授权"),
-        GraphError::NotConfigured => ApiError::upstream("OneDrive 尚未授权"),
+        GraphError::NotConfigured => ApiError::unconfigured("OneDrive 尚未授权"),
         GraphError::Upstream(detail) => ApiError::upstream(format!("上游请求失败：{detail}")),
     }
 }
@@ -3016,5 +3037,36 @@ mod tests {
             crate::web::cookies::hmac_sha256(SECRET, b"pw"),
             crate::web::cookies::hmac_sha256(b"other-secret", b"pw")
         );
+    }
+
+    /// `graph_error` is the single place a `GraphError` becomes a wire answer, and its two 5xx-ish arms
+    /// must stay distinguishable: `NotConfigured` means "no OneDrive token has ever been stored" and gets
+    /// its own 503 `unconfigured` (the SPA sends the visitor to the admin), while `Upstream` is a real
+    /// Graph failure and stays 502 `upstream` (the SPA offers a retry). Collapsing them told a visitor
+    /// with a merely throttled drive that no OneDrive was connected, and offered no way to retry.
+    #[test]
+    fn graph_error_keeps_an_unconfigured_drive_apart_from_an_upstream_failure() {
+        let unconfigured = graph_error(GraphError::NotConfigured);
+        assert_eq!(
+            unconfigured.status_code(),
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(unconfigured.code, "unconfigured");
+        // 502 would collide with `upstream`; 403/409 would be rewritten by the SPA's status map.
+        assert_ne!(
+            unconfigured.status_code(),
+            actix_web::http::StatusCode::BAD_GATEWAY
+        );
+
+        let upstream = graph_error(GraphError::Upstream(
+            "graph returned 429: TooManyRequests".to_string(),
+        ));
+        assert_eq!(
+            upstream.status_code(),
+            actix_web::http::StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(upstream.code, "upstream");
+        // The Graph detail is passed through, which is what makes 502 the retryable arm.
+        assert!(upstream.message.contains("429"));
     }
 }

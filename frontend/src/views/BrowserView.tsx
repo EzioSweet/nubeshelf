@@ -268,13 +268,15 @@ export function BrowserView(props: BrowserViewProps): JSX.Element {
     }
     if (state.failure === "unconfigured") {
       /*
-       * The instance is configured but no OneDrive token exists — `graph_error`'s `NotConfigured` arm, or a
-       * Graph refusal. Spec §6.1 rule 4 asks for 只读说明/浏览器空态 for a public visitor here, and the
-       * landing matrix sends them to this page rather than to `/authorize` (step 4 only sends an *admin*
-       * there), so this arm is the whole of what a stranger sees of an unauthorised instance.
+       * The instance is configured but no OneDrive token exists — `describeFailure`'s `unconfigured` kind,
+       * i.e. `graph_error`'s `NotConfigured` arm (503 `unconfigured`). Spec §6.1 rule 4 asks for
+       * 只读说明/浏览器空态 for a public visitor here, and the landing matrix sends them to this page rather
+       * than to `/authorize` (step 4 only sends an *admin* there), so this arm is the whole of what a
+       * stranger sees of an unauthorised instance.
        *
        * No 重试: nothing a visitor can do grants an OAuth token, and a retry button that always fails is
-       * worse than naming the one person who can fix it.
+       * worse than naming the one person who can fix it. A Graph failure reaches the *generic* arm instead
+       * — it shares no code with this one — which is what keeps a throttle retryable.
        */
       return (
         <div class={styles.state}>

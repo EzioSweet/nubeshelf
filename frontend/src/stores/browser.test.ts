@@ -106,17 +106,28 @@ describe("describeFailure", () => {
   });
 
   it("sends a missing OneDrive authorization to the administrator, not to a retry", () => {
-    // 502 `upstream` with a real status is `graph_error`'s own arm for "no token stored" or "Graph said
-    // no" (api.rs `GraphError::NotConfigured` / `Upstream`). No visitor gesture can grant an OAuth token
-    // — only the admin can — so this state is not retryable, and 可以重试 was advice that cannot work.
-    const failure = describeFailure(new ApiError("upstream", "OneDrive 尚未授权", 502));
+    // 503 `unconfigured` is `graph_error`'s arm for `GraphError::NotConfigured`: the store holds no
+    // OneDrive token, so nothing was even asked of Graph. No visitor gesture grants an OAuth token —
+    // only the admin can — so this state is not retryable.
+    const failure = describeFailure(new ApiError("unconfigured", "OneDrive 尚未授权", 503));
     expect(failure.kind).toBe("unconfigured");
     expect(failure.message).toBe("OneDrive 尚未授权");
   });
 
+  it("keeps a real upstream failure retryable, so a throttled drive is not called unconfigured", () => {
+    // `upstream` is the code for *every* 5xx, not just the missing-token arm: `graph_error`'s
+    // `Upstream(detail)` covers Graph throttling and Graph 5xx (502), and `CODE_BY_STATUS` also derives
+    // it for a proxy's non-JSON 502/503 page. Branching this on the status instead of the code told a
+    // visitor whose drive was merely rate-limited that no OneDrive was connected, offered only /admin,
+    // and tore down a `?preview=` a retry would have restored.
+    for (const status of [502, 503]) {
+      const failure = describeFailure(new ApiError("upstream", "上游请求失败：graph returned 429", status));
+      expect(failure.kind).toBe("generic");
+    }
+  });
+
   it("keeps a transport failure retryable, though it shares the upstream code", () => {
     // `send` in api/client.ts raises `upstream` with status 0 when the request never reached a server.
-    // That one *is* worth a retry, so the status is what tells the two apart.
     expect(describeFailure(new ApiError("upstream", "网络请求失败：Failed to fetch", 0)).kind).toBe("generic");
   });
 });

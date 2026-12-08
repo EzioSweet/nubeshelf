@@ -181,9 +181,9 @@ describe("an unauthorised instance sends a public visitor to the admin, not to a
    * sends a public visitor to the *browser* on an unauthorised instance, so `AuthorizeView`'s
    * 管理员尚未连接 OneDrive paragraph is only reachable by typing `/authorize`. What they actually see is
    * the browser's failure arm — and the generic one offered 可以重试, advice that cannot restore a missing
-   * OAuth token. `upstream` with a real status is `graph_error`'s own arm for "no OneDrive authorization
-   * has been stored yet" (`GraphError::NotConfigured`), so `describeFailure` gives it its own kind and this
-   * arm is the one that has to name the administrator.
+   * OAuth token. `unconfigured` (503) is `graph_error`'s own arm for "no OneDrive authorization has been
+   * stored yet" (`GraphError::NotConfigured`), and it is a code of its own precisely so that every
+   * retryable 5xx (`upstream`) stays in the generic arm.
    */
   it("names the missing OneDrive authorization rather than a retryable failure", () => {
     expect(browser).toMatch(/state\.failure === "unconfigured"/);

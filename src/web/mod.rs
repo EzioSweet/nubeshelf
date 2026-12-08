@@ -1,6 +1,7 @@
 pub mod api;
 pub mod cookies;
 pub mod guard;
+pub mod rate_limit;
 pub mod r#static;
 pub mod stream;
 

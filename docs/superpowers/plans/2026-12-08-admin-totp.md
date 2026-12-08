@@ -138,10 +138,11 @@ assert_eq!(totp_for_secret(secret).unwrap().generate(1_234_567_890), "005924");
 - 同一 scope 第 5 次失败后第 6 次 `allow_attempt` 为 `false`。
 - `record_success` 清除该 scope 的失败记录。
 - 不同 scope 互不影响；过期记录被清理；超过 1024 个 scope 时不会继续增长，且本次尝试被拒绝。
+- 全局 scope 在第 30 次失败后拒绝任意 IP 的新尝试，即使该 IP 自身没有失败记录。
 
 - [ ] **Step 2: Run the new tests and verify failure**
 
-Run: `cargo test admin::tests web::rate_limit::tests`
+Run: `cargo test --lib admin::tests` 然后 `cargo test --lib rate_limit::tests`
 Expected: FAIL，模块或函数尚不存在。
 
 - [ ] **Step 3: Implement the primitives**
@@ -154,7 +155,7 @@ Expected: FAIL，模块或函数尚不存在。
 
 - [ ] **Step 4: Run tests and formatting**
 
-Run: `cargo test admin::tests web::rate_limit::tests && cargo fmt --all -- --check`
+Run: `cargo test --lib && cargo fmt --all -- --check`
 Expected: PASS。
 
 - [ ] **Step 5: Commit**
@@ -534,6 +535,8 @@ git commit -m "feat(admin): rotate OTP and revoke older sessions"
 - Test: `frontend/src/router.test.ts`
 - Test: `frontend/src/appWiring.test.ts`
 - Test: `frontend/src/copyRules.test.ts`
+- Test: `frontend/src/stores/panel.test.ts`
+- Modify: `frontend/src/stores/panel.ts`
 
 **Interfaces:**
 - Produces:
@@ -573,7 +576,7 @@ git commit -m "feat(admin): rotate OTP and revoke older sessions"
   - `App.tsx` 包含 `/admin` 与 `/admin/recover` 路由和管理员入口；
   - 收藏/最近/退出登录条件均为 `adminAuthenticated`；
   - 不再导入/挂载 `SettingsPanel`；
-  - 产品源码不再包含 `siteAuthRequired`、`sitePassword`、`LoginView`；
+  - UI 源码（`views/**`、`App.tsx`）不再包含 `siteAuthRequired`、`sitePassword`、`LoginView`；`api/settings.ts` 的 `sitePassword` 属 Task 8 范围，不在此断言；
   - `AuthorizeView` 仅管理员显示“登录 Microsoft”。
 
 - [ ] **Step 2: Run tests and verify failure**
@@ -592,6 +595,7 @@ Expected: FAIL，旧契约和路由仍存在。
 - `resolveLanding` 实现新优先级；`LANDING_ROUTES` 为 `{setup:"/setup", admin:"/admin", authorize:"/authorize"}`。
 - `landingRedirect` 对 `/admin`、`/admin/recover` 始终返回 `null`，由页面自身状态处理。
 - `App` 把 `authenticated` 改名为 `adminAuthenticated`；注册 `/admin`、`/admin/recover`；删除 `/login` 组件路由，改为 `/login` → `/admin` redirect；移除 `SettingsPanel` 挂载；顶栏用 `<A href="/admin">管理</A>`；收藏/最近/退出登录仅管理员可见。
+- 同步从 `frontend/src/stores/panel.ts` 删除 `settings` kind（`PanelKind`、`PANELS`、`PANEL_LABELS`、`PANEL_GLYPHS`）及 `stores/panel.test.ts` 中对应断言，否则 `PANELS` 仍会驱动一个已不存在的设置入口而无法通过类型检查。
 - `AdminView`：
   - `migrationRequired && !adminAuthenticated` 显示迁移/恢复模式；
   - `!adminAuthenticated` 显示 TOTP 登录；
@@ -623,11 +627,9 @@ git commit -m "feat(admin-ui): add TOTP setup, login and public routing"
 - Create: `frontend/src/views/AdminSettings.tsx`
 - Create: `frontend/src/views/AdminSettings.module.scss`
 - Delete: `frontend/src/components/SettingsPanel.tsx`、`SettingsPanel.module.scss`
-- Modify: `frontend/src/stores/panel.ts`
 - Modify: `frontend/src/components/StatePanel.tsx`、`StatePanel.module.scss`
 - Modify: `frontend/src/App.tsx`
 - Modify: `frontend/src/App.module.scss`
-- Test: `frontend/src/stores/panel.test.ts`
 - Test: `frontend/src/appWiring.test.ts`
 - Test: `frontend/src/api/settingsValidation.test.ts`
 
@@ -644,7 +646,7 @@ git commit -m "feat(admin-ui): add TOTP setup, login and public routing"
 
 - `SETTINGS_FIELDS` 不再包含 `sitePassword`，包含 `publicAccess`。
 - `buildSettingsPayload` 在 `publicAccess` 从 `true` 改为 `false` 时发送 `{publicAccess:false}`；不变时省略。
-- `panel.ts` 的 `PANELS` 仅为 `favorites`、`recent`；测试不再期待 `settings`。
+- `panel.ts` 的 `PANELS` 仅为 `favorites`、`recent`（Task 7 已改，本任务回归确认）。
 - `App.tsx` 不再导入/挂载 `SettingsPanel`；顶栏管理入口是 `/admin` 链接。
 - `AdminSettings` 源码包含公开开关说明、重新授权按钮、重置认证器区域；`AdminView` 已登录分支挂载 `AdminSettings` 而非占位。
 - `StatePanel` 不再引用 `formBody` / `wide` 设置专用 class。
@@ -666,7 +668,7 @@ Expected: FAIL。
   2. 显示 `EnrollmentForm`；
   3. 确认新码后 `refreshConfig()`，提示其它设备会话已失效。
 - 保存设置后始终 `refreshConfig()`；公开开关变化后顶栏和路由立即使用新值。
-- 从 `panel.ts` 删除 `settings`；`App` 顶栏用 `<A href="/admin">管理</A>`，收藏/最近仍用现有 panel。
+- `panel.ts` 的 `settings` kind 已在 Task 7 移除；本任务只需确认 `PANELS` 仍只有 `favorites`、`recent`，并把 `App` 顶栏入口保持为 `<A href="/admin">管理</A>`。
 - 清理 `StatePanel` 的 `formBody` / `wide` 及设置专用样式。
 
 - [ ] **Step 4: Run frontend checks and build**
@@ -677,7 +679,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add frontend/src/types.ts frontend/src/api/settings.ts frontend/src/api/settingsValidation.test.ts frontend/src/views/AdminSettings.tsx frontend/src/views/AdminSettings.module.scss frontend/src/components/SettingsPanel.tsx frontend/src/components/SettingsPanel.module.scss frontend/src/stores/panel.ts frontend/src/stores/panel.test.ts frontend/src/components/StatePanel.tsx frontend/src/components/StatePanel.module.scss frontend/src/App.tsx frontend/src/App.module.scss frontend/src/appWiring.test.ts
+git add frontend/src/types.ts frontend/src/api/settings.ts frontend/src/api/settingsValidation.test.ts frontend/src/views/AdminSettings.tsx frontend/src/views/AdminSettings.module.scss frontend/src/components/SettingsPanel.tsx frontend/src/components/SettingsPanel.module.scss frontend/src/components/StatePanel.tsx frontend/src/components/StatePanel.module.scss frontend/src/App.tsx frontend/src/App.module.scss frontend/src/appWiring.test.ts
 git commit -m "feat(admin-ui): move settings and OTP rotation into admin page"
 ```
 

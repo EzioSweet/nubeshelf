@@ -699,6 +699,11 @@ fn staged_settings(body: SetupBody, current: &Settings, root_path: String) -> Se
         stream_mode: StreamMode::parse(&body.stream_mode).unwrap_or(StreamMode::Redirect),
         site_logo: body.site_logo,
         root_path,
+        // Folder protection is not setup's business: a re-run must not clear the admin's
+        // protected list, the folder password hash, or its version (plan Task 4).
+        protected_folders: current.protected_folders.clone(),
+        folder_password_hash: current.folder_password_hash.clone(),
+        folder_password_version: current.folder_password_version,
         tenant: if body.tenant.is_empty() {
             DEFAULT_TENANT.to_string()
         } else {

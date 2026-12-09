@@ -95,6 +95,7 @@ pub struct SetupForm {
     pub redirect_uri: String,
     pub site_title: String,
     pub site_logo: String,
+    pub root_path: String,
     pub stream_mode: StreamMode,
 }
 
@@ -115,11 +116,12 @@ pub fn default_setup_form(origin: &str) -> SetupForm {
         redirect_uri: default_redirect_uri(origin),
         site_title: "我的网盘".to_string(),
         site_logo: String::new(),
+        root_path: "/".to_string(),
         stream_mode: StreamMode::Redirect,
     }
 }
 
-/// The body of `POST /api/setup` — all seven fields, always, and no password.
+/// The body of `POST /api/setup` — all eight fields, always, and no password.
 ///
 /// The backend deserialises every field with `#[serde(default)]` and stages the whole
 /// `Settings` struct, so an omitted key silently stages an empty value: leaving `siteLogo`
@@ -134,6 +136,7 @@ pub struct SetupPayload {
     pub redirect_uri: String,
     pub site_title: String,
     pub site_logo: String,
+    pub root_path: String,
     pub stream_mode: StreamMode,
 }
 
@@ -148,6 +151,7 @@ pub fn setup_payload_from_form(form: &SetupForm) -> SetupPayload {
         redirect_uri: form.redirect_uri.trim().to_string(),
         site_title: form.site_title.clone(),
         site_logo: form.site_logo.clone(),
+        root_path: form.root_path.trim().to_string(),
         stream_mode: form.stream_mode,
     }
 }
@@ -205,6 +209,7 @@ mod tests {
             redirect_uri: "https://x/api/auth/callback".to_string(),
             site_title: "我的网盘".to_string(),
             site_logo: String::new(),
+            root_path: "/".into(),
             stream_mode: StreamMode::Redirect,
         }
     }
@@ -295,6 +300,7 @@ mod tests {
         assert_eq!(form.client_secret, "");
         assert_eq!(form.site_title, "我的网盘");
         assert_eq!(form.site_logo, "");
+        assert_eq!(form.root_path, "/");
         assert_eq!(form.stream_mode, StreamMode::Redirect);
         assert_eq!(
             form.redirect_uri,
@@ -304,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_payload_carries_all_seven_fields_and_no_site_password() {
+    fn setup_payload_carries_all_eight_fields_and_no_site_password() {
         let payload = setup_payload_from_form(&sample_form());
         let wire = serde_json::to_string(&payload).unwrap();
         let value: serde_json::Value = serde_json::from_str(&wire).unwrap();
@@ -321,6 +327,7 @@ mod tests {
                 "clientId",
                 "clientSecret",
                 "redirectUri",
+                "rootPath",
                 "siteLogo",
                 "siteTitle",
                 "streamMode",
@@ -330,7 +337,7 @@ mod tests {
         assert!(!wire.contains("sitePassword"), "{wire}");
         assert_eq!(
             wire,
-            r#"{"tenant":"organizations","clientId":"cid","clientSecret":"","redirectUri":"https://x/api/auth/callback","siteTitle":"我的网盘","siteLogo":"","streamMode":"redirect"}"#
+            r#"{"tenant":"organizations","clientId":"cid","clientSecret":"","redirectUri":"https://x/api/auth/callback","siteTitle":"我的网盘","siteLogo":"","rootPath":"/","streamMode":"redirect"}"#
         );
     }
 
@@ -345,11 +352,13 @@ mod tests {
         form.client_secret = " s3cret ".to_string();
         form.redirect_uri = " https://x/api/auth/callback ".to_string();
         form.site_logo = "🗂️".to_string();
+        form.root_path = " /Media ".into();
         form.stream_mode = StreamMode::Proxy;
         let payload = setup_payload_from_form(&form);
         assert_eq!(payload.tenant, "contoso.onmicrosoft.com");
         assert_eq!(payload.client_id, "cid");
         assert_eq!(payload.redirect_uri, "https://x/api/auth/callback");
+        assert_eq!(payload.root_path, "/Media");
         assert_eq!(payload.client_secret, " s3cret ");
         assert_eq!(payload.site_logo, "🗂️");
         // A blank secret is sent blank, which the server reads as keep.

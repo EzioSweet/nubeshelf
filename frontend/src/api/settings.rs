@@ -17,11 +17,12 @@ use crate::types::{SettingsView, StreamMode};
 
 use super::client::{json_body, request, ApiError, Method};
 
-/// The eight writable fields of `PUT /api/settings`, in the order the backend declares them.
+/// The nine writable fields of `PUT /api/settings`, in the order the backend declares them.
 /// `sitePassword` is deliberately absent: `SettingsBody` has no such key.
-pub const SETTINGS_FIELDS: [&str; 8] = [
+pub const SETTINGS_FIELDS: [&str; 9] = [
     "siteTitle",
     "siteLogo",
+    "rootPath",
     "publicAccess",
     "streamMode",
     "tenant",
@@ -71,6 +72,8 @@ pub struct SettingsPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site_logo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub public_access: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_mode: Option<String>,
@@ -89,6 +92,7 @@ impl SettingsPayload {
     pub fn is_empty(&self) -> bool {
         self.site_title.is_none()
             && self.site_logo.is_none()
+            && self.root_path.is_none()
             && self.public_access.is_none()
             && self.stream_mode.is_none()
             && self.tenant.is_none()
@@ -106,6 +110,7 @@ impl SettingsPayload {
 pub struct SettingsForm {
     pub site_title: String,
     pub site_logo: String,
+    pub root_path: String,
     /// The switch itself, not a tri-state: the page has no "unchanged" position to offer.
     pub public_access: bool,
     pub stream_mode: String,
@@ -163,6 +168,11 @@ pub fn build_settings_payload(form: &SettingsForm, view: &SettingsView) -> Setti
     if !is_blank(&form.site_logo) && form.site_logo != view.site_logo {
         payload.site_logo = Some(form.site_logo.clone());
     }
+    let root = form.root_path.trim();
+    let root = if root.is_empty() { "/" } else { root };
+    if root != view.root_path.trim() {
+        payload.root_path = Some(root.to_string());
+    }
     if form.public_access != view.public_access {
         payload.public_access = Some(form.public_access);
     }
@@ -202,6 +212,7 @@ pub fn settings_form_from_view(view: &SettingsView) -> SettingsForm {
     SettingsForm {
         site_title: view.site_title.clone(),
         site_logo: view.site_logo.clone(),
+        root_path: view.root_path.clone(),
         public_access: view.public_access,
         stream_mode: stream_mode_wire(view.stream_mode).to_string(),
         tenant: view.tenant.clone(),
@@ -258,7 +269,11 @@ mod tests {
 
     /// A form filled with nothing but blanks — the state a save must turn into an empty body.
     fn blank_form() -> SettingsForm {
-        SettingsForm::default()
+        let mut form = SettingsForm::default();
+        // `SettingsForm::default()` gives an empty root, which is not neutral: blank
+        // means "back to /", so the neutral blank form carries "/" explicitly.
+        form.root_path = "/".into();
+        form
     }
 
     /// A stored view as `GET /api/settings` answers it: configured, secret held but never echoed.
@@ -267,6 +282,7 @@ mod tests {
         SettingsView {
             site_title: "我的网盘".to_string(),
             site_logo: String::new(),
+            root_path: "/".into(),
             public_access: false,
             stream_mode: StreamMode::Redirect,
             tenant: "organizations".to_string(),
@@ -455,6 +471,7 @@ mod tests {
         form.client_id = "cid".to_string();
         form.client_secret = "sec".to_string();
         form.redirect_uri = "https://x/api/auth/callback".to_string();
+        form.root_path = "/photos".to_string();
         let payload = build_settings_payload(&form, &stored());
         let value = payload_json(&payload);
         let mut keys: Vec<&str> = value
@@ -482,6 +499,7 @@ mod tests {
             SettingsForm {
                 site_title: "我的网盘".to_string(),
                 site_logo: "🗂️".to_string(),
+                root_path: "/".into(),
                 public_access: false,
                 stream_mode: "redirect".to_string(),
                 tenant: "organizations".to_string(),
@@ -502,6 +520,36 @@ mod tests {
         assert_eq!(form.stream_mode, "proxy");
         assert_eq!(form.redirect_uri, "");
         assert_eq!(form.client_secret, "");
+    }
+
+    #[test]
+    fn root_path_clearing_sends_slash_and_unchanged_root_is_omitted() {
+        let view = SettingsView {
+            root_path: "/photos".into(),
+            ..stored()
+        };
+        // 不动 → 省略
+        let form = settings_form_from_view(&view);
+        assert!(build_settings_payload(&form, &view).root_path.is_none());
+        // 清空 → 发送 "/"（改回全盘）
+        let mut form = settings_form_from_view(&view);
+        form.root_path = String::new();
+        assert_eq!(
+            build_settings_payload(&form, &view).root_path.as_deref(),
+            Some("/")
+        );
+        // 视图本就是 "/" 时清空 → 归一后相同，省略
+        let root_view = stored();
+        let mut form = settings_form_from_view(&root_view);
+        form.root_path = String::new();
+        assert!(build_settings_payload(&form, &root_view).root_path.is_none());
+        // 改成别的值 → 发送 trim 后的原样
+        let mut form = settings_form_from_view(&root_view);
+        form.root_path = " /Media ".into();
+        assert_eq!(
+            build_settings_payload(&form, &root_view).root_path.as_deref(),
+            Some("/Media")
+        );
     }
 
     #[test]
@@ -547,6 +595,10 @@ mod tests {
         switched.public_access = false;
         assert!(credential_changes(&form, &view).is_empty());
         assert!(credential_changes(&switched, &open).is_empty());
+        // Changing the root folder is not a credential change either.
+        let mut rooted = settings_form_from_view(&view);
+        rooted.root_path = "/photos".to_string();
+        assert!(credential_changes(&rooted, &view).is_empty());
         // A blanked callback keeps the stored one: no change, no re-auth.
         let view = SettingsView {
             redirect_uri: "https://old.example/api/auth/callback".to_string(),

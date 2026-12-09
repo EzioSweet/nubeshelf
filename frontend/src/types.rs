@@ -61,6 +61,7 @@ pub struct Item {
 pub struct SettingsView {
     pub site_title: String,
     pub site_logo: String,
+    pub root_path: String,
     /// Whether anonymous visitors may read files. Directory locks apply in both positions.
     pub public_access: bool,
     pub stream_mode: StreamMode,
@@ -233,10 +234,11 @@ mod tests {
     #[test]
     fn settings_view_matches_wire_shape() {
         let view: SettingsView = serde_json::from_str(
-            r#"{"siteTitle":"t","siteLogo":"","publicAccess":false,"streamMode":"proxy","tenant":"tenant-id","clientId":"client-id","hasClientSecret":true,"redirectUri":"https://example/cb"}"#,
+            r#"{"siteTitle":"t","siteLogo":"","rootPath":"/photos","publicAccess":false,"streamMode":"proxy","tenant":"tenant-id","clientId":"client-id","hasClientSecret":true,"redirectUri":"https://example/cb"}"#,
         )
         .unwrap();
         assert_eq!(view.site_title, "t");
+        assert_eq!(view.root_path, "/photos");
         assert!(!view.public_access);
         assert_eq!(view.stream_mode, StreamMode::Proxy);
         assert_eq!(view.client_id, "client-id");

@@ -68,6 +68,35 @@ pub fn parent_dirs(path: &str) -> Vec<String> {
     parents
 }
 
+/// A configured root folder, as stored: trimmed, then normalized; blank means the drive root.
+pub fn normalize_root_path(raw: &str) -> Result<String, InvalidPath> {
+    normalize_path(raw.trim())
+}
+
+/// The real drive path of virtual `path` under configured `root` (both already normalized).
+pub fn join_root(root: &str, path: &str) -> String {
+    if root == "/" {
+        path.to_string()
+    } else if path == "/" {
+        root.to_string()
+    } else {
+        format!("{root}{path}")
+    }
+}
+
+/// The virtual path of `real` under `root`, or `None` when `real` is not at or below the root.
+pub fn strip_root(root: &str, real: &str) -> Option<String> {
+    if root == "/" {
+        return Some(real.to_string());
+    }
+    if real == root {
+        return Some("/".to_string());
+    }
+    real.strip_prefix(root)
+        .filter(|rest| rest.starts_with('/'))
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +211,42 @@ mod tests {
             parent_dirs("/a/b/c"),
             vec!["/".to_string(), "/a".to_string(), "/a/b".to_string()]
         );
+    }
+
+    #[test]
+    fn normalize_root_path_cases() {
+        assert_eq!(normalize_root_path("").unwrap(), "/");
+        assert_eq!(normalize_root_path("   ").unwrap(), "/");
+        assert_eq!(normalize_root_path("Photos").unwrap(), "/photos");
+        assert_eq!(
+            normalize_root_path(" /Photos/2024/ ").unwrap(),
+            "/photos/2024"
+        );
+        assert_eq!(normalize_root_path("/").unwrap(), "/");
+        assert_eq!(
+            normalize_root_path("/a/../b").unwrap_err(),
+            InvalidPath::DotSegment
+        );
+        assert_eq!(
+            normalize_root_path("/a//b").unwrap_err(),
+            InvalidPath::EmptySegment
+        );
+    }
+
+    #[test]
+    fn join_and_strip_root_cases() {
+        assert_eq!(join_root("/", "/a/b"), "/a/b");
+        assert_eq!(join_root("/", "/"), "/");
+        assert_eq!(join_root("/photos", "/"), "/photos");
+        assert_eq!(join_root("/photos", "/2024/x.mp4"), "/photos/2024/x.mp4");
+        // 往返：strip 是 join 在根下路径上的逆
+        assert_eq!(strip_root("/photos", "/photos"), Some("/".to_string()));
+        assert_eq!(
+            strip_root("/photos", "/photos/2024"),
+            Some("/2024".to_string())
+        );
+        assert_eq!(strip_root("/", "/a"), Some("/a".to_string()));
+        assert_eq!(strip_root("/photos", "/other"), None);
+        assert_eq!(strip_root("/photos", "/photos-other"), None);
     }
 }

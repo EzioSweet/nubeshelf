@@ -4,7 +4,7 @@ use actix_web::{test, App};
 use one_go::build_app_state;
 use serde_json::Value;
 
-/// The shell every page route must answer with, as Rsbuild emits it (Task 14).
+/// The shell every page route must answer with, as Trunk emits it.
 const SHELL_MARKER: &str = "<div id=\"app\">";
 
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
@@ -13,6 +13,8 @@ struct Res {
     status: StatusCode,
     content_type: String,
     body: String,
+    /// The raw bytes, for the binary WASM asset whose lossy `body` cannot prove it is not the shell.
+    bytes: Vec<u8>,
     headers: Vec<(String, String)>,
 }
 
@@ -70,11 +72,13 @@ async fn request(method: Method, uri: &str) -> Res {
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    let body = String::from_utf8_lossy(&test::read_body(resp).await).into_owned();
+    let raw = test::read_body(resp).await;
+    let body = String::from_utf8_lossy(&raw).into_owned();
     Res {
         status,
         content_type,
         body,
+        bytes: raw.to_vec(),
         headers,
     }
 }
@@ -83,17 +87,51 @@ async fn get(uri: &str) -> Res {
     request(Method::GET, uri).await
 }
 
-/// The first `/static/...` reference in the built shell, e.g. `/static/js/index.f58d553c74.js`.
+/// Every `/static/...` reference in the built shell, in order of appearance.
 ///
-/// Read from the shell rather than hardcoded: the name carries a content hash that changes whenever
+/// Trunk names its assets flat under `static/` with a content hash — e.g.
+/// `/static/one_go_frontend-1c84f8ea45a3dd6.js` and
+/// `/static/one_go_frontend-b4258c14b05e5e33_bg.wasm` — and quotes them two ways: single quotes in
+/// the inline module script (`import init from '/static/….js'`, `module_or_path: '/static/….wasm'`)
+/// and double quotes in the `href` attributes. Both are accepted here.
+/// Read from the shell rather than hardcoded: the names carry content hashes that change whenever
 /// the frontend is rebuilt.
+fn static_asset_urls(shell: &str) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    let mut rest = shell;
+    while let Some(start) = rest.find("/static/") {
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c| c == '"' || c == '\'')
+            .expect("asset reference is quoted");
+        let url = tail[..end].to_string();
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+        rest = &tail[end..];
+    }
+    urls
+}
+
+/// The first `/static/…` reference with the given suffix (`.js` or `.wasm`), extracted separately
+/// so the JS and WASM contracts are each pinned against their own asset.
+fn asset_with_suffix(shell: &str, suffix: &str) -> String {
+    static_asset_urls(shell)
+        .into_iter()
+        .find(|url| url.ends_with(suffix))
+        .unwrap_or_else(|| {
+            panic!("the built shell references at least one /static/…{suffix} asset")
+        })
+}
+
+/// The Trunk JS glue/wrapper asset, e.g. `/static/one_go_frontend-1c84f8ea45a3dd6.js`.
 fn first_static_asset(shell: &str) -> String {
-    let start = shell
-        .find("\"/static/")
-        .expect("the built shell references at least one /static/ asset");
-    let rest = &shell[start + 1..];
-    let end = rest.find('"').expect("asset reference is quoted");
-    rest[..end].to_string()
+    asset_with_suffix(shell, ".js")
+}
+
+/// The Trunk WASM binary, e.g. `/static/one_go_frontend-b4258c14b05e5e33_bg.wasm`.
+fn first_wasm_asset(shell: &str) -> String {
+    asset_with_suffix(shell, ".wasm")
 }
 
 // --- the SPA shell -------------------------------------------------------------
@@ -189,10 +227,56 @@ async fn a_hashed_script_declares_a_script_content_type() {
     let asset = first_static_asset(&shell.body);
     let res = get(&asset).await;
 
+    assert_eq!(res.status, StatusCode::OK, "asset {asset} missing");
     assert!(
         res.content_type().contains("javascript"),
         "{asset} declared {:?}",
         res.content_type()
+    );
+    assert_eq!(
+        res.header(header::CACHE_CONTROL.as_str()),
+        Some(IMMUTABLE),
+        "{asset} is content-hashed and may be cached forever"
+    );
+    assert!(!res.body.is_empty(), "asset {asset} came back empty");
+    assert!(
+        !res.body.contains(SHELL_MARKER),
+        "asset {asset} was served the shell instead of itself"
+    );
+}
+
+#[actix_web::test]
+async fn a_hashed_wasm_asset_is_application_wasm_and_immutable() {
+    let shell = get("/").await;
+    let asset = first_wasm_asset(&shell.body);
+    let res = get(&asset).await;
+
+    assert_eq!(res.status, StatusCode::OK, "asset {asset} missing");
+    assert_eq!(
+        res.content_type()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim(),
+        "application/wasm",
+        "{asset} declared {:?}",
+        res.content_type()
+    );
+    assert_eq!(
+        res.header(header::CACHE_CONTROL.as_str()),
+        Some(IMMUTABLE),
+        "{asset} is content-hashed and may be cached forever"
+    );
+    assert!(!res.bytes.is_empty(), "asset {asset} came back empty");
+    // The wasm magic number, so passing cannot be the shell served by mistake.
+    assert_eq!(
+        &res.bytes[..4],
+        b"\0asm",
+        "{asset} was served something that is not a wasm binary"
+    );
+    assert!(
+        !res.body.contains(SHELL_MARKER),
+        "asset {asset} was served the shell instead of itself"
     );
 }
 

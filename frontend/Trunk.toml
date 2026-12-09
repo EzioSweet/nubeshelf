@@ -1,0 +1,17 @@
+trunk-version = "0.22.2"
+
+[build]
+target = "index.html"
+dist = "dist"
+public_url = "/"
+filehash = true
+locked = true
+
+[serve]
+port = 3000
+
+[clean]
+preserve = [".gitkeep"]
+
+[[proxy]]
+backend = "http://127.0.0.1:8080/api/"

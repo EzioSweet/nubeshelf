@@ -2,8 +2,8 @@
 //!
 //! `rust-embed` reads `frontend/dist` at compile time. In a debug build it also emits its own
 //! `rerun-if-changed` lines per asset, but a release build embeds the bytes and tells cargo nothing:
-//! so after `npm run build` adds a *new* file — a font, an icon, a chunk the bundler started
-//! splitting — an incremental `cargo build --release` can ship a binary that does not contain it,
+//! so after `trunk build --release` adds a *new* file — a renamed hashed asset, say —
+//! an incremental `cargo build --release` can ship a binary that does not contain it,
 //! and the only symptom is one 404 in the browser.
 //!
 //! Watching the directory is the edge cargo cannot infer on its own: a file no source line mentions

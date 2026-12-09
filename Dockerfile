@@ -1,5 +1,5 @@
-# one-go — single-binary OneDrive drive: frontend built by Node, backend by Rust, shipped on a
-# slim Debian runtime (spec §8).
+# one-go — single-binary OneDrive drive: frontend built by Trunk (Rust/WASM), backend by Rust,
+# shipped on a slim Debian runtime (spec §8).
 #
 # THE ORDER IS THE CONTRACT. `rust-embed` reads `frontend/dist/` at *compile time* of the backend
 # crate, so the frontend stage must have produced a real bundle before `cargo build --release`
@@ -10,21 +10,30 @@
 # syntax is left at the default (no BuildKit-only features): this file builds with plain `docker build`.
 
 # ----------------------------------------------------------------------------------------------
-# 1/3 前端 — SolidJS + Rsbuild → frontend/dist
+# 1/3 前端 — Yew + Trunk → frontend/dist
 # ----------------------------------------------------------------------------------------------
-FROM node:22-alpine AS frontend
+# The full build needs a much newer Rust than the backend's MSRV (see README §2.1): the frontend
+# crate's floor is 1.84 and the pinned toolchain here is 1.99.1, matching `rust-version` in
+# frontend/Cargo.toml's toolchain story and Cargo.lock's resolution. The backend stage below
+# deliberately keeps its own image so its 1.82 MSRV contract is unchanged.
+FROM rust:1.99.1-slim-bookworm AS frontend
 
 WORKDIR /app/frontend
 
-# Dependencies first, so a source-only change reuses the npm install layer. `npm ci` needs the
-# lockfile; without it the build would silently resolve a different tree than the one tested.
-COPY frontend/package.json frontend/package-lock.json ./
-RUN npm ci
+# Trunk drives cargo for the wasm32 target and then runs wasm-bindgen/wasm-opt; both tools are
+# fetched by Trunk itself during the build. Trunk is pinned (--locked, exact version) so the
+# image builds the same tool the lockfile/config in this repo were written against (Trunk.toml
+# also declares trunk-version = "0.22.2").
+RUN rustup target add wasm32-unknown-unknown && \
+    cargo install --locked trunk --version 0.22.2
 
-# The bundle itself. `rsbuild build` writes dist/ next to the sources, which is exactly the path
-# the backend stage copies and exactly the path rust-embed's `frontend/dist/` literal expects.
-COPY frontend/ ./
-RUN npm run build
+# Manifest + lockfile + Trunk config first, then the sources: `trunk build` writes dist/ next to
+# the sources, which is exactly the path the backend stage copies and exactly the path
+# rust-embed's `frontend/dist/` literal expects. The committed dist/ (and target/) from the build
+# context are deliberately not copied — the bundle in the image is the one this stage produces.
+COPY frontend/Cargo.toml frontend/Cargo.lock frontend/index.html frontend/Trunk.toml ./
+COPY frontend/src ./src
+RUN trunk build --release --locked
 
 # ----------------------------------------------------------------------------------------------
 # 2/3 后端 — Rust + Actix → target/release/one-go

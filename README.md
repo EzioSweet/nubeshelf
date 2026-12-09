@@ -5,7 +5,7 @@
 访问模型：**默认公开完整只读**——任何人都能浏览、预览、播放和下载；管理员用认证器 App 的 6 位动态码（TOTP）登录 `/admin`，在那里可以关闭公开访问、改设置、重置认证器。没有站点口令，也没有用户名、密码或用户表。
 
 - 后端：Rust + Actix Web + sled（嵌入式 KV，存全部持久状态）
-- 前端：SolidJS + Rsbuild + TypeScript + SCSS（CSS Modules），构建产物由 `rust-embed` 打进二进制
+- 前端：Yew（Rust/WASM）+ Trunk + stylist，构建产物由 `rust-embed` 打进二进制
 - 无配置文件、无环境变量：CLI 只有 `--listen` 与 `--data-dir`（外加一个仅限本机的 `admin recovery` 维护子命令），其余设置全部走网页并写入 sled
 
 设计文档见 `docs/superpowers/specs/2026-12-01-onedrive-drive-design.md`；管理员 TOTP 与公开只读访问见 `docs/superpowers/specs/2026-12-08-admin-totp-design.md`。
@@ -45,16 +45,23 @@ one-go 用 Microsoft Graph 的授权码流程读取 OneDrive，需要你自己�
 
 **必须先构建前端，再构建/测试后端。**
 
-后端需要 **Rust 1.82 或更新**（`Cargo.toml` 里的 `rust-version`；代码用到 1.82 稳定的 `Option::is_none_or`）。更旧的工具链会在编译时报一个看不出原因的错。前端需要 Node 20+（构建镜像用 22）。
+这里有**两个不同的 Rust 版本下限，不要混**：
+
+- **后端 MSRV 是 1.82**（根目录 `Cargo.toml` 的 `rust-version`；代码用到 1.82 稳定的 `Option::is_none_or`）。只构建后端时 1.82 即可，更旧的工具链会在编译时报一个看不出原因的错。
+- **完整构建（前端 + 后端）用 Rust 1.99.1**：前端 crate（`frontend/Cargo.toml`）的 MSRV 是 1.84（Yew 0.23 等依赖的下限），而本仓库锁定用 1.99.1 工具链 + Trunk 0.22.2 构建前端，Docker 前端阶段也是这个版本。前端构建不需要 Node。
 
 ```bash
-cd frontend && npm ci && npm run build && cd ..
+# 一次性准备前端工具（已有 trunk 0.22.2 时可跳过第二行）
+rustup target add wasm32-unknown-unknown
+cargo install --locked trunk --version 0.22.2
+
+(cd frontend && trunk build --release --locked)
 cargo build --release
 ```
 
 原因：`rust-embed` 在 **编译后端 crate 时** 读取 `frontend/dist/`。顺序反了不会报错，只会得到一个页面返回 503（提示"尚未构建前端资源"）的二进制。
 
-同一件事也影响 `cargo test`：`tests/api_static.rs` 需要 `frontend/dist` 里有真实的 `index.html`，所以 **全新克隆的仓库里直接跑 `cargo test` 会失败**（实测 11 个用例返回 503）。先 `cd frontend && npm run build`，再 `cargo test`。
+同一件事也影响 `cargo test`：`tests/api_static.rs` 需要 `frontend/dist` 里有真实的 `index.html` 与 Trunk 资产（`static/*.js`、`static/*_bg.wasm`），所以 **全新克隆的仓库里直接跑 `cargo test` 会失败**（用例返回 503）。先 `(cd frontend && trunk build --release --locked)`，再 `cargo test`。
 
 ### 2.2 开发模式
 
@@ -62,17 +69,17 @@ cargo build --release
 # 终端 1：后端
 cargo run -- --listen 127.0.0.1:8080 --data-dir ./data
 
-# 终端 2：前端 dev server（代理 /api → 127.0.0.1:8080）
-cd frontend && npm run dev
+# 终端 2：前端 dev server（Trunk，代理 /api → 127.0.0.1:8080，见 frontend/Trunk.toml）
+cd frontend && trunk serve
 ```
 
-浏览器开 `http://localhost:3000`（Rsbuild 的默认端口）。改前端不用重启后端。
+浏览器开 `http://localhost:3000`（`frontend/Trunk.toml` 里 `[serve]` 的端口）。改前端不用重启后端；`trunk serve` 会在源码变化时重新构建并热重载。
 
 ### 2.3 测试
 
 ```bash
-cd frontend && npm test && npm run typecheck   # 前端：594 个用例
-cargo test                                     # 后端：452 个用例（需要先 build 前端）
+cargo test --manifest-path frontend/Cargo.toml   # 前端 Rust 测试（host 侧；WASM 专用测试可用 wasm-pack test --headless）
+cargo test                                       # 后端（需要先 build 前端）
 ```
 
 ### 2.4 release 校验（发布前跑一次）
@@ -177,7 +184,7 @@ docker build -t one-go .
 docker run -d --name one-go -p 8080:8080 -v onego:/data one-go
 ```
 
-镜像是三阶段构建（见 `Dockerfile`）：`node:22-alpine` 构建前端 → `rust:slim-bookworm` 构建后端 → `debian:bookworm-slim` 运行。前端产物在 `cargo build --release` **之前** 拷进后端构建阶段，原因同 2.1。
+镜像是三阶段构建（见 `Dockerfile`）：`rust:1.99.1-slim-bookworm`（装 wasm32 target + Trunk 0.22.2 后 `trunk build --release --locked`）构建前端 → `rust:slim-bookworm` 构建后端 → `debian:bookworm-slim` 运行。后端阶段保持原样（MSRV 1.82 的契约不变，完整构建的 1.99.1 只用于前端阶段，见 2.1）。前端产物在 `cargo build --release` **之前** 拷进后端构建阶段，原因同 2.1。
 
 运行时镜像里只有 `/usr/local/bin/one-go` 和 `ca-certificates`；`/data` 是卷，sled 数据在里面。容器以 exec 形式启动，`docker stop` 会发 SIGTERM。
 
@@ -244,13 +251,13 @@ location / {
 | 管理员设置 | `/admin`：站点标题 / Logo / 播放模式、公开访问开关、Azure 凭据与重新授权、重置认证器 |
 | 下载 | 预览浮层（以及音频播放条）里的 **下载**，走 `GET /api/stream?path=…&download=1`，保留原始文件名（`Content-Disposition: filename*=UTF-8''…`），`# ? ' % 空格 中文 emoji` 都能正确保存。文件卡片本身是一个按钮，不能再嵌一个下载按钮，所以这个操作在浮层里 |
 | 目录锁 | 目录里放一个 `.password` 文件即锁住该子树，文件内容就是口令；逐层独立解锁，签名 Cookie 记 7 天；`.password` 与所有 `.` 开头的文件在界面里隐藏。**公开访问不会绕过它** |
-| 主题 | 全部颜色/圆角/字体收敛在 `frontend/src/styles/theme.scss`，改这一个文件即可换肤；内置深色 + 亮色，切换记在 localStorage |
+| 主题 | 全部颜色/圆角/字体收敛在 `frontend/src/styles.rs`（stylist 全局样式），改这一个文件即可换肤；内置深色 + 亮色，切换记在 localStorage（键名在 `frontend/src/lib/theme.rs`，与 `frontend/index.html` 的预加载内联脚本一致） |
 
 ## 8. 手工验收清单
 
 真实凭据下的端到端验收（部署完成后自己跑一遍）：
 
-1. `(cd frontend && npm run build) && cargo build --release` 通过。
+1. `(cd frontend && trunk build --release --locked) && cargo build --release` 通过。
 2. 空目录启动：`./target/release/one-go --listen 127.0.0.1:8080 --data-dir /tmp/onego-e2e`。
 3. 浏览器打开 → `/setup` → 填真实 Azure 凭据 → **保存并绑定认证器** → 扫码 → 输 6 位动态码 → **确认并完成绑定** → 登录 Microsoft → 看到文件列表。确认前故意输错一次码：配置不应被提交，页面应停在二维码上。
 4. 关掉公开访问前，用另一个没有会话的浏览器（或无痕窗口）打开同一地址：应能浏览、预览、播放、下载。
@@ -275,7 +282,6 @@ location / {
 - **首次初始化的暴露窗口**：动态码确认之前，未配置实例的 `/setup` 和 `POST /api/setup` 对任何能访问到实例的人都是开放的——先访问到的人可以抢先绑定自己的认证器，把实例授权成他自己的微软账号（`/api/auth/*` 要管理员会话，这一点已经收紧）。**先在可信网络里完成初始化，再暴露公网**：也就是走完 `/setup`（Azure/站点设置 → 扫码 → 6 位码确认）并完成 Microsoft 授权。待绑定记录存在时，其它浏览器只会拿到 409，抢不走二维码；但这只是把窗口缩小到「第一个访问者」，不等于关掉它。
 - **认证器就是唯一凭据**：没有站点口令、没有用户名密码、没有恢复码。认证器丢了只能在本机跑 `one-go admin recovery --data-dir <dir>`（要停服务），其它任何途径都不行。重置或恢复完成后，设备上已登录的管理员会话全部失效，需要重新输动态码。
 - **公开访问默认是开的**：初始化完成后站点立刻对所有人可读。要私有化就到 `/admin` 关掉它，不要指望默认值。
-- **地址栏 hash 里出现裸 `%` 会让前端崩**：`@solidjs/router` 会对 `location.hash` 跑 `decodeURIComponent`，一个不合法的百分号序列（例如手输 `https://站点/#50%`）会抛 `URIError`，整页白屏，需要重新加载。路径与查询串已在入口处规范化修复，**hash 没有**（重写 hash 会破坏真正设置它的东西）。正常浏览不会碰到；自己往地址栏 hash 里塞裸 `%` 会。
 - **`GET /api/progress` 没有实现**（设计文档 §6.4 列了它）。单个文件的播放进度由 `GET /api/list` 的 `progress` 字段批量带回，而深链进来的文件没有 `itemId` 可问，所以这个读端点没有调用者；实现阶段把它连同测试一起删掉了，避免在安全敏感的 API 里留一条没人走的路径。写入仍是 `PUT /api/progress`。
 - **页面路由的 405 是空响应体**（只有 `Allow: GET, HEAD`）。JSON 错误信封是 `/api/*` 的契约，页面路由不是 API；`/api/*` 下的任何错误（包括未知路径、错误方法、请求体与查询串解析失败）都仍是 JSON 信封。
 - **回调地址只能替换，不能改回"留空推断"。** 一旦存了显式地址，`/admin` 里清空再保存不会把它抹掉（空值 = 保持不变）。要改回按域名推断，就把推断出来的那个地址原样填回去（字段的提示里就写着它）。

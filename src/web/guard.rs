@@ -32,8 +32,15 @@ fn first_protected_ancestor(path: &str, protected: &[String]) -> Option<String> 
     if protected.is_empty() {
         return None;
     }
-    let protected: HashSet<String> = protected.iter().map(|entry| normalized(entry)).collect();
-    let path = normalized(path);
+    // Invalid entries are dropped — the same fail direction as the settings load path, which
+    // never lets an un-normalizable entry into the list in the first place. An un-normalizable
+    // *path* matches nothing (handlers normalize before calling, so this is only the pure
+    // function's own contract).
+    let protected: HashSet<String> = protected
+        .iter()
+        .filter_map(|entry| normalized(entry))
+        .collect();
+    let path = normalized(path)?;
     // `parent_dirs` lists ancestors shallow-first; reversed, the walk is deepest-first with
     // `path` itself (checked first, above) and `/` last.
     let mut candidates = parent_dirs(&path)
@@ -55,15 +62,7 @@ pub fn filter_hidden(items: Vec<Item>) -> Vec<Item> {
 }
 
 /// Candidates and list entries share the canonical form, so `/A/b/` and `/a/b` are the same
-/// directory. Handlers pass already-normalized values, which pass through unchanged; a value
-/// `normalize_path` rejects is trimmed instead of failing the request.
-fn normalized(path: &str) -> String {
-    normalize_path(path).unwrap_or_else(|_| {
-        let trimmed = path.trim_end_matches('/');
-        if trimmed.is_empty() {
-            "/".to_string()
-        } else {
-            trimmed.to_string()
-        }
-    })
+/// directory. Handlers pass already-normalized values, which pass through unchanged.
+fn normalized(path: &str) -> Option<String> {
+    normalize_path(path).ok()
 }

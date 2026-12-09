@@ -17,7 +17,8 @@ use crate::search_index::{lock_allows_file, lock_allows_folder, name_matches, pa
 use crate::store::{
     hash_folder_password, now_secs, public_access_literal, verify_folder_password, Progress,
     Settings, StreamMode, ADMIN_LAST_TOTP_STEP_KEY, ADMIN_RECOVERY_TICKET_KEY,
-    ADMIN_SESSION_VERSION_KEY, ADMIN_TOTP_SECRET_KEY, PUBLIC_ACCESS_KEY, SITE_PASSWORD_KEY,
+    ADMIN_SESSION_VERSION_KEY, ADMIN_TOTP_SECRET_KEY, MAX_FOLDER_PASSWORD_LEN, PUBLIC_ACCESS_KEY,
+    SITE_PASSWORD_KEY,
 };
 use crate::util::{join_root, normalize_path, normalize_root_path};
 use crate::web::cookies::{
@@ -1887,7 +1888,9 @@ fn validated_root_path(value: &str) -> Result<String, ApiError> {
 /// body that still sends one is simply an unknown field. `public_access` is a real `bool` on the wire
 /// so a wrongly-typed value is a 400 from serde (see `json_error_handler`) rather than a silent
 /// coerce that would open or close the site.
-#[derive(Debug, Deserialize)]
+/// Deliberately **no** `Debug`, like [`MigrateBody`]: this body carries two live credentials
+/// (`clientSecret`, `folderPassword`), and a derived impl would print them into any `{:?}`.
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsBody {
     #[serde(default)]
@@ -1968,10 +1971,29 @@ pub async fn put_settings(
     };
     // Protected folders are normalized (and deduped/sorted) up front like `rootPath`: one bad
     // entry rejects the whole body before anything is written, and names the offending entry.
+    // The folder password's length cap is enforced here, before hashing: a password that could
+    // be set but never verified (over the cap) would lock the admin out of their own folders.
+    if body
+        .folder_password
+        .as_deref()
+        .is_some_and(|password| password.len() > MAX_FOLDER_PASSWORD_LEN)
+    {
+        return Err(ApiError::bad_request(format!(
+            "文件夹口令过长，最多 {MAX_FOLDER_PASSWORD_LEN} 字节"
+        )));
+    }
     let protected_folders = match body.protected_folders.as_deref() {
         Some(entries) => {
             let mut normalized = Vec::with_capacity(entries.len());
             for entry in entries {
+                // A blank entry is rejected, not normalized: `normalize_path("")` is `"/"`,
+                // which would silently turn a stray blank line into "protect everything" —
+                // the load path drops blanks for exactly this reason.
+                if entry.trim().is_empty() {
+                    return Err(ApiError::bad_request(format!(
+                        "受保护文件夹路径无效：{entry:?}（空条目）"
+                    )));
+                }
                 normalized.push(normalize_path(entry).map_err(|error| {
                     ApiError::bad_request(format!("受保护文件夹路径无效：{entry}（{error}）"))
                 })?);
@@ -2078,7 +2100,8 @@ pub async fn put_settings(
     Ok(no_store(HttpResponse::Ok()).json(SettingsView::new(&settings)))
 }
 
-#[derive(Debug, Deserialize)]
+/// Deliberately **no** `Debug`, like [`MigrateBody`]: the body is the visitor's folder password.
+#[derive(Deserialize)]
 pub struct UnlockBody {
     #[serde(default)]
     pub path: String,

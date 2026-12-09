@@ -128,6 +128,13 @@ fn load_protected_folders(store: &Store) -> Vec<String> {
 /// milliseconds on a modern core — invisible at unlock time, expensive for offline guessing
 /// against a leaked database.
 const FOLDER_PASSWORD_ITERATIONS: u32 = 200_000;
+/// Highest iteration count a stored hash may name and still be verified. Anything above is
+/// corrupt data, not a stronger hash (see `parse_folder_password_hash`).
+const FOLDER_PASSWORD_MAX_ITERATIONS: u32 = 1_000_000;
+/// Longest folder password, in bytes, that can be set or verified. The unlock endpoint is
+/// anonymous-reachable, so accepted password length is a work bound: past this, verification
+/// is an immediate "no match" and setting one is a 400.
+pub const MAX_FOLDER_PASSWORD_LEN: usize = 1024;
 /// Salt length for [`hash_folder_password`]; a fresh random salt per hash, so two instances (or two
 /// changes) with the same password never store the same hash.
 const FOLDER_PASSWORD_SALT_LEN: usize = 16;
@@ -155,6 +162,11 @@ pub fn hash_folder_password(password: &str) -> String {
 /// length — is simply "no match": a corrupt hash must fail closed (nobody gets in) rather than
 /// erroring the unlock endpoint open.
 pub fn verify_folder_password(password: &str, stored: &str) -> bool {
+    // Over the length cap nothing can match (the setter refuses such passwords), so fail
+    // before doing any PBKDF2 work — the cap is the work bound.
+    if password.len() > MAX_FOLDER_PASSWORD_LEN {
+        return false;
+    }
     let Some((iterations, salt, expected)) = parse_folder_password_hash(stored) else {
         return false;
     };
@@ -173,7 +185,10 @@ fn parse_folder_password_hash(stored: &str) -> Option<(u32, Vec<u8>, Vec<u8>)> {
         return None;
     }
     let iterations: u32 = parts.next()?.parse().ok()?;
-    if iterations == 0 {
+    // Bounded above as well as below: a corrupt stored value naming billions of rounds would
+    // turn every unlock attempt into a hang. The cap leaves 5x headroom over the 200k this
+    // build writes, so raising the generated count later needs no format change.
+    if iterations == 0 || iterations > FOLDER_PASSWORD_MAX_ITERATIONS {
         return None;
     }
     let salt = base64::engine::general_purpose::STANDARD
@@ -182,7 +197,12 @@ fn parse_folder_password_hash(stored: &str) -> Option<(u32, Vec<u8>, Vec<u8>)> {
     let expected = base64::engine::general_purpose::STANDARD
         .decode(parts.next()?)
         .ok()?;
-    if parts.next().is_some() || expected.len() != FOLDER_PASSWORD_DK_LEN {
+    // The salt is exactly what `hash_folder_password` writes; anything else is not a hash this
+    // build produced and is rejected rather than honored at an attacker-chosen length.
+    if parts.next().is_some()
+        || expected.len() != FOLDER_PASSWORD_DK_LEN
+        || salt.len() != FOLDER_PASSWORD_SALT_LEN
+    {
         return None;
     }
     Some((iterations, salt, expected))
@@ -197,19 +217,24 @@ fn pbkdf2_hmac_sha256(
     salt: &[u8],
     iterations: u32,
 ) -> [u8; FOLDER_PASSWORD_DK_LEN] {
-    fn prf(password: &[u8], message: &[u8]) -> [u8; 32] {
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(password).expect("hmac accepts any key length");
+    // The HMAC key schedule is built once and cloned per round. Rebuilding it per iteration
+    // would re-hash the *password* on every round (HMAC hashes keys longer than its block
+    // size), making verification cost O(iterations × password length) — an anonymous
+    // CPU-exhaustion lever through the unlock endpoint. Cloning the initialized HMAC is
+    // output-identical with O(1) setup per round.
+    let template = Hmac::<Sha256>::new_from_slice(password).expect("hmac accepts any key length");
+    fn prf(template: &Hmac<Sha256>, message: &[u8]) -> [u8; 32] {
+        let mut mac = template.clone();
         mac.update(message);
         mac.finalize().into_bytes().into()
     }
     let mut block = Vec::with_capacity(salt.len() + 4);
     block.extend_from_slice(salt);
     block.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = prf(password, &block);
+    let mut u = prf(&template, &block);
     let mut t = u;
     for _ in 1..iterations {
-        u = prf(password, &u);
+        u = prf(&template, &u);
         for (acc, value) in t.iter_mut().zip(u.iter()) {
             *acc ^= value;
         }
@@ -863,6 +888,54 @@ mod tests {
         let last = tampered.pop().unwrap();
         tampered.push(if last == 'A' { 'B' } else { 'A' });
         assert!(!verify_folder_password("folder-pw", &tampered));
+    }
+
+    /// The 1-iteration vector cannot catch a broken accumulation loop (there is no second round
+    /// to XOR), so pin a published multi-iteration vector too (c=2, same inputs).
+    #[test]
+    fn pbkdf2_hmac_sha256_matches_a_multi_iteration_vector() {
+        let dk = pbkdf2_hmac_sha256(b"password", b"salt", 2);
+        let hex: String = dk.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
+    }
+
+    /// A stored hash is data, and corrupt data must not be able to turn verification into
+    /// unbounded work: iteration counts past the cap and non-standard salt lengths do not parse.
+    #[test]
+    fn folder_password_parse_bounds_iterations_and_salt() {
+        let stored = hash_folder_password("folder-pw");
+        let mut parts: Vec<&str> = stored.split('$').collect();
+        assert_eq!(parts.len(), 4);
+
+        parts[1] = "1000001";
+        let huge_iterations = parts.join("$");
+        assert!(parse_folder_password_hash(&huge_iterations).is_none());
+
+        let mut parts: Vec<&str> = stored.split('$').collect();
+        parts[2] = "";
+        let empty_salt = parts.join("$");
+        assert!(parse_folder_password_hash(&empty_salt).is_none());
+        assert!(!verify_folder_password("folder-pw", &empty_salt));
+
+        // And a hash this build writes still parses.
+        assert!(parse_folder_password_hash(&stored).is_some());
+    }
+
+    /// Past [`MAX_FOLDER_PASSWORD_LEN`] a password can never verify, whatever hash it is
+    /// checked against — the length cap is a work bound on the anonymous unlock endpoint, and
+    /// `PUT /api/settings` refuses to set anything longer, so no legitimate password is lost.
+    #[test]
+    fn folder_password_verify_rejects_passwords_over_the_length_cap() {
+        let too_long = "a".repeat(MAX_FOLDER_PASSWORD_LEN + 1);
+        let stored = hash_folder_password(&too_long);
+        assert!(!verify_folder_password(&too_long, &stored));
+        // Exactly at the cap still verifies.
+        let at_cap = "a".repeat(MAX_FOLDER_PASSWORD_LEN);
+        let stored = hash_folder_password(&at_cap);
+        assert!(verify_folder_password(&at_cap, &stored));
     }
 
     #[test]

@@ -612,6 +612,38 @@ async fn put_settings_configures_protection_that_then_unlocks() {
     assert_eq!(f.unlock_payload(&unlocked).ver, 1);
 }
 
+/// The folder password has a length cap at both doors: setting an over-long one is a 400 (so a
+/// password that could be set can always be unlocked), a blank protected-folder entry is a 400
+/// naming it (it would otherwise normalize to `/` and lock the whole drive), and unlocking with
+/// an over-long guess is simply a wrong password.
+#[actix_web::test]
+async fn put_settings_rejects_oversized_password_and_blank_folder_entries() {
+    let f = Fixture::new().await;
+    f.authorized(true).await;
+
+    let oversized = f
+        .put_settings(json!({"folderPassword": "a".repeat(1025)}))
+        .await;
+    assert_eq!(oversized.status, StatusCode::BAD_REQUEST);
+    assert_eq!(oversized.error_code(), "bad_request");
+
+    let blank = f
+        .put_settings(json!({"protectedFolders": ["/ok", ""]}))
+        .await;
+    assert_eq!(blank.status, StatusCode::BAD_REQUEST);
+    assert_eq!(blank.error_code(), "bad_request");
+
+    // Neither attempt configured anything.
+    let res = f.unlock("/ok", "pw").await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+
+    f.protect(&["/a"], "pw").await;
+    let res = f.unlock("/a", &"a".repeat(5000)).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.error_code(), "unauthorized");
+    assert!(res.unlock_cookie().is_none());
+}
+
 /// Changing the password bumps the version: cookies minted under the old password stop working
 /// at once, the old password is refused, and the new one unlocks.
 #[actix_web::test]

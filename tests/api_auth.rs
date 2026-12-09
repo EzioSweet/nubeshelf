@@ -555,6 +555,8 @@ async fn settings_get_never_returns_the_client_secret() {
     assert_eq!(json["hasClientSecret"], true);
     assert_eq!(json["redirectUri"], CONFIGURED_REDIRECT);
     assert_eq!(json["rootPath"], "/");
+    assert_eq!(json["protectedFolders"], json!([]));
+    assert_eq!(json["hasFolderPassword"], false);
 
     let mut keys: Vec<&str> = json
         .as_object()
@@ -568,6 +570,8 @@ async fn settings_get_never_returns_the_client_secret() {
         vec![
             "clientId",
             "hasClientSecret",
+            "hasFolderPassword",
+            "protectedFolders",
             "publicAccess",
             "redirectUri",
             "rootPath",

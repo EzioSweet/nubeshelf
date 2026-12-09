@@ -2,7 +2,7 @@ use actix_web::cookie::Cookie;
 use actix_web::http::StatusCode;
 use actix_web::web::Data;
 use actix_web::{test, App};
-use nubeshelf::store::Settings;
+use nubeshelf::store::{hash_folder_password, Settings};
 use nubeshelf::util::graph_escape;
 use nubeshelf::{build_app_state_with, AppState};
 use serde_json::{json, Value};
@@ -84,6 +84,19 @@ impl Fixture {
         self.state.tokens.update_settings(&settings);
     }
 
+    /// Seeds folder protection in the in-memory settings (the state `PUT /api/settings`
+    /// publishes): `folders` guarded by one password at version 1, which is the version the
+    /// `sign_unlock` call sites below mint cookies for.
+    async fn protect(&self, folders: &[&str]) {
+        let mut settings = self.state.settings.read().await.clone();
+        settings.protected_folders =
+            folders.iter().map(|folder| folder.to_string()).collect();
+        settings.folder_password_hash = hash_folder_password("pw");
+        settings.folder_password_version = 1;
+        *self.state.settings.write().await = settings.clone();
+        self.state.tokens.update_settings(&settings);
+    }
+
     async fn mount_children(&self, dir: &str, body: Value, times: u64) {
         Mock::given(method("GET"))
             .and(request_path(children_path(dir)))
@@ -100,23 +113,6 @@ impl Fixture {
             .and(request_path(children_path(dir)))
             .respond_with(ResponseTemplate::new(500))
             .expect(0)
-            .mount(&self.server)
-            .await;
-    }
-
-    async fn mount_locked(&self, dir: &str) {
-        self.mount_probe(
-            dir,
-            ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})),
-        )
-        .await;
-    }
-
-    async fn mount_probe(&self, dir: &str, template: ResponseTemplate) {
-        Mock::given(method("GET"))
-            .and(request_path(probe_path(dir)))
-            .and(query_param("$select", "id"))
-            .respond_with(template)
             .mount(&self.server)
             .await;
     }
@@ -179,14 +175,6 @@ async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
     Res { status, body }
 }
 
-fn probe_path(dir: &str) -> String {
-    if dir == "/" {
-        "/v1.0/me/drive/root:/.password".to_string()
-    } else {
-        format!("/v1.0/me/drive/root:{}/.password", graph_escape(dir))
-    }
-}
-
 fn children_path(dir: &str) -> String {
     if dir == "/" {
         "/v1.0/me/drive/root/children".to_string()
@@ -244,7 +232,7 @@ async fn normal_listing_filters_hidden_entries() {
 async fn a_locked_ancestor_hides_the_listing_with_http_200() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_locked("/a").await;
+    f.protect(&["/a"]).await;
     f.forbid_children("/a/b").await;
 
     let res = f.get("/api/list?path=/a/b").await;
@@ -258,10 +246,10 @@ async fn a_locked_ancestor_hides_the_listing_with_http_200() {
 }
 
 #[actix_web::test]
-async fn a_directory_with_its_own_password_is_locked() {
+async fn a_directory_with_its_own_protection_is_locked() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_locked("/a").await;
+    f.protect(&["/a"]).await;
     f.forbid_children("/a").await;
 
     let res = f.get("/api/list?path=/a").await;
@@ -420,7 +408,7 @@ async fn listing_follows_the_public_access_switch() {
 async fn a_directory_lock_behaves_the_same_in_both_access_modes() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_locked("/a").await;
+    f.protect(&["/a"]).await;
     f.forbid_children("/a").await;
 
     let public = f.get("/api/list?path=/a").await;
@@ -539,14 +527,14 @@ async fn a_rejected_refresh_token_asks_for_reauthorization_without_a_401() {
 async fn an_unlocked_cookie_lifts_the_lock_on_that_directory() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_locked("/a").await;
+    f.protect(&["/a"]).await;
     f.mount_children("/a", json!({"value": [file("1", "a.txt")]}), 1)
         .await;
 
     let token = nubeshelf::web::cookies::sign_unlock(
         &f.state.secret,
         nubeshelf::web::api::unix_now() + 60,
-        &["/a".to_string()],
+        1,
     );
     let res = send(
         &f.state,
@@ -565,16 +553,16 @@ async fn an_unlocked_cookie_lifts_the_lock_on_that_directory() {
 async fn an_unlocked_ancestor_lifts_the_lock_for_its_descendants() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_locked("/a").await;
+    f.protect(&["/a"]).await;
     f.mount_children("/a/b", json!({"value": [file("1", "b.txt")]}), 1)
         .await;
 
-    // The cookie names the locked ancestor, not the request path: unlocking `/a` must also open
-    // everything reachable through it, otherwise the UI would have to unlock each child in turn.
+    // The unlock is global (the cookie carries only the password version): unlocking `/a` also
+    // opens everything under it, including descendants protected in their own right.
     let token = nubeshelf::web::cookies::sign_unlock(
         &f.state.secret,
         nubeshelf::web::api::unix_now() + 60,
-        &["/a".to_string()],
+        1,
     );
     let res = send(
         &f.state,
@@ -594,13 +582,13 @@ async fn an_unlocked_ancestor_lifts_the_lock_for_its_descendants() {
 async fn a_forged_unlocked_cookie_does_not_lift_the_lock() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_locked("/a").await;
+    f.protect(&["/a"]).await;
     f.forbid_children("/a").await;
 
     let token = nubeshelf::web::cookies::sign_unlock(
         b"other-secret",
         nubeshelf::web::api::unix_now() + 60,
-        &["/a".to_string()],
+        1,
     );
     let res = send(
         &f.state,
@@ -619,7 +607,7 @@ async fn a_forged_unlocked_cookie_does_not_lift_the_lock() {
 async fn a_locked_response_is_not_written_to_the_list_cache() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_locked("/a").await;
+    f.protect(&["/a"]).await;
     f.mount_children("/a", json!({"value": [file("1", "a.txt")]}), 1)
         .await;
 
@@ -629,7 +617,7 @@ async fn a_locked_response_is_not_written_to_the_list_cache() {
     let token = nubeshelf::web::cookies::sign_unlock(
         &f.state.secret,
         nubeshelf::web::api::unix_now() + 60,
-        &["/a".to_string()],
+        1,
     );
     let unlocked = send(
         &f.state,
@@ -662,7 +650,7 @@ async fn a_cached_listing_never_bypasses_a_lock() {
         .lists
         .insert("/a".to_string(), std::sync::Arc::new(cached))
         .await;
-    f.mount_locked("/a").await;
+    f.protect(&["/a"]).await;
     f.forbid_children("/a").await;
 
     let res = f.get("/api/list?path=/a").await;
@@ -779,19 +767,6 @@ async fn a_failed_listing_is_not_cached() {
         StatusCode::BAD_GATEWAY
     );
     assert!(f.state.caches.lists.get("/").await.is_none());
-}
-
-#[actix_web::test]
-async fn a_failed_lock_probe_never_serves_the_listing() {
-    let f = Fixture::new().await;
-    f.authorized(true).await;
-    f.mount_probe("/", ResponseTemplate::new(503).set_body_string("boom"))
-        .await;
-    f.forbid_children("/").await;
-
-    let res = f.get("/api/list?path=/").await;
-    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
-    assert_eq!(res.error_code(), "upstream");
 }
 
 #[actix_web::test]

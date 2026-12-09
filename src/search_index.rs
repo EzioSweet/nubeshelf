@@ -58,10 +58,8 @@ pub fn parent_of(path: &str) -> String {
 
 /// Whether a *file* entry may be shown when the guard reports its
 /// *parent chain* locked for this visitor. Files check the parent, never
-/// their own path: a lock lives on a directory, and probing
-/// `file/.password` would spend one uncacheable Graph round-trip per
-/// file (the guard cache is keyed by the probed path) for a decision the
-/// parent chain already makes identically.
+/// their own path: protection lives on directories, so a file is hidden
+/// exactly when an ancestor directory is protected (and not unlocked).
 pub fn lock_allows_file(entry: &SearchEntry, locked_parent: bool) -> bool {
     let _ = entry;
     !locked_parent

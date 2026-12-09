@@ -167,23 +167,16 @@ impl Fixture {
             .await;
     }
 
-    async fn mount_locked(&self, dir: &str) {
-        Mock::given(method("GET"))
-            .and(request_path(probe(dir)))
-            .and(query_param("$select", "id"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})))
-            .mount(&self.server)
-            .await;
-    }
-
-    /// A lock probe against `target` itself that fails upstream (the walk self-includes files).
-    async fn mount_probe_failure(&self, target: &str) {
-        Mock::given(method("GET"))
-            .and(request_path(probe(target)))
-            .and(query_param("$select", "id"))
-            .respond_with(ResponseTemplate::new(503).set_body_string("boom"))
-            .mount(&self.server)
-            .await;
+    /// Seeds folder protection in the in-memory settings: `folders` guarded by one password
+    /// at version 1 (the version the minted unlock cookie below carries).
+    async fn protect(&self, folders: &[&str]) {
+        let mut settings = self.state.settings.read().await.clone();
+        settings.protected_folders =
+            folders.iter().map(|folder| folder.to_string()).collect();
+        settings.folder_password_hash = nubeshelf::store::hash_folder_password("pw");
+        settings.folder_password_version = 1;
+        *self.state.settings.write().await = settings.clone();
+        self.state.tokens.update_settings(&settings);
     }
 
     async fn mount_content(&self, path: &str, body: Vec<u8>, times: u64) {
@@ -307,19 +300,6 @@ fn content(path: &str) -> String {
 
 fn thumbnails(path: &str) -> String {
     format!("{}/thumbnails", drive(path))
-}
-
-/// The `.password` probe URL for `dir`.
-///
-/// Not `drive(dir) + "/.password"`: the trailing colon in that form addresses the folder and then
-/// follows a *navigation property*, and `.password` is a sibling file. The live service rejects it with
-/// `invalidRequest`, so the marker is addressed as a path expression instead.
-fn probe(dir: &str) -> String {
-    if dir == "/" {
-        "/v1.0/me/drive/root:/.password".to_string()
-    } else {
-        format!("/v1.0/me/drive/root:{}/.password", graph_escape(dir))
-    }
 }
 
 fn partial(content_range: &str, body: &[u8]) -> ResponseTemplate {
@@ -890,7 +870,7 @@ async fn thumb_without_an_upstream_thumbnail_is_404() {
 async fn a_locked_path_is_403_locked_and_never_reaches_graph_content() {
     let f = Fixture::new().await;
     f.authorized(true, StreamMode::Proxy).await;
-    f.mount_locked("/secret").await;
+    f.protect(&["/secret"]).await;
     f.forbid_download_url("/secret/file.mp4").await;
     f.forbid_content("/secret/file.mp4").await;
     f.forbid_thumbnails("/secret/file.mp4").await;
@@ -913,14 +893,14 @@ async fn a_locked_path_is_403_locked_and_never_reaches_graph_content() {
 async fn an_unlocked_cookie_opens_the_locked_subtree() {
     let f = Fixture::new().await;
     f.authorized(true, StreamMode::Redirect).await;
-    f.mount_locked("/secret").await;
+    f.protect(&["/secret"]).await;
     f.mount_download_url("/secret/file.mp4", 1).await;
     f.forbid_cdn().await;
 
     let token = nubeshelf::web::cookies::sign_unlock(
         &f.state.secret,
         nubeshelf::web::api::unix_now() + 60,
-        &["/secret".to_string()],
+        1,
     );
     let res = send(
         &f.state,
@@ -1000,22 +980,6 @@ async fn a_missing_download_url_is_a_404_not_found() {
 
     assert_eq!(res.status, StatusCode::NOT_FOUND);
     assert_eq!(res.error_code(), "not_found");
-}
-
-#[actix_web::test]
-async fn the_lock_walk_probes_the_file_itself_and_never_fails_open() {
-    let f = Fixture::new().await;
-    f.authorized(true, StreamMode::Proxy).await;
-    // The self-inclusive walk probes the file path too; a 404 there means "no lock", anything else
-    // means we do not know — and "do not know" must not be read as unlocked.
-    f.mount_probe_failure("/movie.mp4").await;
-    f.forbid_download_url("/movie.mp4").await;
-    f.forbid_cdn().await;
-
-    let res = f.get("/api/stream?path=/movie.mp4").await;
-
-    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
-    assert_eq!(res.error_code(), "upstream");
 }
 
 #[actix_web::test]

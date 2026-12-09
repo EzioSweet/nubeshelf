@@ -279,6 +279,17 @@ impl Fixture {
             .expect("seed the admin secret");
     }
 
+    /// Seeds folder protection in the in-memory settings: `folders` guarded by one password.
+    async fn protect(&self, folders: &[&str]) {
+        let mut settings = self.state.settings.read().await.clone();
+        settings.protected_folders =
+            folders.iter().map(|folder| folder.to_string()).collect();
+        settings.folder_password_hash = nubeshelf::store::hash_folder_password("pw");
+        settings.folder_password_version = 1;
+        *self.state.settings.write().await = settings.clone();
+        self.state.tokens.update_settings(&settings);
+    }
+
     /// Answers the token endpoint with a usable access token, so a read that passes the gate really
     /// reaches Graph instead of failing 502 upstream: the *gate* must be what a refused-read
     /// assertion observes.
@@ -350,19 +361,6 @@ impl Fixture {
             .and(request_path(children_path(dir)))
             .and(query_param("$select", CHILDREN_SELECT))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .mount(&self.server)
-            .await;
-    }
-
-    /// The root carries no `.password`, so the lock walk is answered without a second mock.
-    async fn mount_unlocked_probe(&self, dir: &str) {
-        Mock::given(method("GET"))
-            .and(request_path(probe_path(dir)))
-            .and(query_param("$select", "id"))
-            .respond_with(
-                ResponseTemplate::new(404)
-                    .set_body_json(json!({"error": {"code": "itemNotFound"}})),
-            )
             .mount(&self.server)
             .await;
     }
@@ -467,17 +465,6 @@ fn children_path(dir: &str) -> String {
     }
 }
 
-fn probe_path(dir: &str) -> String {
-    if dir == "/" {
-        "/v1.0/me/drive/root:/.password".to_string()
-    } else {
-        format!(
-            "/v1.0/me/drive/root:{}/.password",
-            nubeshelf::util::graph_escape(dir)
-        )
-    }
-}
-
 fn media(id: &str, name: &str) -> Value {
     json!({"id": id, "name": name, "file": {"mimeType": "video/mp4"}, "size": 10, "video": {"height": 1}})
 }
@@ -509,7 +496,6 @@ const PRIVATE_REQUESTS: &[(&str, RequestBuilder)] = &[
 /// than failing upstream: a 502 would pass a "not 401" assertion for the wrong reason.
 async fn mount_read_endpoints(f: &Fixture) {
     f.mount_token_endpoint().await;
-    f.mount_unlocked_probe("/").await;
     f.mount_children("/", json!({"value": [media("vid", "v.mp4")]}))
         .await;
     // `/api/unlock` resolves the nearest lock first, so a directory with no lock is a 404 — still
@@ -596,12 +582,7 @@ async fn a_private_instance_requires_an_admin_session_for_reads() {
     assert_eq!(listed.json()["items"][0]["name"], "v.mp4");
 
     // A directory lock still hides its contents in both modes: public access is not "no locks".
-    Mock::given(method("GET"))
-        .and(request_path(probe_path("/secret")))
-        .and(query_param("$select", "id"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})))
-        .mount(&f.server)
-        .await;
+    f.protect(&["/secret"]).await;
     f.forbid_children("/secret").await;
     let locked = f.get_as_admin("/api/list?path=/secret").await;
     assert_eq!(locked.status, StatusCode::OK, "{}", locked.text());
@@ -1205,7 +1186,6 @@ async fn a_public_listing_carries_no_progress_even_from_a_cached_body() {
     let f = Fixture::new().await;
     f.configured(true).await;
     f.mount_token_endpoint().await;
-    f.mount_unlocked_probe("/").await;
     f.mount_children("/", json!({"value": [media("vid", "v.mp4")]}))
         .await;
 
@@ -1323,6 +1303,10 @@ async fn only_azure_credentials_revoke_the_refresh_token() {
         json!({"siteLogo": "/new.png"}),
         json!({"streamMode": "proxy"}),
         json!({"publicAccess": false}),
+        // Folder protection is not an Azure credential either: changing the list or the unified
+        // folder password must not drop the stored authorization.
+        json!({"protectedFolders": ["/a"]}),
+        json!({"folderPassword": "pw"}),
     ] {
         let res = f.put_settings(Some(&session), body.clone()).await;
         assert_eq!(res.status, StatusCode::OK, "body: {body}");
@@ -1362,6 +1346,8 @@ async fn the_settings_view_carries_the_switch_and_no_secret() {
         vec![
             "clientId",
             "hasClientSecret",
+            "hasFolderPassword",
+            "protectedFolders",
             "publicAccess",
             "redirectUri",
             "rootPath",
@@ -1373,6 +1359,9 @@ async fn the_settings_view_carries_the_switch_and_no_secret() {
     );
     assert_eq!(res.json()["publicAccess"], true);
     assert_eq!(res.json()["rootPath"], "/");
+    // Folder protection is list-plus-flag on the wire: the hash itself never leaves the store.
+    assert_eq!(res.json()["protectedFolders"], json!([]));
+    assert_eq!(res.json()["hasFolderPassword"], false);
 
     let text = res.text();
     for leak in [

@@ -143,8 +143,6 @@ fn children_path(dir: &str) -> String {
     }
 }
 
-/// The `.password` existence probe for `dir`, i.e. what `Guard::locked_at` asks the drive.
-
 fn media(id: &str, name: &str, facet: &str) -> Value {
     let mut value = json!({"id": id, "name": name, "file": {"mimeType": "video/mp4"}, "size": 10});
     value[facet] = json!({"height": 1});

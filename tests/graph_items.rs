@@ -761,44 +761,6 @@ async fn a_drive_refusing_both_links_says_so() {
 }
 
 #[tokio::test]
-async fn password_file_probe_maps_200_to_true_and_404_to_false() {
-    let fixture = Fixture::new(100).await;
-    Mock::given(method("GET"))
-        .and(path("/v1.0/me/drive/root:/locked/.password"))
-        .and(query_param("$select", "id"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})))
-        .expect(1)
-        .mount(&fixture.server)
-        .await;
-    fixture
-        .mount_json(
-            "/v1.0/me/drive/root:/open/.password",
-            404,
-            json!({"error": {"code": "itemNotFound"}}),
-            1,
-        )
-        .await;
-
-    assert!(fixture.graph.has_password_file("/locked").await.unwrap());
-    assert!(!fixture.graph.has_password_file("/open").await.unwrap());
-}
-
-#[tokio::test]
-async fn root_password_probe_uses_the_bare_root_not_a_path_expression() {
-    let fixture = Fixture::new(100).await;
-    fixture
-        .mount_json(
-            "/v1.0/me/drive/root:/.password",
-            404,
-            json!({"error": {"code": "itemNotFound"}}),
-            1,
-        )
-        .await;
-
-    assert!(!fixture.graph.has_password_file("/").await.unwrap());
-}
-
-#[tokio::test]
 async fn null_facets_are_not_treated_as_the_kind_and_broken_items_are_skipped() {
     let fixture = Fixture::new(100).await;
     fixture

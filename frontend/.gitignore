@@ -1,4 +1,4 @@
 # Build output: rust-embed reads frontend/dist/ at compile time, but the bundle itself is not
 # committed. .gitkeep keeps the folder present in a fresh clone so `cargo build` never fails.
 dist/
-node_modules/
+target/

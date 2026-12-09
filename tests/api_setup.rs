@@ -783,6 +783,40 @@ async fn an_invalid_redirect_uri_is_rejected_before_anything_is_staged() {
     assert!(!res.has_cookie(SETUP_COOKIE));
 }
 
+#[actix_web::test]
+async fn setup_rejects_an_invalid_root_path_before_staging() {
+    let f = Fixture::new().await;
+    let mut bad = setup_body();
+    bad["rootPath"] = json!("/a//b");
+    let res = f.setup(bad).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert!(
+        !f.pending_exists(),
+        "rejected setup must not stage an enrollment"
+    );
+}
+
+#[actix_web::test]
+async fn setup_stages_and_commits_the_root_path() {
+    let f = Fixture::new().await;
+    let mut body = setup_body();
+    body["rootPath"] = json!("/Media");
+    let started = f.setup(body).await;
+    assert!(
+        started.status.is_success(),
+        "start failed: {}",
+        started.text()
+    );
+    let cookie = started.cookie_value(SETUP_COOKIE);
+    let confirmed = f.confirm(Some(&cookie), &f.code()).await;
+    assert!(
+        confirmed.status.is_success(),
+        "confirm failed: {}",
+        confirmed.text()
+    );
+    assert_eq!(f.stored_settings().root_path, "/media");
+}
+
 /// Setup no longer takes a site password: the field is gone from the contract, and sending one must
 /// not smuggle a password into the staged settings.
 #[actix_web::test]

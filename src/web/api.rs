@@ -18,7 +18,7 @@ use crate::store::{
     ADMIN_LAST_TOTP_STEP_KEY, ADMIN_RECOVERY_TICKET_KEY, ADMIN_SESSION_VERSION_KEY,
     ADMIN_TOTP_SECRET_KEY, PUBLIC_ACCESS_KEY, SITE_PASSWORD_KEY,
 };
-use crate::util::{normalize_path, parent_dirs};
+use crate::util::{normalize_path, normalize_root_path, parent_dirs};
 use crate::web::cookies::{
     hmac_sha256, sign_session, sign_unlock, verify_session, verify_unlock, COOKIE_TTL_SECS,
     SESSION_COOKIE, UNLOCK_COOKIE,
@@ -550,6 +550,8 @@ pub struct SetupBody {
     #[serde(default)]
     pub site_logo: String,
     #[serde(default)]
+    pub root_path: String,
+    #[serde(default)]
     pub stream_mode: String,
 }
 
@@ -667,7 +669,7 @@ fn internal_store(prefix: &'static str) -> impl Fn(anyhow::Error) -> ApiError {
 /// The "blank means keep" rule for the client secret is unchanged from the old single-phase setup: the
 /// wizard renders both secret fields blank because neither is ever echoed back, so a re-run must not
 /// wipe a stored credential. On a virgin install there is nothing to keep, which is the common case.
-fn staged_settings(body: SetupBody, current: &Settings) -> Settings {
+fn staged_settings(body: SetupBody, current: &Settings, root_path: String) -> Settings {
     let keep_if_empty = |stored: &str, submitted: String| {
         if submitted.is_empty() {
             stored.to_string()
@@ -683,7 +685,7 @@ fn staged_settings(body: SetupBody, current: &Settings) -> Settings {
         public_access: true,
         stream_mode: StreamMode::parse(&body.stream_mode).unwrap_or(StreamMode::Redirect),
         site_logo: body.site_logo,
-        root_path: current.root_path.clone(),
+        root_path,
         tenant: if body.tenant.is_empty() {
             DEFAULT_TENANT.to_string()
         } else {
@@ -723,6 +725,7 @@ pub async fn setup(
     if !body.redirect_uri.is_empty() {
         validate_redirect_uri(&body.redirect_uri)?;
     }
+    let root_path = validated_root_path(&body.root_path)?;
     // An expired record is dropped first: it cannot be confirmed, so it must not hold the slot.
     admin::clear_expired_pending(&state.store).map_err(internal_store("读取绑定状态失败"))?;
     if admin::load_pending(&state.store)
@@ -737,7 +740,7 @@ pub async fn setup(
     }
 
     let current = settings_snapshot(&state).await;
-    let settings = staged_settings(body, &current);
+    let settings = staged_settings(body, &current, root_path);
     let secret = admin::new_secret();
     let token = admin::random_token();
     // The version is read now, not at commit time: it is the version a human was shown a QR against,
@@ -1771,6 +1774,7 @@ pub async fn auth_callback(
 struct SettingsView {
     site_title: String,
     site_logo: String,
+    root_path: String,
     /// Whether anonymous visitors may read files. Directory locks still apply in both modes.
     public_access: bool,
     stream_mode: &'static str,
@@ -1786,6 +1790,7 @@ impl SettingsView {
         Self {
             site_title: settings.site_title.clone(),
             site_logo: settings.site_logo.clone(),
+            root_path: settings.root_path.clone(),
             public_access: settings.public_access,
             stream_mode: settings.stream_mode.as_str(),
             tenant: settings.tenant.clone(),
@@ -1835,6 +1840,12 @@ fn validate_redirect_uri(value: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// A root folder must be a path the same normalization accepts; blank reads as the drive root.
+fn validated_root_path(value: &str) -> Result<String, ApiError> {
+    normalize_root_path(value)
+        .map_err(|error| ApiError::bad_request(format!("根文件夹路径无效：{error}")))
+}
+
 /// Every field is optional so a partial update never erases what it did not mention.
 ///
 /// `site_password` is gone: the site password is not a credential the product has any more, and a
@@ -1848,6 +1859,8 @@ pub struct SettingsBody {
     site_title: Option<String>,
     #[serde(default)]
     site_logo: Option<String>,
+    #[serde(default)]
+    root_path: Option<String>,
     #[serde(default)]
     public_access: Option<bool>,
     #[serde(default)]
@@ -1907,6 +1920,10 @@ pub async fn put_settings(
     {
         validate_redirect_uri(value)?;
     }
+    let root_path = match body.root_path.as_deref() {
+        Some(value) => Some(validated_root_path(value)?),
+        None => None,
+    };
 
     // From here to the end of the handler the mutation is serialised: the snapshot below, the sled
     // writes, the refresh-token delete and the in-memory publish must all belong to one writer, or
@@ -1920,6 +1937,9 @@ pub async fn put_settings(
     }
     if let Some(value) = body.site_logo {
         settings.site_logo = value;
+    }
+    if let Some(value) = root_path {
+        settings.root_path = value;
     }
     // The switch is presentation, not a credential: an admin may close their own site, and that
     // must never invalidate the OneDrive authorization the way a new client secret does.

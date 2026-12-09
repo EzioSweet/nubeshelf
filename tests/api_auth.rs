@@ -554,6 +554,7 @@ async fn settings_get_never_returns_the_client_secret() {
     assert_eq!(json["clientId"], CLIENT_ID);
     assert_eq!(json["hasClientSecret"], true);
     assert_eq!(json["redirectUri"], CONFIGURED_REDIRECT);
+    assert_eq!(json["rootPath"], "/");
 
     let mut keys: Vec<&str> = json
         .as_object()
@@ -569,6 +570,7 @@ async fn settings_get_never_returns_the_client_secret() {
             "hasClientSecret",
             "publicAccess",
             "redirectUri",
+            "rootPath",
             "siteLogo",
             "siteTitle",
             "streamMode",
@@ -756,6 +758,44 @@ async fn settings_put_changing_only_the_title_keeps_the_refresh_token() {
             "body: {body}"
         );
     }
+}
+
+#[actix_web::test]
+async fn put_settings_root_path_normalizes_persists_and_keeps_the_token() {
+    let fx = Fixture::new().await;
+    fx.configured("").await;
+    fx.seed_refresh_token();
+    let session = fx.session();
+    let res = fx
+        .put_settings(Some(&session), json!({ "rootPath": " /Photos/2024/ " }))
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json()["rootPath"], "/photos/2024");
+    assert_eq!(fx.stored_settings().root_path, "/photos/2024");
+    // 改根不是凭据变更：授权不掉
+    assert_eq!(fx.stored_refresh_token().as_deref(), Some("rt1"));
+    // 清空 = 改回全盘
+    let res = fx
+        .put_settings(Some(&session), json!({ "rootPath": "" }))
+        .await;
+    assert_eq!(res.json()["rootPath"], "/");
+    assert_eq!(fx.stored_settings().root_path, "/");
+}
+
+#[actix_web::test]
+async fn put_settings_rejects_an_invalid_root_path_without_writing_anything() {
+    let fx = Fixture::new().await;
+    fx.configured("").await;
+    let before = fx.stored_settings();
+    let res = fx
+        .put_settings(
+            Some(&fx.session()),
+            json!({ "siteTitle": "不应写入", "rootPath": "/a/../b" }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert_eq!(fx.stored_settings().site_title, before.site_title);
+    assert_eq!(fx.stored_settings().root_path, before.root_path);
 }
 
 /// The site password is gone from the wire: a body that still sends one is simply not a field any

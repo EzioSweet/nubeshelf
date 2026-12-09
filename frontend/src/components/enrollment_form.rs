@@ -10,10 +10,11 @@
 //! **The secret never reaches the DOM.** [`Enrollment`] carries exactly two
 //! fields — the QR as a data URL and the expiry — because the backend
 //! renders the QR from the provisioning URI and then drops that URI. The
-//! `<img>` source and the formatted expiry line below are the only places
-//! enrollment data appears: there is deliberately no copy-this-in affordance
-//! and no attribute carrying the data URL anywhere a script could read it
-//! back as a second rendering of the second factor.
+//! `<img>` source is the only place enrollment data appears (the expiry
+//! instant itself is never rendered; the hint below states the lifetime in
+//! words, as the old component did): there is deliberately no copy-this-in
+//! affordance and no attribute carrying the data URL anywhere a script
+//! could read it back as a second rendering of the second factor.
 //!
 //! Ownership: this form owns the *field* only. The caller owns the request —
 //! it receives the normalized code through `on_confirm`, drives `busy`, and
@@ -23,7 +24,6 @@
 
 use stylist::css;
 use stylist::Style;
-use time::OffsetDateTime;
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
 
@@ -52,22 +52,6 @@ pub struct EnrollmentFormProps {
     pub on_cancel: Option<Callback<()>>,
 }
 
-/// The enrollment expiry as `YYYY-MM-DD HH:MM` (UTC), or `""` for an instant
-/// the calendar cannot name.
-pub fn format_expiry(expires_at: i64) -> String {
-    match OffsetDateTime::from_unix_timestamp(expires_at) {
-        Ok(instant) => format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}",
-            instant.year(),
-            instant.month() as u8,
-            instant.day(),
-            instant.hour(),
-            instant.minute()
-        ),
-        Err(_) => String::new(),
-    }
-}
-
 fn enrollment_form_style() -> Style {
     Style::new(css!(
         r##"
@@ -85,8 +69,7 @@ fn enrollment_form_style() -> Style {
             font-weight: 600;
         }
 
-        & .hint,
-        & .expiry {
+        & .hint {
             margin: 0;
             color: var(--muted);
             font-size: 0.85rem;
@@ -294,13 +277,6 @@ pub fn enrollment_form(props: &EnrollmentFormProps) -> Html {
         html! { <div class="error" role="alert">{ props.error.clone() }</div> }
     };
 
-    let expiry = format_expiry(props.enrollment.expires_at);
-    let expiry_line = if expiry.is_empty() {
-        Html::default()
-    } else {
-        html! { <p class="expiry">{ format!("到期时间：{expiry}（UTC）") }</p> }
-    };
-
     html! {
         <section class={style.get_class_name().to_string()}>
             <h2 class="title">{ "绑定管理员认证器" }</h2>
@@ -311,15 +287,14 @@ pub fn enrollment_form(props: &EnrollmentFormProps) -> Html {
             </p>
 
             <div class="qr-box">
-                // The one place enrollment data appears besides the expiry
-                // line: the server-rendered QR as an image data URL.
+                // The one place enrollment data appears: the server-rendered
+                // QR as an image data URL.
                 <img
                     class="qr"
                     src={props.enrollment.qr_data_url.clone()}
                     alt="管理员认证器绑定二维码"
                 />
             </div>
-            { expiry_line }
 
             <form class="form" onsubmit={on_submit}>
                 <label class="label" for="enrollment-code">{ "6 位动态码" }</label>
@@ -346,18 +321,5 @@ pub fn enrollment_form(props: &EnrollmentFormProps) -> Html {
                 </div>
             </form>
         </section>
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn format_expiry_names_the_instant_in_utc() {
-        assert_eq!(format_expiry(1_893_456_000), "2030-01-01 00:00");
-        assert_eq!(format_expiry(0), "1970-01-01 00:00");
-        // Out-of-calendar instants degrade to no line rather than a panic.
-        assert_eq!(format_expiry(i64::MAX), "");
     }
 }

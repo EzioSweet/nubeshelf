@@ -102,7 +102,7 @@ fn type_into(input: &web_sys::HtmlInputElement, value: &str) {
 fn sample_enrollment() -> Enrollment {
     Enrollment {
         qr_data_url: "data:image/png;base64,QRDATA".to_string(),
-        // 2030-01-01T00:00:00Z — a fixed instant the expiry line must name.
+        // 2030-01-01T00:00:00Z — a fixed instant that must never appear.
         expires_at: 1_893_456_000,
     }
 }
@@ -134,7 +134,13 @@ async fn enrollment_form_normalizes_fullwidth_gates_submit_and_clears_after_conf
         text.contains("过期后需要重新开始"),
         "expiry hint missing: {text}"
     );
-    assert!(text.contains("2030-01-01"), "expiry date missing: {text}");
+    // The expiry instant itself is NOT enrollment data for the DOM: the old
+    // UI's only expiry affordance is the relative hint above. Neither the
+    // formatted date nor the raw unix seconds may appear anywhere.
+    assert!(
+        !text.contains("2030-01-01") && !root.inner_html().contains("1893456000"),
+        "expiry instant must not reach the DOM: {text}"
+    );
     assert!(
         !text.to_lowercase().contains("otpauth"),
         "DOM must never name the provisioning URI: {text}"
@@ -145,8 +151,9 @@ async fn enrollment_form_normalizes_fullwidth_gates_submit_and_clears_after_conf
         root.inner_html()
     );
 
-    // The QR reaches the DOM only as the <img> data URL (plus the expiry
-    // line above) — never as a link, attribute or copyable text.
+    // The QR reaches the DOM only as the <img> data URL — never as a link,
+    // attribute or copyable text. That img src is the sole representation
+    // of enrollment data on the page.
     let img = root
         .query_selector("img")
         .unwrap()

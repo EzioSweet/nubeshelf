@@ -147,6 +147,37 @@ pub enum Route {
     Browser { path: String },
 }
 
+/// The query key the open preview lives under (`?preview=<drive path>`).
+pub const PREVIEW_PARAM: &str = "preview";
+
+/// The preview path a raw query string names, or `None` when no preview is open.
+///
+/// Reads the *first* `preview` value (a hand-typed URL may repeat the key); an
+/// empty value counts as closed, mirroring the old overlay's close-by-emptying.
+pub fn preview_path_from_query(query: &str) -> Option<String> {
+    // form_urlencoded decodes `+` back to a space and `%XX` back to bytes —
+    // the exact inverse of `preview_query_string`, like the old pair
+    // (`URLSearchParams` out, router query record in).
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if key == PREVIEW_PARAM {
+            return if value.is_empty() {
+                None
+            } else {
+                Some(value.into_owned())
+            };
+        }
+    }
+    None
+}
+
+/// The `preview=…` query string for `preview`, form-urlencoded like the API
+/// client builds its queries (`+` for a space, everything else escaped).
+pub fn preview_query_string(preview: &str) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair(PREVIEW_PARAM, preview);
+    serializer.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +347,49 @@ mod tests {
         );
         assert_eq!(Route::Setup.to_path(), "/setup");
         assert_eq!(Route::Root.to_path(), "/");
+    }
+
+    #[test]
+    fn route_splat_is_percent_decoded_by_yew_router() {
+        // yew-router decodes splat params on recognize and encodes on
+        // to_path, so BrowserView joins the splat instead of decoding again
+        // (a second decode would corrupt a name literally containing %20).
+        assert_eq!(
+            Route::recognize("/%E7%9B%B8%E5%86%8C/2024"),
+            Some(Route::Browser {
+                path: "相册/2024".to_string()
+            })
+        );
+        assert_eq!(
+            Route::recognize("/My%2520Photos"),
+            Some(Route::Browser {
+                path: "My%20Photos".to_string()
+            })
+        );
+        assert_eq!(
+            Route::Browser {
+                path: "相册/100% #1".to_string()
+            }
+            .to_path(),
+            "/%E7%9B%B8%E5%86%8C/100%25%20%231"
+        );
+    }
+
+    #[test]
+    fn preview_query_round_trip_and_first_value_wins() {
+        let nasty = "/相册/100% #1.mp4";
+        let query = preview_query_string(nasty);
+        assert_eq!(preview_path_from_query(&query), Some(nasty.to_string()));
+        assert_eq!(
+            preview_path_from_query("preview=%2F%E7%9B%B8%E5%86%8C%2Fa.jpg"),
+            Some("/相册/a.jpg".to_string())
+        );
+        assert_eq!(
+            preview_path_from_query("preview=/a.jpg&preview=/b.jpg"),
+            Some("/a.jpg".to_string())
+        );
+        assert_eq!(preview_path_from_query("preview="), None);
+        assert_eq!(preview_path_from_query(""), None);
+        assert_eq!(preview_path_from_query("other=1"), None);
     }
 }

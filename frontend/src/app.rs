@@ -9,9 +9,9 @@
 //! once — in particular the browser placeholder is not mounted before the
 //! decision, so no listing call can fire for a path the instance cannot serve.
 //!
-//! The views themselves are placeholders in this task: `BrowserView`,
-//! `AdminView`, `SetupView` and `AuthorizeView` land in their own tasks and
-//! replace the one-line mains in `switch_route`.
+//! `BrowserView` is the real drive browser; `AdminView`, `SetupView` and
+//! `AuthorizeView` are still one-line placeholders in `switch_route` until
+//! their own tasks land.
 
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -20,6 +20,7 @@ use crate::api::post_logout;
 use crate::route::{landing_redirect, resolve_landing, Route};
 use crate::state::{use_site_store, SiteStore};
 use crate::styles::GlobalTheme;
+use crate::views::browser_view::BrowserView;
 
 /// The route a guard target string names. `landing_redirect` only ever
 /// answers with a gate route or `/`, so anything else is the root.
@@ -48,19 +49,17 @@ fn login_redirect() -> Html {
 }
 
 /// One placeholder per route, replaced by the real views in later tasks.
-fn browser_placeholder(path: &str) -> Html {
-    html! { <main>{ format!("BrowserView（迁移中）: {path}") }</main> }
-}
-
+/// The browser is real since the drive-browser task: `Root` and the
+/// catch-all both mount it (with an empty splat at the root).
 fn switch_route(route: Route) -> Html {
     match route {
-        Route::Root => browser_placeholder("/"),
+        Route::Root => html! { <BrowserView path={String::new()} /> },
         Route::Setup => html! { <main>{"SetupView（迁移中）"}</main> },
         Route::Admin => html! { <main>{"AdminView（迁移中）"}</main> },
         Route::AdminRecover => html! { <main>{"AdminView recover（迁移中）"}</main> },
         Route::Login => html! { <LoginRedirect /> },
         Route::Authorize => html! { <main>{"AuthorizeView（迁移中）"}</main> },
-        Route::Browser { path } => browser_placeholder(&path),
+        Route::Browser { path } => html! { <BrowserView path={path} /> },
     }
 }
 

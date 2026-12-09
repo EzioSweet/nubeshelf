@@ -9,6 +9,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sled::Db;
 
 use crate::admin::RecoveryTicket;
+use crate::util::normalize_root_path;
 
 const SESSION_SECRET_KEY: &str = "meta:session_secret";
 /// Length of the HMAC session key; anything else stored under `meta:session_secret` is corrupt.
@@ -16,6 +17,8 @@ const SESSION_SECRET_LEN: usize = 32;
 
 /// Whether anonymous visitors may read the drive. Stored as the literal `true` / `false`.
 pub(crate) const PUBLIC_ACCESS_KEY: &str = "meta:public_access";
+/// The configured root folder, stored as a normalized drive path; `"/"` is the whole drive.
+pub(crate) const ROOT_PATH_KEY: &str = "meta:root_path";
 /// Monotonic admin session version; bumping it invalidates every cookie minted before the bump.
 pub(crate) const ADMIN_SESSION_VERSION_KEY: &str = "meta:admin_session_version";
 /// Base32 TOTP secret of the single admin; absent until enrollment completes.
@@ -86,6 +89,10 @@ impl StreamMode {
     }
 }
 
+fn default_root_path() -> String {
+    "/".to_string()
+}
+
 /// serde is implemented for **persistence only**: Task 3 stores a whole pending `Settings` inside the
 /// enrollment record, so it can be committed in one sled batch alongside the TOTP secret. It must
 /// never be serialised into a response — the struct carries the site password and the Azure client
@@ -100,6 +107,9 @@ pub struct Settings {
     pub public_access: bool,
     pub stream_mode: StreamMode,
     pub site_logo: String,
+    /// The folder the browser sees as its root, as a normalized drive path; "/" is the whole drive.
+    #[serde(default = "default_root_path")]
+    pub root_path: String,
     pub tenant: String,
     pub client_id: String,
     pub client_secret: String,
@@ -124,6 +134,7 @@ impl fmt::Debug for Settings {
             .field("public_access", &self.public_access)
             .field("stream_mode", &self.stream_mode)
             .field("site_logo", &self.site_logo)
+            .field("root_path", &self.root_path)
             .field("tenant", &self.tenant)
             .field("client_id", &self.client_id)
             .field(
@@ -143,6 +154,7 @@ impl Default for Settings {
             public_access: true,
             stream_mode: StreamMode::Redirect,
             site_logo: String::new(),
+            root_path: "/".to_string(),
             tenant: "organizations".to_string(),
             client_id: String::new(),
             client_secret: String::new(),
@@ -184,6 +196,12 @@ impl Settings {
             site_logo: store
                 .get_str("meta:site_logo")?
                 .unwrap_or(default.site_logo),
+            root_path: match store.get_str(ROOT_PATH_KEY)? {
+                Some(value) => {
+                    normalize_root_path(&value).unwrap_or_else(|_| default.root_path.clone())
+                }
+                None => default.root_path.clone(),
+            },
             tenant: store
                 .get_str("meta:azure_tenant")?
                 .unwrap_or(default.tenant),
@@ -199,7 +217,7 @@ impl Settings {
         })
     }
 
-    /// The nine settings keys, as one sled batch.
+    /// The ten settings keys, as one sled batch.
     ///
     /// Callers pass the batch they are already filling — Task 3 commits settings together with the
     /// enrollment record — so the whole set lands in a single write. `save` is the plain case.
@@ -212,6 +230,7 @@ impl Settings {
         );
         batch.insert(b"meta:stream_mode", self.stream_mode.as_str().as_bytes());
         batch.insert(b"meta:site_logo", self.site_logo.as_bytes());
+        batch.insert(ROOT_PATH_KEY.as_bytes(), self.root_path.as_bytes());
         batch.insert(b"meta:azure_tenant", self.tenant.as_bytes());
         batch.insert(b"meta:azure_client_id", self.client_id.as_bytes());
         batch.insert(b"meta:azure_client_secret", self.client_secret.as_bytes());
@@ -644,6 +663,7 @@ mod tests {
             public_access: false,
             stream_mode: StreamMode::Proxy,
             site_logo: "/logo.png".into(),
+            root_path: "/".into(),
             tenant: "consumers".into(),
             client_id: "cid".into(),
             client_secret: "secret".into(),
@@ -669,6 +689,7 @@ mod tests {
         assert_eq!(st.client_id, "");
         assert_eq!(st.client_secret, "");
         assert_eq!(st.redirect_uri, "");
+        assert_eq!(st.root_path, "/");
     }
 
     #[test]
@@ -680,6 +701,7 @@ mod tests {
             public_access: false,
             stream_mode: StreamMode::Proxy,
             site_logo: "/logo.png".into(),
+            root_path: "/".into(),
             tenant: "consumers".into(),
             client_id: "cid".into(),
             client_secret: "secret".into(),
@@ -691,6 +713,43 @@ mod tests {
         }
         let s = store(d.path());
         assert_eq!(Settings::load(&s).unwrap(), saved);
+    }
+
+    #[test]
+    fn root_path_defaults_and_missing_key_is_slash() {
+        assert_eq!(Settings::default().root_path, "/");
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        assert_eq!(Settings::load(&s).unwrap().root_path, "/");
+        // 空串与损坏值同样回退 "/"，不能起不来服务
+        s.set_str("meta:root_path", "").unwrap();
+        assert_eq!(Settings::load(&s).unwrap().root_path, "/");
+        s.set_str("meta:root_path", "/a/../b").unwrap();
+        assert_eq!(Settings::load(&s).unwrap().root_path, "/");
+        // 合法但未归一的存量值在读出时归一
+        s.set_str("meta:root_path", "/Photos/2024/").unwrap();
+        assert_eq!(Settings::load(&s).unwrap().root_path, "/photos/2024");
+    }
+
+    #[test]
+    fn root_path_roundtrips_through_save_load_and_json() {
+        let saved = Settings {
+            root_path: "/photos/2024".into(),
+            ..Settings::default()
+        };
+        let d = tempfile::tempdir().unwrap();
+        {
+            let s = store(d.path());
+            saved.save(&s).unwrap();
+        }
+        let s = store(d.path());
+        assert_eq!(Settings::load(&s).unwrap(), saved);
+        // 待绑定记录里的旧 JSON（无 root_path 字段）解码为 "/"
+        let legacy: Settings = serde_json::from_str(
+            r#"{"site_title":"t","site_password":"","public_access":true,"stream_mode":"redirect","site_logo":"","tenant":"organizations","client_id":"","client_secret":"","redirect_uri":""}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.root_path, "/");
     }
 
     #[test]
@@ -867,7 +926,7 @@ mod tests {
     /// The point of the batch: one `save` lands as a single write, so a reader can never observe a
     /// settings set made of some old keys and some new ones.
     #[test]
-    fn save_writes_all_nine_settings_keys() {
+    fn save_writes_all_ten_settings_keys() {
         let d = tempfile::tempdir().unwrap();
         let s = store(d.path());
         Settings::default().save(&s).unwrap();
@@ -886,6 +945,7 @@ mod tests {
                 "meta:azure_redirect_uri",
                 "meta:azure_tenant",
                 "meta:public_access",
+                "meta:root_path",
                 "meta:site_logo",
                 "meta:site_password",
                 "meta:site_title",

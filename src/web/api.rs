@@ -678,6 +678,7 @@ fn staged_settings(body: SetupBody, current: &Settings) -> Settings {
         public_access: true,
         stream_mode: StreamMode::parse(&body.stream_mode).unwrap_or(StreamMode::Redirect),
         site_logo: body.site_logo,
+        root_path: current.root_path.clone(),
         tenant: if body.tenant.is_empty() {
             DEFAULT_TENANT.to_string()
         } else {

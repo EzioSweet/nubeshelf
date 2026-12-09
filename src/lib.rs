@@ -27,7 +27,7 @@ pub struct AppState {
     /// snapshot, write sled, publish the in-memory copy — so two concurrent callers cannot
     /// interleave.
     ///
-    /// `Settings::save` applies its nine keys as one sled batch, so a reader can no longer see a
+    /// `Settings::save` applies its ten keys as one sled batch, so a reader can no longer see a
     /// title from this write next to credentials from the last one. The lock is still needed because
     /// the writer computes `credentials_changed` from a snapshot taken *before* it writes: two writes
     /// that overlap can still decide the refresh-token delete from a stale view — the worst failure

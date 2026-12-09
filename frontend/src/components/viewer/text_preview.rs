@@ -77,6 +77,13 @@ fn default_mode(path: &str) -> PreviewMode {
 fn text_preview_style() -> Style {
     Style::new(css!(
         r##"
+        /* Definite root size, same reason as PdfPreview: without it the
+           `.box` percentage height resolves against an auto height and
+           long bodies grow past the stage instead of scrolling. */
+        width: 100%;
+        height: 100%;
+        min-height: 0;
+
         & .box {
             width: 100%;
             height: 100%;

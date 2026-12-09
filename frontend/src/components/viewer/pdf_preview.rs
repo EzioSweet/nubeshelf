@@ -29,6 +29,14 @@ pub struct PdfPreviewProps {
 fn pdf_preview_style() -> Style {
     Style::new(css!(
         r##"
+        /* The root must be definite-sized: the `.box`/`.frame` percentage
+           chain against an auto-sized flex item collapses to the iframe's
+           intrinsic 300×150, leaving the stage's margins showing on the
+           sides. */
+        width: 100%;
+        height: 100%;
+        min-height: 0;
+
         & .box {
             width: 100%;
             height: 100%;

@@ -76,6 +76,13 @@ pub struct VideoPlayerProps {
 fn video_player_style() -> Style {
     Style::new(css!(
         r##"
+        /* Definite root size, same reason as PdfPreview: without it the
+           `.box`/`.player` percentage chain collapses to intrinsic
+           sizing against the stage's auto-sized flex item. */
+        width: 100%;
+        height: 100%;
+        min-height: 0;
+
         & .box {
             position: relative;
             display: flex;

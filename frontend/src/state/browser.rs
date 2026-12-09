@@ -179,8 +179,25 @@ pub fn failure_state(requested: &str, kind: FailureKind, message: String) -> Bro
 /// failures where every endpoint refuses. A *generic* listing failure is not
 /// on the list: a folder whose listing timed out can still hold a perfectly
 /// readable file, and each viewer reports its own failure honestly.
-pub fn preview_to_show(state: &BrowserState, preview: Option<String>) -> Option<String> {
+///
+/// `drive_path` is the route's directory. The preview is only resolved
+/// while the state's directory *is* the route's: during a navigation the
+/// state still holds the previous directory's listing (`begin_load` keeps
+/// it on screen, and the route changes before the load effect runs), so
+/// resolving against it could bind a same-named file in the old directory —
+/// wrong resume seek, heart snapshot and progress reports. The overlay is
+/// therefore suppressed until the listing lands; a failure lands on the
+/// requested path (`failure_state`), so a generic-failure deep-link preview
+/// still appears.
+pub fn preview_to_show(
+    state: &BrowserState,
+    preview: Option<String>,
+    drive_path: &str,
+) -> Option<String> {
     let path = preview?;
+    if normalize_drive_path(&state.path) != normalize_drive_path(drive_path) {
+        return None;
+    }
     if state.locked_at.is_some() {
         return None;
     }
@@ -577,12 +594,12 @@ mod tests {
     fn preview_suppression_rules() {
         let mut state = initial_browser_state();
         assert_eq!(
-            preview_to_show(&state, Some("/相册/a.jpg".to_string())),
+            preview_to_show(&state, Some("/相册/a.jpg".to_string()), "/"),
             Some("/相册/a.jpg".to_string())
         );
         state.failure = Some(FailureKind::Generic);
         assert_eq!(
-            preview_to_show(&state, Some("/相册/a.jpg".to_string())),
+            preview_to_show(&state, Some("/相册/a.jpg".to_string()), "/"),
             Some("/相册/a.jpg".to_string()),
             "generic failure still allows preview"
         );
@@ -593,7 +610,7 @@ mod tests {
         ] {
             state.failure = Some(kind);
             assert_eq!(
-                preview_to_show(&state, Some("/相册/a.jpg".to_string())),
+                preview_to_show(&state, Some("/相册/a.jpg".to_string()), "/"),
                 None,
                 "{kind:?}"
             );
@@ -601,11 +618,58 @@ mod tests {
         state.failure = None;
         state.locked_at = Some("/相册".to_string());
         assert_eq!(
-            preview_to_show(&state, Some("/相册/a.jpg".to_string())),
+            preview_to_show(&state, Some("/相册/a.jpg".to_string()), "/"),
             None
         );
         state.locked_at = None;
-        assert_eq!(preview_to_show(&state, None), None);
+        assert_eq!(preview_to_show(&state, None, "/"), None);
+    }
+
+    #[test]
+    fn preview_gated_while_loading_a_different_directory() {
+        // A panel handoff / deep link writes dir+preview in one navigation,
+        // but the listing for the new directory is still in flight and the
+        // state still holds the previous directory's items. Resolving the
+        // preview against those items would bind a same-named file in the
+        // old directory.
+        let loading_old = BrowserState {
+            path: "/旧".to_string(),
+            items: vec![item("a.jpg")],
+            loading: true,
+            ..initial_browser_state()
+        };
+        assert_eq!(
+            preview_to_show(&loading_old, Some("/新/a.jpg".to_string()), "/新"),
+            None,
+            "loading a different directory must suppress the overlay"
+        );
+        // Same directory still loading (a reload): the preview stays.
+        assert_eq!(
+            preview_to_show(&loading_old, Some("/旧/a.jpg".to_string()), "/旧"),
+            Some("/旧/a.jpg".to_string())
+        );
+        // The route's trailing slash spelling is the same directory.
+        assert_eq!(
+            preview_to_show(&loading_old, Some("/旧/a.jpg".to_string()), "/旧/"),
+            Some("/旧/a.jpg".to_string())
+        );
+        // A generic failure lands on the requested path, so a deep-link
+        // preview into the failed directory still appears.
+        let failed = failure_state("/新", FailureKind::Generic, "读取失败".to_string());
+        assert_eq!(
+            preview_to_show(&failed, Some("/新/a.jpg".to_string()), "/新"),
+            Some("/新/a.jpg".to_string())
+        );
+        // Not loading yet (the route changed but the load effect has not
+        // run): still another directory's listing, still suppressed.
+        let idle_old = BrowserState {
+            loading: false,
+            ..loading_old.clone()
+        };
+        assert_eq!(
+            preview_to_show(&idle_old, Some("/新/a.jpg".to_string()), "/新"),
+            None
+        );
     }
 
     #[test]

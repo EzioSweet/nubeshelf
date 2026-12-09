@@ -231,6 +231,79 @@ async fn video_element_has_native_controls_and_no_autoplay() {
 }
 
 #[wasm_bindgen_test]
+async fn video_error_text_clears_when_playback_recovers() {
+    let slot: PathSlot = Rc::new(RefCell::new(None));
+    let open_slot: Rc<RefCell<Option<Callback<()>>>> = Rc::new(RefCell::new(None));
+    let root = root_with_id("media-video-recover-root");
+    let handle = yew::Renderer::<VideoHarness>::with_root_and_props(
+        root.clone().into(),
+        VideoHarnessProps {
+            start_path: "/相册/clip.mp4".to_string(),
+            slot,
+            open_slot,
+            progress: None,
+        },
+    )
+    .render();
+    ticks(20).await;
+
+    let video = video_el(&root);
+    let el: web_sys::Element = video.clone().into();
+    dispatch_event(&el, "error");
+    ticks(20).await;
+    let text = root.text_content().unwrap_or_default();
+    assert!(
+        text.contains("视频无法播放"),
+        "error must be stated after an error event: {text}"
+    );
+
+    // A later successful play is the recovery: the error text must go, not
+    // stick beside a playing video.
+    dispatch_event(&el, "play");
+    ticks(20).await;
+    let text = root.text_content().unwrap_or_default();
+    assert!(
+        !text.contains("视频无法播放"),
+        "error text must clear on play: {text}"
+    );
+    handle.destroy();
+    ticks(10).await;
+}
+
+#[wasm_bindgen_test]
+async fn audio_error_text_clears_when_playback_recovers() {
+    let slot: PathSlot = Rc::new(RefCell::new(None));
+    let closes = Rc::new(Cell::new(0usize));
+    let root = root_with_id("media-audio-recover-root");
+    let handle = yew::Renderer::<AudioHarness>::with_root_and_props(
+        root.clone().into(),
+        AudioHarnessProps {
+            start_path: "/相册/song.mp3".to_string(),
+            slot,
+            closes,
+        },
+    )
+    .render();
+    ticks(20).await;
+
+    let audio = root
+        .query_selector("audio")
+        .unwrap()
+        .expect("audio element missing");
+    dispatch_event(&audio, "error");
+    ticks(20).await;
+    let text = root.text_content().unwrap_or_default();
+    assert!(text.contains("无法播放"), "error must show after an error event: {text}");
+
+    dispatch_event(&audio, "play");
+    ticks(20).await;
+    let text = root.text_content().unwrap_or_default();
+    assert!(!text.contains("无法播放"), "error text must clear on play: {text}");
+    handle.destroy();
+    ticks(10).await;
+}
+
+#[wasm_bindgen_test]
 async fn loadedmetadata_resumes_exactly_once() {
     let slot: PathSlot = Rc::new(RefCell::new(None));
     let open_slot: Rc<RefCell<Option<Callback<()>>>> = Rc::new(RefCell::new(None));

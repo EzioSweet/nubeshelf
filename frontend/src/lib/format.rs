@@ -82,6 +82,23 @@ pub fn logo_image(value: &str) -> Option<String> {
     }
 }
 
+/// The visitor's own zone, minutes east of UTC — the component layer's half
+/// of [`format_date`] / [`format_ago`] (JS `Date.getTimezoneOffset` counts
+/// west, hence the sign). One definition shared by every list surface, so a
+/// whole listing computes it once per render (in `FileList` / the panels)
+/// and hands the same value to every row instead of rebuilding it per card.
+#[cfg(target_arch = "wasm32")]
+pub fn east_offset_minutes() -> i32 {
+    -(js_sys::Date::new_0().get_timezone_offset() as i32)
+}
+
+/// Off the host there is no browser zone to read; `0` (UTC) keeps the pure
+/// helpers deterministic in tests.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn east_offset_minutes() -> i32 {
+    0
+}
+
 fn format_in_offset(instant: OffsetDateTime, east_offset_minutes: i32) -> String {
     // Shift the absolute instant, then read the fields of the UTC representation: adding a
     // `Duration` to an `OffsetDateTime` keeps its original offset, so the wall-clock fields
@@ -360,6 +377,12 @@ mod tests {
         ] {
             assert_eq!(logo_image(hostile), None, "hostile={hostile}");
         }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn east_offset_is_zero_off_wasm() {
+        assert_eq!(east_offset_minutes(), 0);
     }
 
     #[test]

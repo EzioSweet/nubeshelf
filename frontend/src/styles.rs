@@ -175,7 +175,37 @@ pub fn global_stylesheet() -> GlobalStyle {
             text-overflow: ellipsis;
         }
 
-        .nav {
+        /* The logo is free text from settings — an emoji or a word nobody should see spelled out in full. */
+        .logo {
+            max-width: 8rem;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        /*
+         * The same setting when it holds an image address instead of an emoji: a small square, capped so a
+         * 4000×4000 upload cannot stretch the bar. `flex: none` keeps it from being squeezed by a long title.
+         */
+        .logoImg {
+            display: block;
+            width: 1.5rem;
+            height: 1.5rem;
+            flex: none;
+            object-fit: contain;
+            border-radius: var(--radius-sm);
+        }
+
+        .navGroup {
+            display: inline-flex;
+            flex: 1;
+            align-items: center;
+            justify-content: center;
+            gap: var(--space-2);
+            min-width: 0;
+        }
+
+        .nav,
+        .navActive {
             flex: none;
             padding: var(--space-1) var(--space-3);
             border: 1px solid transparent;
@@ -189,14 +219,25 @@ pub fn global_stylesheet() -> GlobalStyle {
             cursor: pointer;
         }
 
-        .nav:hover {
+        .nav:hover,
+        .navActive:hover {
             background: var(--surface-hover);
             color: var(--text);
         }
 
-        .nav:focus-visible {
+        .nav:focus-visible,
+        .navActive:focus-visible {
             outline: 2px solid var(--accent);
             outline-offset: 1px;
+        }
+
+        /* The open panel's own entry, marked the way the browser view marks its active layout control. */
+        .navActive,
+        .nav[aria-expanded="true"] {
+            border-color: var(--border);
+            background: var(--accent-soft);
+            color: var(--accent);
+            font-weight: 600;
         }
 
         .notice {
@@ -267,5 +308,45 @@ mod tests {
             assert!(dark.iter().any(|t| t == token), "{token} missing from :root");
         }
         assert!(css.contains("font-family: var(--font-sans)"), "body base rule:\n{css}");
+    }
+
+    #[test]
+    fn shell_rules_include_logo_and_active_nav() {
+        let css = global_stylesheet().get_style_str().to_string();
+        let block_of = |selector: &str| -> String {
+            // Last occurrence: a combined selector list (`.nav, .navActive`)
+            // precedes the standalone `.navActive` rule that carries the
+            // active colours, and it is the standalone block being pinned.
+            let start = css
+                .rfind(selector)
+                .unwrap_or_else(|| panic!("{selector} missing:\n{css}"));
+            let block = &css[start..];
+            let open = block.find('{').unwrap();
+            let close = block[open..].find('}').unwrap() + open;
+            block[open + 1..close].to_string()
+        };
+        // BrandLogo (old App.module.scss `.logo` / `.logoImg`).
+        let logo = block_of(".logo {");
+        assert!(logo.contains("max-width: 8rem"), ".logo block:\n{logo}");
+        let logo_img = block_of(".logoImg {");
+        assert!(logo_img.contains("object-fit: contain"), ".logoImg block:\n{logo_img}");
+        assert!(logo_img.contains("width: 1.5rem"), ".logoImg block:\n{logo_img}");
+        // Centered nav group between brand and the trailing entries.
+        let group = block_of(".navGroup {");
+        assert!(group.contains("flex: 1"), ".navGroup block:\n{group}");
+        assert!(group.contains("justify-content: center"), ".navGroup block:\n{group}");
+        assert!(group.contains("display: inline-flex"), ".navGroup block:\n{group}");
+        // The open panel's entry, marked by class or aria-expanded: one rule
+        // listing both selectors (`.navActive, .nav[aria-expanded="true"]`),
+        // pinned through the aria selector, which only that rule carries.
+        let active = block_of(".nav[aria-expanded=\"true\"] {");
+        assert!(active.contains("background: var(--accent-soft)"), ".navActive block:\n{active}");
+        assert!(active.contains("color: var(--accent)"), ".navActive block:\n{active}");
+        assert!(active.contains("font-weight: 600"), ".navActive block:\n{active}");
+        assert!(active.contains("border-color: var(--border)"), ".navActive block:\n{active}");
+        assert!(
+            css.contains(".nav[aria-expanded=\"true\"]"),
+            "aria-expanded active hook missing:\n{css}"
+        );
     }
 }

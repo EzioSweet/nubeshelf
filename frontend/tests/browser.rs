@@ -158,6 +158,80 @@ async fn file_list_grid_list_empty_and_truncated_notice() {
     assert!(text.contains("此目录为空"), "empty state missing: {text}");
 }
 
+/// Two image cards and a button that swaps their order, so a test can move
+/// an item into the position another item's thumbnail just failed at.
+#[function_component(ThumbSwapHarness)]
+fn thumb_swap_harness() -> Html {
+    let swapped = use_state_eq(|| false);
+    let items = if *swapped {
+        vec![item("b.png", ItemKind::Image), item("a.png", ItemKind::Image)]
+    } else {
+        vec![item("a.png", ItemKind::Image), item("b.png", ItemKind::Image)]
+    };
+    let on_open = Callback::from(|_: Item| {});
+    let on_swap = {
+        let swapped = swapped.clone();
+        Callback::from(move |_| swapped.set(true))
+    };
+    html! {
+        <>
+            <button type="button" onclick={on_swap}>{ "切换顺序" }</button>
+            <FileList items={items} dir="/相册" mode={ViewMode::Grid}
+                truncated={false} {on_open} />
+        </>
+    }
+}
+
+fn thumb_imgs(root: &web_sys::Element) -> Vec<web_sys::Element> {
+    let nodes = root.query_selector_all("img.thumb").unwrap();
+    (0..nodes.length())
+        .filter_map(|i| nodes.item(i))
+        .map(|n| n.dyn_into().unwrap())
+        .collect()
+}
+
+#[wasm_bindgen_test]
+async fn failed_thumbnail_does_not_stick_to_the_next_item_at_that_position() {
+    let root = root_with_id("browser-thumb-swap-root");
+    let _handle = yew::Renderer::<ThumbSwapHarness>::with_root(root.clone().into()).render();
+    ticks(10).await;
+
+    let imgs = thumb_imgs(&root);
+    assert_eq!(imgs.len(), 2, "both cards start with a thumbnail: {}", root.text_content().unwrap_or_default());
+    let first_src = imgs[0].get_attribute("src").unwrap_or_default();
+    assert!(first_src.contains("a.png"), "first card is a.png: {first_src}");
+
+    // a.png's thumbnail fails: its card falls back to the icon.
+    imgs[0].dispatch_event(&web_sys::Event::new("error").unwrap()).unwrap();
+    ticks(10).await;
+    let imgs = thumb_imgs(&root);
+    assert_eq!(imgs.len(), 1, "failed thumb must fall back to the icon");
+    assert!(imgs[0].get_attribute("src").unwrap_or_default().contains("b.png"));
+
+    // b.png moves into a.png's old position (first card). The failure must
+    // stay with a.png, not stick to the position: b.png keeps its thumbnail.
+    button_by_text(&root, "切换顺序")
+        .dyn_into::<web_sys::HtmlElement>()
+        .unwrap()
+        .click();
+    ticks(10).await;
+
+    let buttons = root.query_selector_all("button").unwrap();
+    // [切换顺序, first card, second card]
+    let first_card: web_sys::Element = buttons.item(1).unwrap().dyn_into().unwrap();
+    assert!(
+        first_card.text_content().unwrap_or_default().contains("b.png"),
+        "first card after the swap must be b.png: {}",
+        first_card.text_content().unwrap_or_default()
+    );
+    let thumb = first_card
+        .query_selector("img.thumb")
+        .unwrap()
+        .expect("b.png must keep its thumbnail after moving into a.png's position");
+    let src = thumb.get_attribute("src").unwrap_or_default();
+    assert!(src.contains("b.png"), "surviving thumb must be b.png's: {src}");
+}
+
 /// A harness supplying the mode state the real toggle reports back through.
 #[function_component(ModeHarness)]
 fn mode_harness() -> Html {

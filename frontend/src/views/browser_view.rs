@@ -22,7 +22,9 @@
 //! The preview on screen is decided by [`preview_to_show`]: locked, login,
 //! reauthorize and unconfigured listing states suppress it (the query is
 //! left alone, so it comes back on its own once the state clears); a generic
-//! failure still allows it. The overlay is
+//! failure still allows it; and while the state's directory is not the
+//! route's it is suppressed too, so the overlay never resolves against a
+//! previous directory's items. The overlay is
 //! [`ViewerOverlay`](crate::components::viewer::viewer_overlay::ViewerOverlay),
 //! mounted last so it sits over the listing — and over nothing else, because
 //! the suppression above already refuses to name it while the lock modal or
@@ -139,6 +141,18 @@ fn default_dir(by: SortBy) -> SortDir {
     match by {
         SortBy::Name => SortDir::Asc,
         SortBy::Size | SortBy::Modified => SortDir::Desc,
+    }
+}
+
+/// What the unlock error becomes when the lock state changes: leaving the
+/// locked subtree by any exit (返回上级, a breadcrumb, back) clears it, so a
+/// stale failure never resurrects on the next lock modal; staying locked
+/// keeps it for the visitor to read.
+fn unlock_error_after_lock_change(locked_at: Option<&str>, error: &str) -> String {
+    if locked_at.is_none() {
+        String::new()
+    } else {
+        error.to_string()
     }
 }
 
@@ -411,13 +425,28 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
     let state = store.state();
     let (sort_by, sort_dir) = *sort_sel;
 
+    // Clear a stale unlock failure the moment the lock itself leaves, by
+    // whichever exit — the submit path clears at attempt time, but a
+    // 返回上级 / breadcrumb / back exit never submits.
+    {
+        let unlock_error = unlock_error.clone();
+        use_effect_with(state.locked_at.clone(), move |locked_at| {
+            let current = (*unlock_error).clone();
+            unlock_error.set(unlock_error_after_lock_change(
+                locked_at.as_deref(),
+                &current,
+            ));
+            || {}
+        });
+    }
+
     // The preview the address bar asks for, or `None`. Read through the
     // router's query, so a refresh, a bookmark, a pasted link and a
     // back/forward step all restore the same file with no code of their own.
     let preview = location
         .as_ref()
         .and_then(|location| preview_path_from_query(location.query_str()));
-    let preview_shown = preview_to_show(&state, preview);
+    let preview_shown = preview_to_show(&state, preview, &drive_path);
 
     // Folder: push the child path. File: push `?preview=` on this directory.
     let open = {
@@ -746,5 +775,24 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
             { lock_modal }
             { preview_overlay }
         </main>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlock_error_cleared_when_lock_leaves() {
+        // Leaving a locked subtree by any exit (返回上级 / breadcrumb / back)
+        // lands on an unlocked listing, and a stale "密码错误" from the last
+        // attempt must not resurrect on the next lock modal.
+        assert_eq!(unlock_error_after_lock_change(None, "密码错误"), "");
+        assert_eq!(unlock_error_after_lock_change(None, ""), "");
+        // Staying locked keeps the message for the next attempt to read.
+        assert_eq!(
+            unlock_error_after_lock_change(Some("/相册"), "密码错误"),
+            "密码错误"
+        );
     }
 }

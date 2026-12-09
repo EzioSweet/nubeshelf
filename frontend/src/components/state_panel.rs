@@ -25,7 +25,8 @@ use wasm_bindgen::JsCast;
 use yew::prelude::*;
 
 use crate::lib::format::{
-    format_ago, is_hidden_row, kind_icon_for, HIDDEN_ROW_HINT, HIDDEN_ROW_LABEL,
+    east_offset_minutes, format_ago, is_hidden_row, kind_icon_for, HIDDEN_ROW_HINT,
+    HIDDEN_ROW_LABEL,
 };
 use crate::state::panel::{panel_label, PanelKind};
 use crate::state::recent::now_ms;
@@ -255,19 +256,6 @@ fn state_panel_style() -> Style {
         "##
     ))
     .expect("built-in component stylesheet must parse")
-}
-
-/// The visitor's own zone, minutes east of UTC — the component layer's half
-/// of `format_ago` (JS `Date.getTimezoneOffset` counts west, hence the sign).
-fn east_offset_minutes() -> i32 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        -(js_sys::Date::new_0().get_timezone_offset() as i32)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        0
-    }
 }
 
 /// Escape closes the panel.

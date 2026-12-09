@@ -54,6 +54,10 @@ pub struct FileCardProps {
     pub path: String,
     /// Grid draws a tile, list draws a row. Same data, same click, different shape.
     pub mode: ViewMode,
+    /// The visitor's zone, minutes east of UTC — computed once per listing
+    /// render by `FileList` and handed to every card, rather than rebuilt
+    /// from JS `Date` by each card on every render.
+    pub east_offset: i32,
     /// What a click does — a folder navigates, a file opens a preview.
     pub on_open: Callback<Item>,
 }
@@ -62,19 +66,6 @@ pub struct FileCardProps {
 // `progress_label`/`progress_percent` are the canonical helpers in
 // `state::progress` (Task 8 consolidation — one home for the arithmetic,
 // so the card, the overlay caption and the players cannot drift).
-
-/// The visitor's own zone, minutes east of UTC — the component layer's half
-/// of `format_date` (JS `Date.getTimezoneOffset` counts west, hence the sign).
-fn east_offset_minutes() -> i32 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        -(js_sys::Date::new_0().get_timezone_offset() as i32)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        0
-    }
-}
 
 fn file_card_style() -> Style {
     Style::new(css!(
@@ -248,10 +239,20 @@ fn file_card_style() -> Style {
 pub fn file_card(props: &FileCardProps) -> Html {
     let style = file_card_style();
     let thumb_failed = use_state_eq(|| false);
-    let offset = east_offset_minutes();
+
+    // A new item at this position is a new attempt: the previous item's
+    // failed thumbnail must not stick to it. (`FileList` also keys cards by
+    // path, so this covers any un-keyed reuse.)
+    {
+        let thumb_failed = thumb_failed.clone();
+        use_effect_with(props.path.clone(), move |_| {
+            thumb_failed.set(false);
+            || {}
+        });
+    }
 
     let size = format_size(props.item.size);
-    let modified = format_date(props.item.modified.as_deref(), offset);
+    let modified = format_date(props.item.modified.as_deref(), props.east_offset);
     let watched = progress_label(props.item.progress);
 
     let icon = if wants_thumbnail(props.item.kind) && !*thumb_failed {

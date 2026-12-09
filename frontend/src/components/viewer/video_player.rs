@@ -237,6 +237,12 @@ pub fn video_player(props: &VideoPlayerProps) -> Html {
         let failed = failed.clone();
         Callback::from(move |_: yew::Event| failed.set(true))
     };
+    // Recovery: a successful play clears an earlier error instead of
+    // leaving its explanation beside a playing video forever.
+    let on_play = {
+        let failed = failed.clone();
+        Callback::from(move |_: yew::Event| failed.set(false))
+    };
 
     // The element stays mounted on error (its controls remain, and a
     // transient failure should not tear the player down): the Chinese
@@ -257,6 +263,7 @@ pub fn video_player(props: &VideoPlayerProps) -> Html {
                 onseeking={on_seeking}
                 onseeked={on_seeked}
                 onended={on_ended}
+                onplay={on_play}
                 onerror={on_error}
             />
             if *failed {

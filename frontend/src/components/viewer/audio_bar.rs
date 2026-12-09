@@ -289,7 +289,13 @@ pub fn audio_bar(props: &AudioBarProps) -> Html {
     };
     let on_play = {
         let playing = playing.clone();
-        Callback::from(move |_: yew::Event| playing.set(true))
+        // Recovery, as in the video player: a successful play clears an
+        // earlier failure instead of leaving 无法播放 beside a playing bar.
+        let failed = failed.clone();
+        Callback::from(move |_: yew::Event| {
+            playing.set(true);
+            failed.set(false);
+        })
     };
     let on_pause = {
         let playing = playing.clone();

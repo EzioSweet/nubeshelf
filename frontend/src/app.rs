@@ -22,6 +22,7 @@ use crate::components::favorites_panel::FavoritesPanel;
 use crate::components::recent_panel::RecentPanel;
 use crate::components::state_panel::StateRow;
 use crate::components::theme_toggle::ThemeToggle;
+use crate::lib::format::logo_image;
 use crate::route::{landing_redirect, resolve_landing, Landing, Route};
 use crate::state::favorites::{use_favorites_store, FavoritesStore};
 use crate::state::panel::{
@@ -59,6 +60,49 @@ fn login_redirect() -> Html {
         || {}
     });
     Html::default()
+}
+
+#[derive(Properties, PartialEq)]
+pub struct BrandLogoProps {
+    /// The `siteLogo` setting, verbatim: an emoji, a word, or an image address.
+    pub value: String,
+}
+
+/// The top bar's logo (spec §2 goal 8: Logo 可配置).
+///
+/// The setting is free text — an emoji, a word, or an image address — so an
+/// address (per [`logo_image`]) is drawn as an `<img>` and anything else as a
+/// text node. A URL that fails to load falls back to the text rather than
+/// leaving the browser's broken-image glyph in the bar. An empty setting
+/// renders nothing; the site title beside it is the brand.
+#[function_component(BrandLogo)]
+pub fn brand_logo(props: &BrandLogoProps) -> Html {
+    let broken = use_state_eq(|| false);
+    let src = logo_image(&props.value);
+
+    // A new address is a new attempt: the old failure must not stick to the
+    // value typed after it.
+    {
+        let broken = broken.clone();
+        use_effect_with(src.clone(), move |_| {
+            broken.set(false);
+            || {}
+        });
+    }
+
+    match &src {
+        Some(url) if !*broken => {
+            let on_error = {
+                let broken = broken.clone();
+                Callback::from(move |_: yew::Event| broken.set(true))
+            };
+            html! { <img class="logoImg" src={url.clone()} alt="" onerror={on_error} /> }
+        }
+        _ if !props.value.is_empty() => {
+            html! { <span class="logo">{ props.value.clone() }</span> }
+        }
+        _ => Html::default(),
+    }
 }
 
 /// One arm per route. The browser is real since the drive-browser task:
@@ -186,6 +230,11 @@ fn shell() -> Html {
             }
         })
         .unwrap_or_else(|| "one-go".to_string());
+    let logo = state
+        .config
+        .as_ref()
+        .map(|config| config.site_logo.clone())
+        .unwrap_or_default();
 
     let body = if !state.load_error.is_empty() {
         html! { <p class="notice">{ &state.load_error }</p> }
@@ -216,24 +265,32 @@ fn shell() -> Html {
     html! {
         <div class="shell">
             <header class="topbar">
-                <span class="brand">{ title }</span>
+                <span class="brand">
+                    <BrandLogo value={logo} />
+                    <span>{ title }</span>
+                </span>
                 if on_browser {
-                    // The navbar entries, in the order `PANELS` declares.
-                    // Each is a toggle: the single-slot panel store decides
-                    // open / switch / close, and `aria-expanded` says which.
-                    for kind in PANELS {
-                        <button
-                            class="nav"
-                            type="button"
-                            aria-expanded={if panels.is_open(kind) { "true" } else { "false" }}
-                            onclick={{
-                                let panels = panels.clone();
-                                Callback::from(move |_| panels.toggle(kind))
-                            }}
-                        >
-                            { panel_label(kind) }
-                        </button>
-                    }
+                    // The navbar entries, in the order `PANELS` declares,
+                    // centred as one group between the brand and the trailing
+                    // entries. Each is a toggle: the single-slot panel store
+                    // decides open / switch / close, `aria-expanded` says
+                    // which, and the open panel's entry carries the active
+                    // styling hook (`navActive`).
+                    <nav class="navGroup" aria-label="站点功能">
+                        for kind in PANELS {
+                            <button
+                                class={if panels.is_open(kind) { "navActive" } else { "nav" }}
+                                type="button"
+                                aria-expanded={if panels.is_open(kind) { "true" } else { "false" }}
+                                onclick={{
+                                    let panels = panels.clone();
+                                    Callback::from(move |_| panels.toggle(kind))
+                                }}
+                            >
+                                { panel_label(kind) }
+                            </button>
+                        }
+                    </nav>
                 }
                 <Link<Route> to={Route::Admin} classes="nav">{"管理"}</Link<Route>>
                 if state.admin_authenticated {

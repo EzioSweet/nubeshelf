@@ -20,6 +20,7 @@ use stylist::Style;
 use yew::prelude::*;
 
 use crate::components::file_card::FileCard;
+use crate::lib::format::east_offset_minutes;
 use crate::lib::path::child_path;
 use crate::lib::view_mode::ViewMode;
 use crate::types::Item;
@@ -112,6 +113,10 @@ pub fn file_list(props: &FileListProps) -> Html {
         Html::default()
     };
 
+    // The visitor's zone, once for the whole listing — every card formats
+    // its date with this same value instead of rebuilding it per render.
+    let east_offset = east_offset_minutes();
+
     let body = if props.items.is_empty() {
         html! { <p class="empty">{ "此目录为空" }</p> }
     } else {
@@ -119,10 +124,13 @@ pub fn file_list(props: &FileListProps) -> Html {
             .items
             .iter()
             .map(|item| {
+                let path = child_path(&props.dir, &item.name);
                 html! {
                     <FileCard
+                        key={path.clone()}
                         item={item.clone()}
-                        path={child_path(&props.dir, &item.name)}
+                        path={path.clone()}
+                        east_offset={east_offset}
                         mode={props.mode}
                         on_open={props.on_open.clone()}
                     />

@@ -37,6 +37,10 @@ use super::preview::{describe_preview_failure, is_markdown_path};
 pub struct TextPreviewProps {
     /// The file to read, as a drive path.
     pub path: String,
+    /// Extra class for the root element, so a host can bound this
+    /// preview's height (the directory README card caps the scroll box).
+    #[prop_or_default]
+    pub class: String,
 }
 
 #[derive(Clone, PartialEq)]
@@ -402,8 +406,13 @@ pub fn text_preview(props: &TextPreviewProps) -> Html {
         }
     };
 
+    let root_class = if props.class.is_empty() {
+        style.get_class_name().to_string()
+    } else {
+        format!("{} {}", style.get_class_name(), props.class)
+    };
     html! {
-        <div class={style.get_class_name().to_string()}>
+        <div class={root_class}>
             <div class="box">
                 { controls }
                 { body }

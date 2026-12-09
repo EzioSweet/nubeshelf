@@ -47,6 +47,7 @@ use yew::prelude::*;
 use yew_router::prelude::*;
 
 use crate::api::AUTH_START_PATH;
+use crate::lib::format::kind_icon;
 use crate::lib::path::{child_path, normalize_drive_path, parent_path};
 use crate::lib::search::{filter_items, should_focus_search};
 use crate::lib::sort::{SortBy, SortDir};
@@ -150,6 +151,16 @@ fn default_dir(by: SortBy) -> SortDir {
 /// locked subtree by any exit (返回上级, a breadcrumb, back) clears it, so a
 /// stale failure never resurrects on the next lock modal; staying locked
 /// keeps it for the visitor to read.
+/// The directory's README document, if the listing carries one under any
+/// casing (`README.md`, `ReadMe.MD`, …) — first match in listing order.
+/// A folder with that spelling is a directory, not a document, and never
+/// qualifies; the file itself stays in the listing either way.
+fn readme_entry(items: &[Item]) -> Option<&Item> {
+    items
+        .iter()
+        .find(|item| item.kind != ItemKind::Folder && item.name.to_lowercase() == "readme.md")
+}
+
 /// Whether an overlay covering the listing (the file preview, or the
 /// lock modal) owns the keyboard: `/` must not focus the search box
 /// hidden underneath it, or typing would silently filter the listing
@@ -441,6 +452,66 @@ fn browser_view_style() -> Style {
         & .action:focus-visible {
             outline: 2px solid var(--accent);
             outline-offset: 2px;
+        }
+
+        /* --- directory README card, below the listing --- */
+        & .readme {
+            margin-top: var(--space-2);
+            padding: var(--space-4);
+            border-radius: var(--radius-lg);
+            background: var(--bg);
+            box-shadow: var(--neu-raised);
+        }
+
+        & .readme-head {
+            display: flex;
+            align-items: center;
+            gap: var(--space-3);
+            margin-bottom: var(--space-3);
+        }
+
+        & .readme-icon {
+            display: inline-flex;
+            flex: none;
+            align-items: center;
+            justify-content: center;
+            width: 2.25rem;
+            height: 2.25rem;
+            border-radius: var(--radius-sm);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
+            font-size: 1.1rem;
+            line-height: 1;
+        }
+
+        & .readme-title {
+            margin: 0;
+            min-width: 0;
+            overflow: hidden;
+            color: var(--text);
+            font-size: 1rem;
+            font-weight: 500;
+            white-space: nowrap;
+            text-overflow: ellipsis;
+            text-wrap: balance;
+        }
+
+        & .readme-tag {
+            flex: none;
+            margin-left: auto;
+            padding: 2px var(--space-2);
+            border-radius: var(--radius-pill);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
+            color: var(--muted);
+            font-size: 0.75rem;
+        }
+
+        /* The preview's own scroll box, capped so a long README stays a
+           card instead of taking the page: short documents shrink to
+           content, long ones scroll inside. */
+        & .readme-preview .box {
+            max-height: min(28rem, 60vh);
         }
 
         /* The previous listing, kept on screen (and dimmed) while the next one is in flight. */
@@ -945,6 +1016,37 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
         None => Html::default(),
     };
 
+    // The directory's README, rendered below the listing when the loaded
+    // entries carry one (any casing). Only on a settled, readable listing:
+    // while loading, `state.items` may still be the previous directory's,
+    // and a locked or failed page has no listing to sit under. The file
+    // stays in the listing itself; this card is the reading copy.
+    let readme_card = if state.loading || state.failure.is_some() || state.locked_at.is_some() {
+        Html::default()
+    } else {
+        match readme_entry(&state.items) {
+            Some(readme) => {
+                let path = child_path(&state.path, &readme.name);
+                html! {
+                    <section class="readme" aria-label="目录说明">
+                        <div class="readme-head">
+                            <span class="readme-icon" aria-hidden="true">
+                                { kind_icon(readme.kind) }
+                            </span>
+                            <h2 class="readme-title">{ readme.name.clone() }</h2>
+                            <span class="readme-tag">{ "目录说明" }</span>
+                        </div>
+                        <crate::components::viewer::text_preview::TextPreview
+                            class="readme-preview"
+                            {path}
+                        />
+                    </section>
+                }
+            }
+            None => Html::default(),
+        }
+    };
+
     let stale = state.loading && !state.items.is_empty();
     let style = browser_view_style();
     let root_class = style.get_class_name().to_string();
@@ -1016,6 +1118,7 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
                 { body }
             </div>
 
+            { readme_card }
             { lock_modal }
             { preview_overlay }
         </main>
@@ -1025,6 +1128,38 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readme_entry_matches_case_insensitively_but_only_files() {
+        let file = |name: &str| Item {
+            id: name.to_string(),
+            name: name.to_string(),
+            kind: ItemKind::File,
+            size: Some(1),
+            modified: None,
+            progress: None,
+        };
+        let folder = |name: &str| Item {
+            kind: ItemKind::Folder,
+            ..file(name)
+        };
+        assert_eq!(
+            readme_entry(&[file("notes.txt"), file("ReadMe.MD")]).map(|i| i.name.as_str()),
+            Some("ReadMe.MD")
+        );
+        assert_eq!(
+            readme_entry(&[file("readme.md")]).map(|i| i.name.as_str()),
+            Some("readme.md")
+        );
+        assert_eq!(
+            readme_entry(&[file("README.MD")]).map(|i| i.name.as_str()),
+            Some("README.MD")
+        );
+        // A folder spelled like the file is a directory, not a document.
+        assert!(readme_entry(&[folder("readme.md")]).is_none());
+        assert!(readme_entry(&[file("readme.md.bak"), file("readme.txt")]).is_none());
+        assert!(readme_entry(&[]).is_none());
+    }
 
     #[test]
     fn search_shortcut_blocked_behind_overlay_or_lock() {

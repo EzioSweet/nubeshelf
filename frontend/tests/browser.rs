@@ -711,3 +711,78 @@ async fn search_empty_state_keeps_truncated_banner() {
         "truncated banner must coexist with the search-empty state: {text}"
     );
 }
+
+/// Fetch stub for the README-at-bottom render: the listing carries a
+/// mixed-case `ReadMe.MD`, and `/api/raw` answers a small markdown body.
+const README_STUB_BODY: &str = r#"
+const url = typeof input === 'string' ? input : input.url;
+if (String(url).indexOf('/api/raw') !== -1) {
+  return Promise.resolve(new Response('# 说明标题\n\nHello readme body', { status: 200, headers: { 'Content-Type': 'text/plain' } }));
+}
+if (String(url).indexOf('/api/list') !== -1) {
+  return Promise.resolve(new Response(JSON.stringify({ path: '/', locked: false, lockedAt: null, truncated: false, items: [{ id: '1', name: 'notes.txt', kind: 'file', size: 1, modified: null, progress: null }, { id: '2', name: 'ReadMe.MD', kind: 'file', size: 42, modified: null, progress: null }] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+}
+return Promise.resolve(new Response(JSON.stringify({ error: { code: 'not_found', message: 'nope' } }), { status: 404, headers: { 'Content-Type': 'application/json' } }));
+"#;
+
+fn install_readme_stub() {
+    let window = web_sys::window().unwrap();
+    let global = js_sys::global();
+    let ctor: js_sys::Function =
+        js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from("Function"))
+            .unwrap()
+            .dyn_into()
+            .unwrap();
+    let args = js_sys::Array::new();
+    args.push(&wasm_bindgen::JsValue::from("input"));
+    args.push(&wasm_bindgen::JsValue::from("init"));
+    args.push(&wasm_bindgen::JsValue::from(README_STUB_BODY));
+    let fetch_fn = js_sys::Reflect::construct(&ctor, &args).unwrap();
+    let original = js_sys::Reflect::get(
+        window.unchecked_ref(),
+        &wasm_bindgen::JsValue::from("fetch"),
+    )
+    .unwrap();
+    js_sys::Reflect::set(
+        window.unchecked_ref(),
+        &wasm_bindgen::JsValue::from("__origFetch"),
+        &original,
+    )
+    .unwrap();
+    js_sys::Reflect::set(
+        window.unchecked_ref(),
+        &wasm_bindgen::JsValue::from("fetch"),
+        &fetch_fn,
+    )
+    .unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn readme_case_insensitive_renders_below_listing() {
+    install_readme_stub();
+    let root = root_with_id("browser-readme-root");
+    let _handle = yew::Renderer::<BrowserViewHarness>::with_root(root.clone().into()).render();
+
+    // The rendered README body lands after the raw fetch settles.
+    for _ in 0..200 {
+        if root
+            .text_content()
+            .unwrap_or_default()
+            .contains("Hello readme body")
+        {
+            break;
+        }
+        sleep_ms(10).await;
+    }
+    let text = root.text_content().unwrap_or_default();
+    restore_fetch();
+
+    assert!(
+        text.contains("Hello readme body"),
+        "case-insensitive README.md must render below the listing: {text}"
+    );
+    assert!(
+        text.contains("目录说明"),
+        "README card chrome (tag) missing: {text}"
+    );
+}

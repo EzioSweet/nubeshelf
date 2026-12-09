@@ -15,9 +15,9 @@ use crate::admin;
 use crate::graph::{GraphError, Item, ItemKind, ListResult, REFRESH_TOKEN_KEY, TOO_LARGE};
 use crate::search_index::{lock_allows_file, lock_allows_folder, name_matches, parent_of};
 use crate::store::{
-    now_secs, public_access_literal, Progress, Settings, StreamMode, ADMIN_LAST_TOTP_STEP_KEY,
-    ADMIN_RECOVERY_TICKET_KEY, ADMIN_SESSION_VERSION_KEY, ADMIN_TOTP_SECRET_KEY, PUBLIC_ACCESS_KEY,
-    SITE_PASSWORD_KEY,
+    hash_folder_password, now_secs, public_access_literal, verify_folder_password, Progress,
+    Settings, StreamMode, ADMIN_LAST_TOTP_STEP_KEY, ADMIN_RECOVERY_TICKET_KEY,
+    ADMIN_SESSION_VERSION_KEY, ADMIN_TOTP_SECRET_KEY, PUBLIC_ACCESS_KEY, SITE_PASSWORD_KEY,
 };
 use crate::util::{join_root, normalize_path, normalize_root_path};
 use crate::web::cookies::{
@@ -56,7 +56,7 @@ impl ApiError {
         }
     }
 
-    /// 403 `locked`: the path is inside a directory whose `.password` has not been entered.
+    /// 403 `locked`: the path is inside a directory protected by the folder password.
     ///
     /// The status keeps it distinguishable from a 401 (which the browser answers with the site
     /// password screen) while `lockedAt` names the exact directory to unlock.
@@ -311,15 +311,13 @@ fn cleared_session_cookie(req: &HttpRequest) -> Cookie<'static> {
     cookie_builder(SESSION_COOKIE, String::new(), req, 0)
 }
 
-/// The signed `unlocked` cookie for `paths`, sharing the session cookie's lifetime and flags.
-fn unlock_cookie(state: &AppState, req: &HttpRequest, paths: &[String]) -> Cookie<'static> {
+/// The signed `unlocked` cookie for folder-password version `ver`, sharing the session cookie's
+/// lifetime and flags. The version is the whole payload besides expiry: unlocking is global, so
+/// one correct password opens every protected folder until the password changes.
+fn unlock_cookie(state: &AppState, req: &HttpRequest, ver: u64) -> Cookie<'static> {
     cookie_builder(
         UNLOCK_COOKIE,
-        sign_unlock(
-            &state.secret,
-            unix_now().saturating_add(COOKIE_TTL_SECS),
-            paths,
-        ),
+        sign_unlock(&state.secret, unix_now().saturating_add(COOKIE_TTL_SECS), ver),
         req,
         COOKIE_TTL_SECS,
     )
@@ -1809,6 +1807,11 @@ struct SettingsView {
     /// The secret itself is never serialized; this is the only trace of it on the wire.
     has_client_secret: bool,
     redirect_uri: String,
+    /// Virtual paths guarded by the unified folder password, in the same view as `root_path`.
+    protected_folders: Vec<String>,
+    /// Whether a folder password is set at all. The hash itself is never serialized, exactly
+    /// like `has_client_secret` is the only trace of the Azure secret.
+    has_folder_password: bool,
 }
 
 impl SettingsView {
@@ -1823,6 +1826,8 @@ impl SettingsView {
             client_id: settings.client_id.clone(),
             has_client_secret: !settings.client_secret.is_empty(),
             redirect_uri: settings.redirect_uri.clone(),
+            protected_folders: settings.protected_folders.clone(),
+            has_folder_password: !settings.folder_password_hash.is_empty(),
         }
     }
 }
@@ -1899,6 +1904,13 @@ pub struct SettingsBody {
     client_secret: Option<String>,
     #[serde(default)]
     redirect_uri: Option<String>,
+    /// `None` keeps the list, `Some([])` clears it. Entries are normalized server-side.
+    #[serde(default)]
+    protected_folders: Option<Vec<String>>,
+    /// Non-empty sets a new unified folder password; empty/absent keeps the current one,
+    /// exactly like `client_secret`.
+    #[serde(default)]
+    folder_password: Option<String>,
 }
 
 impl SettingsBody {
@@ -1950,6 +1962,22 @@ pub async fn put_settings(
         Some(value) => Some(validated_root_path(value)?),
         None => None,
     };
+    // Protected folders are normalized (and deduped/sorted) up front like `rootPath`: one bad
+    // entry rejects the whole body before anything is written, and names the offending entry.
+    let protected_folders = match body.protected_folders.as_deref() {
+        Some(entries) => {
+            let mut normalized = Vec::with_capacity(entries.len());
+            for entry in entries {
+                normalized.push(normalize_path(entry).map_err(|error| {
+                    ApiError::bad_request(format!("受保护文件夹路径无效：{entry}（{error}）"))
+                })?);
+            }
+            normalized.sort();
+            normalized.dedup();
+            Some(normalized)
+        }
+        None => None,
+    };
 
     // From here to the end of the handler the mutation is serialised: the snapshot below, the sled
     // writes, the refresh-token delete and the in-memory publish must all belong to one writer, or
@@ -1990,6 +2018,20 @@ pub async fn put_settings(
         // An empty value is meaningful here: it means "derive the callback address from the request"
         // (`redirect_uri`), the same way setup's prefill treats it.
         settings.redirect_uri = value;
+    }
+    // Folder protection is deliberately absent from `credentials_changed` below: neither field
+    // is an Azure credential, so changing them must not drop the refresh token or force a
+    // re-authorization. A new password hashes here and bumps the version, which is what revokes
+    // every unlock cookie minted under the old password.
+    if let Some(value) = protected_folders {
+        settings.protected_folders = value;
+    }
+    if let Some(password) = SettingsBody::keep_if_empty(body.folder_password) {
+        settings.folder_password_hash = hash_folder_password(&password);
+        settings.folder_password_version = current
+            .folder_password_version
+            .checked_add(1)
+            .ok_or_else(|| ApiError::internal("文件夹口令版本号已溢出"))?;
     }
 
     // The stored refresh token belongs to the Azure registration it was granted under; changing any
@@ -2032,9 +2074,6 @@ pub async fn put_settings(
     Ok(no_store(HttpResponse::Ok()).json(SettingsView::new(&settings)))
 }
 
-/// A `.password` file longer than this is treated as an upstream failure, not as a password.
-const PASSWORD_FILE_LIMIT: usize = 4096;
-
 #[derive(Debug, Deserialize)]
 pub struct UnlockBody {
     #[serde(default)]
@@ -2043,38 +2082,37 @@ pub struct UnlockBody {
     pub password: String,
 }
 
-/// How many directories the `unlocked` cookie may name at once.
+/// Whether folder protection is in force at all: a password must be set *and* the list non-empty.
 ///
-/// The list is otherwise unbounded: one entry per locked directory the visitor unlocks, and every
-/// successful unlock slides the whole list to a fresh 7 days (`unlock_cookie`). Past the browser's
-/// ~4 KB cookie ceiling the cookie is silently dropped and *every* lock in the tree reappears at
-/// once, which reads as a lock bug rather than a size bug. 64 paths is a few hundred bytes signed.
-pub const UNLOCK_LIST_LIMIT: usize = 64;
-
-/// The `unlocked` cookie path list, extended by `path`, deduplicated, and bounded to
-/// [`UNLOCK_LIST_LIMIT`] entries by dropping the least recently unlocked.
-///
-/// Order is recency: oldest first, newest last. Re-unlocking a directory moves it to the end, so
-/// eviction from the front drops what was unlocked longest ago. The guard compares the list as a
-/// set, so the order is only ever the eviction policy.
-fn merged_unlocks(existing: Vec<String>, path: &str) -> Vec<String> {
-    let mut paths: Vec<String> = existing
-        .into_iter()
-        // `path` is appended below, so drop any earlier copy: re-unlocking refreshes its recency
-        // rather than duplicating the entry.
-        .filter(|entry| entry != path)
-        .collect();
-    paths.push(path.to_string());
-    if paths.len() > UNLOCK_LIST_LIMIT {
-        paths.drain(0..paths.len() - UNLOCK_LIST_LIMIT);
-    }
-    paths
+/// Either one alone locks nothing — a list with no password could never be unlocked, and a
+/// password with no list guards no directory. This is the fail-open direction the spec chooses
+/// deliberately: protection is opt-in by configuring both halves.
+fn folder_lock_active(settings: &Settings) -> bool {
+    !settings.folder_password_hash.is_empty() && !settings.protected_folders.is_empty()
 }
 
-/// `POST /api/unlock`: verifies the `.password` of the nearest locked ancestor of `path`.
+/// Whether this request carries a live global unlock: protection active, a well-formed unlock
+/// cookie, and its version equal to the current folder-password version. Changing the password
+/// bumps the version, revoking every cookie minted before the change; changing only the list
+/// does not, and unlocked visitors stay unlocked — the cookie proves knowledge of the one
+/// password, not membership of any particular folder.
+fn folder_unlocked(req: &HttpRequest, state: &AppState, settings: &Settings) -> bool {
+    folder_lock_active(settings)
+        && req
+            .cookie(UNLOCK_COOKIE)
+            .and_then(|cookie| verify_unlock(&state.secret, cookie.value(), unix_now()))
+            .is_some_and(|payload| payload.ver == settings.folder_password_version)
+}
+
+/// `POST /api/unlock`: verifies the unified folder password for the nearest protected ancestor
+/// of `path`.
 ///
-/// The target directory is always resolved server-side (`nearest_lock`), so a caller cannot unlock
-/// a directory that carries no password, and unlocking a child never opens a locked parent.
+/// The target directory is always resolved server-side (`nearest_protected`), so a caller cannot
+/// unlock a directory that is not protected, and a miss — no password set, or no protected
+/// ancestor — answers 404 without a credential ever being checked (and without a rate-limit
+/// failure being recorded). A correct password mints the *global* unlock cookie (see
+/// [`folder_unlocked`]): one password opens every protected folder for 7 days. No Graph request
+/// is made on this path any more.
 #[post("/api/unlock")]
 pub async fn unlock(
     req: HttpRequest,
@@ -2083,60 +2121,34 @@ pub async fn unlock(
 ) -> Result<HttpResponse, ApiError> {
     // A read: unlocking answers a directory's lock, which `publicAccess` governs like any other read.
     require_read(&req, &state)?;
+    // Rate-limited exactly like the other credential checks: the attempt is counted by the
+    // caller's peer address before any password work, a wrong guess is recorded against both the
+    // address and the instance-wide budget, and a success clears only the address (the global
+    // budget is never cleared by success, so the shared limit cannot be laundered).
+    let scope = peer_scope(&req);
+    let now = unix_now();
+    if !state.auth_rate_limiter.allow_attempt(&scope, now) {
+        return Err(ApiError::rate_limited("尝试次数过多，请稍后再试"));
+    }
     let path = normalize_path(&body.path)
         .map_err(|error| ApiError::bad_request(format!("路径无效：{error}")))?;
-    let root = root_path(&state).await;
 
-    let Some(locked) = state
-        .guard
-        .nearest_lock(&path, &root)
-        .await
-        .map_err(graph_error)?
+    let settings = settings_snapshot(&state).await;
+    let Some(locked) = folder_lock_active(&settings)
+        .then(|| crate::web::guard::nearest_protected(&path, &settings.protected_folders))
+        .flatten()
     else {
         return Err(ApiError::not_found("该目录没有设置密码"));
     };
 
-    let password_virtual = if locked == "/" {
-        "/.password".to_string()
-    } else {
-        format!("{locked}/.password")
-    };
-    let password_file = join_root(&root, &password_virtual);
-    let locked_real = join_root(&root, &locked);
-    let content = state
-        .graph
-        .fetch_content(&password_file, PASSWORD_FILE_LIMIT)
-        .await
-        // A locked probe followed by a vanished `.password` means the directory no longer has a
-        // lock; reporting "资源不存在" would name the wrong cause. An oversized lock file arrives as
-        // the shared `too_large` upstream marker, which must be turned into copy before it reaches a
-        // person — otherwise the internal sentinel shows up as `上游请求失败：too_large`. Other Graph
-        // failures keep the shared mapping.
-        .map_err(|error| match error {
-            GraphError::NotFound => ApiError::not_found("该目录没有设置密码"),
-            GraphError::Upstream(detail) if detail == TOO_LARGE => {
-                ApiError::upstream("口令文件过大，无法读取")
-            }
-            other => graph_error(other),
-        })?;
-    // Both malformed-file cases below are data faults, not credential faults: they must answer 502,
-    // so the user can tell "the lock file is broken" apart from "I typed the wrong password".
-    let Ok(expected) = std::str::from_utf8(&content) else {
-        return Err(ApiError::upstream("口令文件编码无效"));
-    };
-    // An empty (or newlines-only) file must never be satisfiable: `UnlockBody.password` defaults to
-    // `""`, so an empty expectation would let anyone in with no password at all.
-    let expected = expected.trim_end_matches(['\r', '\n']);
-    if expected.is_empty() {
-        return Err(ApiError::upstream("口令文件为空"));
-    }
-    if !constant_time_eq(&state.secret, &body.password, expected) {
+    if !verify_folder_password(&body.password, &settings.folder_password_hash) {
+        record_failure(&state, &scope, now);
         return Err(ApiError::forbidden("密码错误"));
     }
 
-    let paths = merged_unlocks(unlocked_paths(&req, &state), &locked_real);
+    state.auth_rate_limiter.record_success(&scope);
     Ok(HttpResponse::Ok()
-        .cookie(unlock_cookie(&state, &req, &paths))
+        .cookie(unlock_cookie(&state, &req, settings.folder_password_version))
         .json(json!({ "path": locked })))
 }
 
@@ -2308,15 +2320,22 @@ pub struct ListQuery {
     path: String,
 }
 
-/// The `unlocked` cookie's paths, or an empty list for any missing/invalid/expired cookie.
+/// The protected ancestor locking `path` for this request, under one settings snapshot.
 ///
-/// The payload paths are real (root-joined) paths; with the default root `/` they are identical
-/// to the virtual paths a pre-change cookie carries, so existing cookies keep working.
-fn unlocked_paths(req: &HttpRequest, state: &AppState) -> Vec<String> {
-    req.cookie(UNLOCK_COOKIE)
-        .and_then(|cookie| verify_unlock(&state.secret, cookie.value(), unix_now()))
-        .map(|payload| payload.paths)
-        .unwrap_or_default()
+/// `None` covers all three open cases — protection inactive, the visitor globally unlocked, and
+/// no protected ancestor — so callers have a single check. The snapshot is taken by the caller
+/// (one read per request, shared with the root where the handler needs it too).
+fn locked_ancestor(
+    req: &HttpRequest,
+    state: &AppState,
+    settings: &Settings,
+    path: &str,
+) -> Option<String> {
+    if !folder_lock_active(settings) {
+        return None;
+    }
+    let unlocked = folder_unlocked(req, state, settings);
+    crate::web::guard::locked_at(path, &settings.protected_folders, unlocked)
 }
 
 #[get("/api/list")]
@@ -2335,17 +2354,14 @@ pub async fn list(
     };
     let path =
         normalize_path(raw).map_err(|error| ApiError::bad_request(format!("路径无效：{error}")))?;
-    let root = root_path(&state).await;
+    // One settings snapshot serves both the root and the lock decision.
+    let settings = settings_snapshot(&state).await;
+    let root = settings.root_path.clone();
 
-    // The lock check comes first and its failure is never swallowed: a probe error must not let an
-    // unfiltered listing through, and a locked directory must not be served from the list cache.
-    let unlocked = unlocked_paths(&req, &state);
-    if let Some(locked_at) = state
-        .guard
-        .locked_at(&path, &unlocked, &root)
-        .await
-        .map_err(graph_error)?
-    {
+    // The lock check comes first: a locked directory must not be served from the list cache,
+    // and the decision is now a pure in-memory check against the admin's list, so there is no
+    // probe failure to swallow (or to fail open on).
+    if let Some(locked_at) = locked_ancestor(&req, &state, &settings, &path) {
         return Ok(HttpResponse::Ok().json(ListResponse::locked(path, locked_at)));
     }
 
@@ -2427,7 +2443,9 @@ pub async fn search(
     if term.chars().count() > SEARCH_MAX_QUERY_CHARS {
         return Err(ApiError::bad_request("搜索关键词过长"));
     }
-    let root = root_path(&state).await;
+    // One settings snapshot for the root and the per-request lock verdict below.
+    let settings = settings_snapshot(&state).await;
+    let root = settings.root_path.clone();
     let index = Arc::clone(&state.search_index);
     let mut snap = index.snapshot();
     if snap.root != root || !snap.ready {
@@ -2453,7 +2471,10 @@ pub async fn search(
         }
     }
 
-    let unlocked = unlocked_paths(&req, &state);
+    // The lock verdict is computed once per request: whether protection is active, and whether
+    // this visitor holds the global unlock. Every per-parent decision below is then pure memory.
+    let active = folder_lock_active(&settings);
+    let unlocked = folder_unlocked(&req, &state, &settings);
     let needle = term.to_lowercase();
     // Both kinds check the parent chain (see `lock_allows_file`): locks
     // live on directories, so a file's own path probe would only buy an
@@ -2471,11 +2492,12 @@ pub async fn search(
         let locked = match locked_by_parent.get(&parent) {
             Some(locked) => *locked,
             None => {
-                let locked = state
-                    .guard
-                    .locked_at(&parent, &unlocked, &root)
-                    .await
-                    .map_err(graph_error)?
+                let locked = active
+                    && crate::web::guard::locked_at(
+                        &parent,
+                        &settings.protected_folders,
+                        unlocked,
+                    )
                     .is_some();
                 locked_by_parent.insert(parent, locked);
                 locked
@@ -2590,8 +2612,7 @@ pub async fn search_refresh(
 /// The path of a single file, resolved for every content endpoint.
 ///
 /// The order is fixed and security-relevant: session, then normalization, then the lock check.
-/// The lock walk runs before any Graph content call and its error is propagated — a failed probe
-/// must never be read as "unlocked".
+/// The (pure, in-memory) lock check runs before any Graph content call.
 ///
 /// The return value is the real, root-joined path: callers use it only for Graph requests, the
 /// extension (mime) and the basename, and must never echo it to the frontend — response paths
@@ -2609,15 +2630,11 @@ async fn file_path(
     };
     let path = normalize_path(requested)
         .map_err(|error| ApiError::bad_request(format!("路径无效：{error}")))?;
-    let root = root_path(state).await;
+    // One settings snapshot serves both the root and the lock decision.
+    let settings = settings_snapshot(state).await;
+    let root = settings.root_path.clone();
 
-    let unlocked = unlocked_paths(req, state);
-    if let Some(locked_at) = state
-        .guard
-        .locked_at(&path, &unlocked, &root)
-        .await
-        .map_err(graph_error)?
-    {
+    if let Some(locked_at) = locked_ancestor(req, state, &settings, &path) {
         return Err(ApiError::locked(locked_at));
     }
     Ok(join_root(&root, &path))

@@ -689,7 +689,9 @@ fn admin_settings_style() -> Style {
             gap: var(--space-3);
             position: sticky;
             bottom: 0;
-            margin: 0 calc(-1 * var(--space-5)) calc(-1 * var(--space-5));
+            /* Negative side margins only: a negative bottom margin would
+               pull the following 重置认证器 section up under this bar. */
+            margin: 0 calc(-1 * var(--space-5));
             padding: var(--space-3) var(--space-5);
             background: var(--bg);
             box-shadow: var(--neu-raised-sm);

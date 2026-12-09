@@ -5,8 +5,8 @@
 //!
 //! - an unknown `/api/…` path stays a JSON `not_found`, because a browser tab is not the only client
 //!   and an API caller must never receive an HTML document where it parses an error envelope;
-//! - a real bundle file (`/static/js/index.<hash>.js`) is served from the embed, cached forever
-//!   because its name changes with its content;
+//! - a real bundle file (`/static/one_go_frontend-<hash>.js`, its `<hash>_bg.wasm` sibling) is
+//!   served from the embed, cached forever because its name changes with its content;
 //! - anything else is a client-side route, so the shell (`index.html`) is served and the router in
 //!   the browser decides what the path means.
 //!
@@ -24,10 +24,10 @@ use rust_embed::RustEmbed;
 use crate::web::api::ApiError;
 use crate::web::stream::mime_for;
 
-/// Rsbuild's output directory, read at compile time.
+/// Trunk's output directory, read at compile time.
 ///
 /// The folder must exist when the crate is compiled, which is why `frontend/dist/.gitkeep` is
-/// committed: a fresh clone builds without anyone having run `npm run build`. The bundle itself is
+/// committed: a fresh clone builds without anyone having run `trunk build`. The bundle itself is
 /// not committed, so the only asset in that state is the placeholder — hence "was the frontend
 /// built?" is answered by looking for `index.html`, never by counting assets.
 #[derive(RustEmbed)]
@@ -47,7 +47,7 @@ const NO_CACHE: &str = "no-cache";
 
 /// Shown when the binary was built without a frontend.
 const UNBUILT_HINT: &str =
-    "尚未构建前端资源。请先在 frontend/ 目录运行 npm run build，再重新构建二进制。\n";
+    "尚未构建前端资源。请先在 frontend/ 目录运行 trunk build --release，再重新构建二进制。\n";
 
 /// Where page routes read their files from.
 ///
@@ -151,12 +151,13 @@ fn page_response(key: Option<&str>, bundle: &dyn Bundle) -> HttpResponse {
 
 /// The `Cache-Control` for an asset that was found.
 ///
-/// Keyed on the `static/` prefix, because that is where Rsbuild 2 puts every content-hashed output:
-/// `static/js/[name].[contenthash].js`, `static/css/[name].[contenthash].css`, and the same
-/// `contenthash` template for the image, media, font and svg directories. The brief named
-/// `/assets/`, which is Vite's convention and not this build's — nothing is emitted there, so no rule
-/// is invented for it. Anything outside `static/` (today only the shell, and whatever a future
-/// `public/` copy would add at the root) keeps the conservative `no-cache`.
+/// Keyed on the `static/` prefix, because that is where Trunk puts every content-hashed output
+/// (`data-target-path="static"` in `frontend/index.html`): flat files named
+/// `static/<name>-<hash>.js` and `static/<name>-<hash>_bg.wasm`. There is deliberately no
+/// hash-shape or extension check on top of the prefix — the immutable rule follows the directory
+/// Trunk is configured to hash into, and the MIME type comes from the extension via `mime_for`
+/// (pinned for both `.js` and `.wasm` by `tests/api_static.rs`). Anything outside `static/`
+/// (today only the shell) keeps the conservative `no-cache`.
 fn cache_control(key: &str) -> &'static str {
     if key.starts_with("static/") {
         IMMUTABLE
@@ -195,8 +196,8 @@ mod tests {
     fn built() -> Fixed {
         Fixed(vec![
             (INDEX, SHELL),
-            ("static/js/index.abc12345.js", BUNDLE),
-            ("static/css/index.deadbeef.css", BUNDLE),
+            ("static/one_go_frontend-abc12345.js", BUNDLE),
+            ("static/one_go_frontend-def67890_bg.wasm", BUNDLE),
             (".gitkeep", b""),
         ])
     }
@@ -221,8 +222,12 @@ mod tests {
     #[test]
     fn a_plain_path_names_its_asset() {
         assert_eq!(
-            asset_key("/static/js/index.abc12345.js"),
-            Some("static/js/index.abc12345.js")
+            asset_key("/static/one_go_frontend-abc12345.js"),
+            Some("static/one_go_frontend-abc12345.js")
+        );
+        assert_eq!(
+            asset_key("/static/one_go_frontend-def67890_bg.wasm"),
+            Some("static/one_go_frontend-def67890_bg.wasm")
         );
         assert_eq!(asset_key("/logo.png"), Some("logo.png"));
     }
@@ -285,14 +290,14 @@ mod tests {
         let content_type = header_of(&response, header::CONTENT_TYPE.as_str()).unwrap();
         assert!(content_type.starts_with("text/plain"), "{content_type}");
         assert!(
-            body_of(response).await.contains("npm run build"),
+            body_of(response).await.contains("trunk build --release"),
             "the hint must say how to fix it"
         );
     }
 
     #[test]
     fn an_empty_bundle_serves_no_asset_even_when_one_is_asked_for() {
-        let response = page_response(Some("static/js/index.abc12345.js"), &Fixed(vec![]));
+        let response = page_response(Some("static/one_go_frontend-abc12345.js"), &Fixed(vec![]));
 
         assert_eq!(
             response.status(),
@@ -319,7 +324,7 @@ mod tests {
     async fn hashed_assets_are_immutable_and_the_shell_is_not() {
         let built = built();
 
-        let asset = page_response(Some("static/js/index.abc12345.js"), &built);
+        let asset = page_response(Some("static/one_go_frontend-abc12345.js"), &built);
         assert_eq!(
             header_of(&asset, header::CACHE_CONTROL.as_str()).as_deref(),
             Some(IMMUTABLE)
@@ -331,6 +336,18 @@ mod tests {
             "text/javascript"
         );
         assert_eq!(body_of(asset).await, "console.log(1)");
+
+        let wasm = page_response(Some("static/one_go_frontend-def67890_bg.wasm"), &built);
+        assert_eq!(
+            header_of(&wasm, header::CACHE_CONTROL.as_str()).as_deref(),
+            Some(IMMUTABLE)
+        );
+        assert_eq!(
+            header_of(&wasm, header::CONTENT_TYPE.as_str())
+                .unwrap()
+                .as_str(),
+            "application/wasm"
+        );
 
         let shell = page_response(None, &built);
         assert_eq!(
@@ -348,8 +365,14 @@ mod tests {
 
     #[test]
     fn only_the_hashed_prefix_is_immutable() {
-        assert_eq!(cache_control("static/js/a.1.js"), IMMUTABLE);
-        assert_eq!(cache_control("static/image/logo.1.png"), IMMUTABLE);
+        assert_eq!(
+            cache_control("static/one_go_frontend-abc12345.js"),
+            IMMUTABLE
+        );
+        assert_eq!(
+            cache_control("static/one_go_frontend-def67890_bg.wasm"),
+            IMMUTABLE
+        );
         assert_eq!(cache_control("index.html"), NO_CACHE);
         assert_eq!(cache_control("favicon.ico"), NO_CACHE);
     }

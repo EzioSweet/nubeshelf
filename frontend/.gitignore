@@ -1,4 +1,5 @@
-# Build output: rust-embed reads frontend/dist/ at compile time, but the bundle itself is not
-# committed. .gitkeep keeps the folder present in a fresh clone so `cargo build` never fails.
+# Trunk build output: rust-embed reads frontend/dist/ at compile time, but the bundle itself is
+# not committed. .gitkeep keeps the folder present in a fresh clone so `cargo build` never fails
+# (Trunk's clean step is configured in Trunk.toml to preserve it).
 dist/
 target/

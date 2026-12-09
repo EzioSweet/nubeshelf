@@ -1,6 +1,5 @@
-//! The API layer: one transport (`client`) and one module per endpoint family, mirroring the
-//! old SolidJS `frontend/src/api/*.ts` split — `browser`, `preview`, `settings`, `setup`,
-//! `admin`, `state`.
+//! The API layer: one transport (`client`) and one module per endpoint family —
+//! `browser`, `preview`, `settings`, `setup`, `admin`, `state`.
 //!
 //! The submodules are the canonical homes; the flat re-exports below let callers write
 //! `crate::api::list_path(..)` without naming the family. Every endpoint's path, method and

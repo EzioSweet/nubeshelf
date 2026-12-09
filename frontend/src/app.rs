@@ -17,7 +17,14 @@ use yew::prelude::*;
 use yew_router::prelude::*;
 
 use crate::api::post_logout;
-use crate::route::{landing_redirect, resolve_landing, Route};
+use crate::components::favorites_panel::FavoritesPanel;
+use crate::components::recent_panel::RecentPanel;
+use crate::components::state_panel::StateRow;
+use crate::route::{landing_redirect, resolve_landing, Landing, Route};
+use crate::state::favorites::{use_favorites_store, FavoritesStore};
+use crate::state::panel::{
+    panel_label, panel_target, use_panel_store, PanelKind, PanelStore, PANELS,
+};
 use crate::state::{use_site_store, SiteStore};
 use crate::styles::GlobalTheme;
 use crate::views::browser_view::BrowserView;
@@ -68,6 +75,8 @@ fn switch_route(route: Route) -> Html {
 #[function_component(Shell)]
 fn shell() -> Html {
     let store = use_context::<SiteStore>().expect("SiteStore must be provided by App");
+    let panels = use_context::<PanelStore>()
+        .expect("面板状态未提供：Shell 必须渲染在 App 的 PanelStore Context 内。");
     let state = store.state();
     let navigator = use_navigator();
     let location = use_location();
@@ -76,10 +85,35 @@ fn shell() -> Html {
         .as_ref()
         .map(|location| location.path().to_string())
         .unwrap_or_default();
+    let landing: Option<Landing> = state
+        .config
+        .as_ref()
+        .map(|config| resolve_landing(config, state.admin_authenticated));
     let redirect: Option<Route> = state.config.as_ref().and_then(|config| {
         let landing = resolve_landing(config, state.admin_authenticated);
         landing_redirect(landing, &pathname).map(|target| route_for_target(&target))
     });
+
+    // The two list panels exist only for the admin on the browser landing:
+    // their endpoints answer 401 to anyone else (spec §5.4), and a gate
+    // route is accepted by the guard but is not the browser. An entry shown
+    // to a public visitor would be a button whose every click is a 401.
+    let on_browser =
+        state.admin_authenticated && redirect.is_none() && landing == Some(Landing::Browser);
+
+    // A panel row's click: turn the snapshot into a navigation and hand it
+    // to the browser view, which owns the router. The panel closes as part
+    // of the request.
+    let open_row = {
+        let panels = panels.clone();
+        Callback::from(move |row: StateRow| {
+            panels.request(panel_target(&row.path, &row.kind));
+        })
+    };
+    let close_panels = {
+        let panels = panels.clone();
+        Callback::from(move |_| panels.close())
+    };
 
     // Follow the guard's answer exactly once per (target, navigator): a
     // replace, so a bounced visit leaves no dead entry to land back on.
@@ -140,6 +174,24 @@ fn shell() -> Html {
         <div class="shell">
             <header class="topbar">
                 <span class="brand">{ title }</span>
+                if on_browser {
+                    // The navbar entries, in the order `PANELS` declares.
+                    // Each is a toggle: the single-slot panel store decides
+                    // open / switch / close, and `aria-expanded` says which.
+                    for kind in PANELS {
+                        <button
+                            class="nav"
+                            type="button"
+                            aria-expanded={if panels.is_open(kind) { "true" } else { "false" }}
+                            onclick={{
+                                let panels = panels.clone();
+                                Callback::from(move |_| panels.toggle(kind))
+                            }}
+                        >
+                            { panel_label(kind) }
+                        </button>
+                    }
+                }
                 <Link<Route> to={Route::Admin} classes="nav">{"管理"}</Link<Route>>
                 if state.admin_authenticated {
                     <button class="nav" type="button" title="退出管理员登录" onclick={logout}>
@@ -148,6 +200,23 @@ fn shell() -> Html {
                 }
             </header>
             { body }
+
+            // The two list panels, mounted in the shell so they float over
+            // the route rather than inside it. Only one is ever open — the
+            // panel store holds a single slot, so opening 最近访问 while
+            // 收藏 is open switches rather than stacks.
+            if on_browser {
+                <FavoritesPanel
+                    open={panels.is_open(PanelKind::Favorites)}
+                    on_close={close_panels.clone()}
+                    on_open={open_row.clone()}
+                />
+                <RecentPanel
+                    open={panels.is_open(PanelKind::Recent)}
+                    on_close={close_panels}
+                    on_open={open_row}
+                />
+            }
         </div>
     }
 }
@@ -155,6 +224,11 @@ fn shell() -> Html {
 #[function_component(App)]
 pub fn app() -> Html {
     let store = use_site_store();
+    // Created here, in the app's own root, so one owner lives as long as
+    // the session: the navbar, both panels and the preview's heart all
+    // read the same favourites list and the same single panel slot.
+    let favorites = use_favorites_store();
+    let panels = use_panel_store();
 
     // The first load: config + me concurrently, once. Later loads are driven
     // by views calling `refresh_config` on the store in context.
@@ -167,11 +241,15 @@ pub fn app() -> Html {
     html! {
         <>
             <GlobalTheme />
-            <ContextProvider<SiteStore> context={store}>
-                <BrowserRouter>
-                    <Shell />
-                </BrowserRouter>
-            </ContextProvider<SiteStore>>
+            <ContextProvider<PanelStore> context={panels}>
+                <ContextProvider<FavoritesStore> context={favorites}>
+                    <ContextProvider<SiteStore> context={store}>
+                        <BrowserRouter>
+                            <Shell />
+                        </BrowserRouter>
+                    </ContextProvider<SiteStore>>
+                </ContextProvider<FavoritesStore>>
+            </ContextProvider<PanelStore>>
         </>
     }
 }

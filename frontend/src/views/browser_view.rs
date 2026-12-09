@@ -27,8 +27,9 @@
 //! behaviour.
 //!
 //! Panel handoffs (favorites/recent jumping into a folder + preview) arrive
-//! with the panels task: they will write one atomic navigation — directory
-//! and preview together — through the same helpers used here.
+//! through the shared `PanelStore`: a panel row writes one `pending`
+//! target, and the effect below consumes it *first* and then writes one
+//! atomic navigation — directory and preview together.
 
 use std::rc::Rc;
 
@@ -45,6 +46,7 @@ use crate::lib::theme::{StorageError, StorageLike};
 use crate::lib::view_mode::{read_view_mode, write_view_mode, ViewMode};
 use crate::route::{preview_path_from_query, preview_query_string, Route};
 use crate::state::browser::{preview_to_show, use_browser_store, FailureKind};
+use crate::state::panel::PanelStore;
 use crate::types::{Item, ItemKind};
 
 /// The sort dropdown. `modified` is labelled 修改时间 because that is what a
@@ -349,6 +351,8 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
     let drive_path = normalize_drive_path(&props.path);
 
     let store = use_browser_store();
+    let panels = use_context::<PanelStore>()
+        .expect("面板状态未提供：BrowserView 必须渲染在 App 的 PanelStore Context 内。");
     let navigator = use_navigator();
     let location = use_location();
 
@@ -368,6 +372,44 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
             yew::platform::spawn_local(async move {
                 store.load(path).await;
             });
+            || {}
+        });
+    }
+
+    // The navigation a navbar panel asked for, applied here because this is
+    // the only component that owns the router and a listing. Directory and
+    // preview are written as **one** navigation (one history entry, so back
+    // lands on the folder the panel was opened from, not halfway into it) —
+    // never a push followed by a query replace, which would put `?preview=`
+    // on the directory being left. The preview is written into the same URL
+    // rather than checked first: `preview_to_show` already refuses to paint
+    // an overlay while the directory is locked or gated, so a snapshot into
+    // a locked subtree lands on the folder and the preview comes back on its
+    // own once the listing can read it.
+    //
+    // `consume` runs before the navigation, not after: the effect re-runs
+    // the moment `pending` changes, and clearing it first is what guarantees
+    // one click means one navigation however renders batch.
+    {
+        let pending = panels.pending();
+        let panels = panels.clone();
+        let navigator = navigator.clone();
+        use_effect_with(pending, move |pending| {
+            if let Some(target) = pending {
+                panels.consume();
+                if let Some(navigator) = &navigator {
+                    let route = route_for(&target.dir);
+                    match &target.preview {
+                        Some(preview) => {
+                            let _ = navigator.push_with_query(
+                                &route,
+                                yew_router::query::Raw(preview_query_string(preview)),
+                            );
+                        }
+                        None => navigator.push(&route),
+                    }
+                }
+            }
             || {}
         });
     }

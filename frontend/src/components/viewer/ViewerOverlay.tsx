@@ -56,7 +56,14 @@ function DeferredVideoPlayer(props: VideoPlayerProps): JSX.Element {
   return (
     <Switch>
       <Match when={readyValue(chunk())} keyed>
-        {(Player) => <Player path={props.path} itemId={props.itemId} progress={props.progress} />}
+        {(Player) => (
+          <Player
+            path={props.path}
+            itemId={props.itemId}
+            progress={props.progress}
+            adminAuthenticated={props.adminAuthenticated}
+          />
+        )}
       </Match>
       <Match when={isFailed(chunk())}>
         <p class={styles.error} role="alert">
@@ -77,6 +84,16 @@ export interface ViewerOverlayProps {
   dir: string;
   /** The current listing, already sorted — it decides the image sequence and the caption's kind. */
   items: Item[];
+  /**
+   * Whether this browser holds an admin session — `/api/me.adminAuthenticated`, from the shell.
+   *
+   * Every private write a preview makes hangs off this flag, because all three of them are admin-only
+   * (spec §5.4): `GET /api/favorites` behind the heart, `POST /api/recent` on open, `PUT /api/progress`
+   * on every tick. A public instance is browsable by anyone, so without the flag a stranger would get a
+   * heart that can never leave 收藏状态读取中 (`ensureLoaded` answers 401 forever, so `loaded` stays
+   * false), one 401 per preview, and one every ten seconds of playback — each with a `console.warn`.
+   */
+  adminAuthenticated: boolean;
   /** Moves the preview to another path; the view writes it back to the query. */
   onNavigate: (path: string) => void;
   /** Closes the overlay; the view removes the query parameter. */
@@ -193,8 +210,13 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
   });
 
   // 打开预览即记入最近访问. One effect on the path, so a refresh, an arrow step and a click all take the
-  // same route into the same write; the store decides whether this opening is a new visit at all.
+  // same route into the same write; the store decides whether this opening is a new visit at all. Only an
+  // admin may record one — `POST /api/recent` is admin-only (spec §5.4) — so a public visitor's preview
+  // writes nothing rather than a request the server will refuse.
   createEffect(() => {
+    if (!props.adminAuthenticated) {
+      return;
+    }
     const target = recentTarget();
     if (target !== null) {
       void touchRecent(target);
@@ -244,8 +266,15 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
    * refresh, a new tab — and would claim "not saved" for a file the server has. `ensureLoaded` fetches at
    * most once per session and shares one request between callers, so opening twenty previews in a row
    * costs one `GET`, and a panel that already fetched costs nothing.
+   *
+   * Admin-only, like the list itself (`GET /api/favorites` answers 401 to a stranger): `loaded` can then
+   * never become true, `ensureLoaded` would re-fire on every preview for the rest of the session, and the
+   * heart would sit on 收藏状态读取中 forever — a control claiming to load something that can never load.
    */
   createEffect(() => {
+    if (!props.adminAuthenticated) {
+      return;
+    }
     if (favorites !== undefined && favoriteTarget().itemId !== "") {
       void favorites.ensureLoaded();
     }
@@ -433,8 +462,14 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
                * The heart, in the header rather than on the card: a card is a `<button>`, and a nested one
                * would be invalid HTML. A preview of a file the listing cannot name has no id to key a
                * favourite on, so the button arrives disabled rather than hidden.
+               *
+               * Only for the admin: 收藏 is a private list, and a visitor's heart would be a control whose
+               * one possible answer is 401 — and, because the list can never load, a permanently disabled
+               * `…` that says 收藏状态读取中 forever.
                */}
-              <FavoriteButton snapshot={favoriteTarget()} />
+              <Show when={props.adminAuthenticated}>
+                <FavoriteButton snapshot={favoriteTarget()} />
+              </Show>
               {/*
                * 下载 — the file saved to disk under its own name (spec §2 goal 6, §7.3's 悬停操作).
                * A plain anchor with `download`, so the browser streams it and keeps the name the
@@ -467,7 +502,12 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
               />
             </Show>
             <Show when={kind() === "video"}>
-              <DeferredVideoPlayer path={path()} itemId={playerId()} progress={savedProgress()} />
+              <DeferredVideoPlayer
+                path={path()}
+                itemId={playerId()}
+                progress={savedProgress()}
+                adminAuthenticated={props.adminAuthenticated}
+              />
             </Show>
             <Show when={kind() === "pdf"}>
               <PdfPreview path={path()} />
@@ -490,7 +530,8 @@ export function ViewerOverlay(props: ViewerOverlayProps): JSX.Element {
           name={name()}
           itemId={playerId()}
           progress={savedProgress()}
-          snapshot={favoriteTarget()}
+          adminAuthenticated={props.adminAuthenticated}
+          snapshot={props.adminAuthenticated ? favoriteTarget() : null}
           onClose={() => props.onClose()}
         />
       </Show>

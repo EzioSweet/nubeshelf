@@ -1,23 +1,26 @@
 /**
- * 设置浮层's API and the pure rules that decide what a save sends (spec §6.3, §6.4).
+ * The settings page's API and the pure rules that decide what a save sends (spec §6.2, §6.4).
  *
  * The transport half is two calls. The interesting half is `buildSettingsPayload`, and it is
- * interesting because of one backend rule: every field of `PUT /api/settings` is an `Option<String>`,
- * and for the fields that matter most an absent **or empty** value means "keep what is stored"
- * (`SettingsBody::keep_if_empty` in `src/web/api.rs`). So the payload omits blank fields instead of
- * submitting them empty, and the panel can promise 留空表示保持不变 and have it be true for every field
- * on the form.
+ * interesting because of one backend rule: every text field of `PUT /api/settings` is an
+ * `Option<String>`, and for the fields that matter most an absent **or empty** value means "keep what is
+ * stored" (`SettingsBody::keep_if_empty` in `src/web/api.rs`). So the payload omits blank fields instead
+ * of submitting them empty, and the page can promise 留空表示保持不变 and have it be true for every text
+ * field on the form.
  *
- * The wizard follows the same rule for the same two fields. `POST /api/setup` used to write all eight
- * fields verbatim, so there a blank `clientSecret` cleared the stored secret and a blank `sitePassword`
- * cleared the password — an asymmetry that made "open the wizard, change the title, save" a destructive
- * action, since neither secret is ever echoed back and so both fields always start blank. The backend now
- * keeps a blank in either field on both endpoints, so both forms can promise 留空表示保持不变 and mean it,
- * and both state that a site password can be changed but never removed.
+ * `publicAccess` is the one field that is not a string. It is `Option<bool>`, where absence still means
+ * keep but `false` is a real value, so it cannot go through `isBlank`/`trim` — it is diffed against the
+ * stored view like every other field, which is what makes `true → false` reach the server (or the site
+ * stays open) and `false → true` as well (or a closed site could never be reopened).
  *
- * Nothing here imports Solid, for the reason `settingsValidation.test.ts` exists: the three rules
- * (blank omitted, blank secret never submitted, unknown mode refused) are worth testing without a
- * DOM, and a component that only binds signals to them cannot drift from what the tests pin.
+ * The site password is gone from the product (spec §5.4): access is the `publicAccess` switch, and
+ * `SettingsBody` has no password key. The wizard reads the two secret rules the same way this form does,
+ * so both say 留空表示保持不变 and mean it.
+ *
+ * Nothing here imports Solid, for the reason `settingsValidation.test.ts` exists: the rules (blank
+ * omitted, blank secret never submitted, unknown mode refused, an unchanged field not written) are worth
+ * testing without a DOM, and a component that only binds signals to them cannot drift from what the tests
+ * pin.
  */
 
 import { request } from "./client";
@@ -26,11 +29,17 @@ import type { SettingsView, StreamMode } from "../types";
 /** Re-exported so a caller can name the response type without reaching past this module for it. */
 export type { SettingsView } from "../types";
 
-/** The eight writable fields, in the order the backend declares them. */
+/**
+ * The eight writable fields, in the order the backend declares them.
+ *
+ * Seven text fields and the switch. `sitePassword` is deliberately absent: `SettingsBody` has no such
+ * key, so a payload that still sent one would be silently ignored while the owner believed the site was
+ * protected — the exact failure the deletion of the password exists to make impossible.
+ */
 export const SETTINGS_FIELDS = [
   "siteTitle",
   "siteLogo",
-  "sitePassword",
+  "publicAccess",
   "streamMode",
   "tenant",
   "clientId",
@@ -49,24 +58,26 @@ export type SettingsField = (typeof SETTINGS_FIELDS)[number];
  * An empty string does reach it, and the backend treats `""` three different ways depending on the
  * field (`src/web/api.rs`):
  *
- * - **keep** — `sitePassword`, `tenant`, `clientSecret` (they run through `keep_if_empty`);
+ * - **keep** — `tenant`, `clientSecret` (they run through `keep_if_empty`);
  * - **write literally** — `siteTitle`, `siteLogo` ("" clears the title/logo), and `redirectUri`
  *   ("" means "derive the callback from the request");
  * - **reject with 400** — `clientId` whose trim is empty, and any `streamMode` `StreamMode::parse`
  *   does not recognise (which includes `""`).
  *
  * Omitting every blank field sidesteps all three: nothing is cleared by accident, and nothing is
- * rejected. Building the payload field by field is what makes that possible without lying about the
- * two fields where "" would have been a real value.
+ * rejected. `publicAccess` is the one non-string member: it is present only when the switch moved, and
+ * its `false` is a value rather than a blank.
  */
-export type SettingsPayload = Partial<Record<SettingsField, string>>;
+export type SettingsPayload = Partial<Record<Exclude<SettingsField, "publicAccess">, string>> & {
+  publicAccess?: boolean;
+};
 
-/** The panel's form state: one string per input, plus the mode as free text (see `isKnownMode`). */
+/** The page's form state: one string per input, the switch as a boolean, the mode as free text. */
 export interface SettingsForm {
   siteTitle: string;
   siteLogo: string;
-  /** Blank means "leave the password alone"; it can never mean "remove it" (see the panel's copy). */
-  sitePassword: string;
+  /** The switch itself, not a tri-state: the page has no "unchanged" position to offer. */
+  publicAccess: boolean;
   /** A string, not a `StreamMode`, so a stale or hand-built form is a *test failure*, not a silent cast. */
   streamMode: string;
   tenant: string;
@@ -79,25 +90,25 @@ export interface SettingsForm {
 /** The four fields whose stored values decide whether a save forces re-authorization. */
 export const CREDENTIAL_FIELDS = ["tenant", "clientId", "clientSecret", "redirectUri"] as const;
 
-/** One of the four, named the way the panel's warning names it. */
+/** One of the four, named the way the page's warning names it. */
 export type CredentialField = (typeof CREDENTIAL_FIELDS)[number];
 
 /**
  * True when a field carries nothing the backend would treat as a value.
  *
  * Whitespace counts as blank, and that is a deliberate difference from the backend: `keep_if_empty`
- * filters on `is_empty()`, so a submitted `"   "` *is* stored — as the client secret, as the site
- * password. A user who selects-all and deletes one character, leaving a space, would otherwise set
- * their Azure secret to a space and get an opaque failure at the next token refresh. Treating
- * whitespace as blank here means such a value never goes on the wire.
+ * filters on `is_empty()`, so a submitted `"   "` *is* stored — as the client secret. A user who
+ * selects-all and deletes one character, leaving a space, would otherwise set their Azure secret to a
+ * space and get an opaque failure at the next token refresh. Treating whitespace as blank here means such
+ * a value never goes on the wire.
  *
- * Padding on a value that has one is not blank: `" pw "` is a password whose spaces are real.
+ * Padding on a value that has one is not blank: `" pw "` is a secret whose spaces are real.
  */
 export function isBlank(value: string): boolean {
   return value.trim() === "";
 }
 
-/** The two modes the backend's `StreamMode::parse` accepts, and the panel's select offers. */
+/** The two modes the backend's `StreamMode::parse` accepts, and the page's select offers. */
 const KNOWN_STREAM_MODES: readonly string[] = ["redirect", "proxy"];
 
 /** True for a mode the backend would store. */
@@ -106,35 +117,39 @@ export function isKnownMode(value: string): value is StreamMode {
 }
 
 /**
- * The payload for this form: only what the owner actually wrote.
+ * The payload for this form: only what the owner actually wrote or flipped.
  *
  * `view` is the stored state the form was prefilled from, and it is what makes "wrote" mean anything:
- * the panel opens with six of its eight fields already filled with what the server sent, so without it
- * there is no way to tell "the owner typed this" from "this was already there". The rule that needs
- * both arguments:
+ * the page opens with five of its six text fields already filled with what the server sent, so without it
+ * there is no way to tell "the owner typed this" from "this was already there". The rules that need both
+ * arguments:
  *
- * 1. A blank field is **omitted**, not sent empty. Sent empty, `sitePassword: ""` would be a no-op
- *    the owner reads as "the password is gone"; `clientSecret: ""` would be the same lie.
- * 2. A blank `clientSecret` is never submitted — the field is blank on every load, because the
- *    secret is not on the wire, so this is the ordinary "edit the title, save" path.
- * 3. An unknown `streamMode` is refused here rather than at the server: the backend answers 400 and
- *    the whole save is rejected, so a stale form would otherwise fail with no field to point at.
+ * 1. A blank field is **omitted**, not sent empty. Sent empty, `clientSecret: ""` would be a no-op the
+ *    owner reads as "the secret is gone".
+ * 2. A blank `clientSecret` is never submitted — the field is blank on every load, because the secret is
+ *    not on the wire, so this is the ordinary "edit the title, save" path.
+ * 3. An unknown `streamMode` is refused here rather than at the server: the backend answers 400 and the
+ *    whole save is rejected, so a stale form would otherwise fail with no field to point at.
  * 4. **A field whose value equals the stored one is omitted.** A no-op write is not a write, and
- *    submitting one is not free: `PUT /api/settings` *validates* what it receives, so an untouched
- *    field can fail the save for a field nobody touched. The case that made this rule necessary is
- *    `redirectUri` — the wizard stores whatever it is given (no `https` check), the README suggests
- *    an `http` callback for a local trial, and `validate_redirect_uri` would reject that same string
- *    on any save, including a save of the site title. Omitting what did not change makes that
- *    unreachable for every field, and it makes this function and `credentialChanges` agree by
- *    construction: both read "equals the stored value" as "nothing happens here".
+ *    submitting one is not free: `PUT /api/settings` *validates* what it receives, so an untouched field
+ *    can fail the save for a field nobody touched. The case that made this rule necessary is
+ *    `redirectUri` — the wizard stores whatever it is given (no `https` check), the README suggests an
+ *    `http` callback for a local trial, and `validate_redirect_uri` would reject that same string on any
+ *    save, including a save of the site title. Omitting what did not change makes that unreachable for
+ *    every field, and it makes this function and `credentialChanges` agree by construction: both read
+ *    "equals the stored value" as "nothing happens here".
  *
- * The two secrets are the fields `view` cannot speak for — `hasClientSecret` is a boolean and the site
- * password is not on the wire at all — so a typed value there is always submitted. That is the safe
- * direction: rewriting the same secret is a no-op, while dropping one would be a logout.
+ * `publicAccess` follows the same rule with a boolean comparison. It is not a credential, so it is not in
+ * `credentialChanges`, and its `false` is a real value the backend must receive — the one asymmetry
+ * between it and the text fields is that "blank" has no meaning for it.
  *
- * Trimming follows the same split the wizard makes: the tenant, the client id and the callback
- * address are compared or parsed by the backend, so surrounding space is noise; the title, the logo,
- * the password and the secret are opaque text, so trimming them would change what is stored.
+ * `clientSecret` is the field `view` cannot speak for — `hasClientSecret` is a boolean — so a typed value
+ * there is always submitted. That is the safe direction: rewriting the same secret is a no-op, while
+ * dropping one would be a logout.
+ *
+ * Trimming follows the same split the wizard makes: the tenant, the client id and the callback address are
+ * compared or parsed by the backend, so surrounding space is noise; the title and the logo are opaque
+ * text, so trimming them would change what is stored.
  */
 export function buildSettingsPayload(form: SettingsForm, view: SettingsView): SettingsPayload {
   const payload: SettingsPayload = {};
@@ -146,9 +161,9 @@ export function buildSettingsPayload(form: SettingsForm, view: SettingsView): Se
   if (!isBlank(form.siteLogo) && form.siteLogo !== view.siteLogo) {
     payload.siteLogo = form.siteLogo;
   }
-  // No stored value to compare against, for either secret: see the doc comment.
-  if (!isBlank(form.sitePassword)) {
-    payload.sitePassword = form.sitePassword;
+  // The switch: a boolean comparison, not a blank check. `false` is a value here.
+  if (form.publicAccess !== view.publicAccess) {
+    payload.publicAccess = form.publicAccess;
   }
   if (!isBlank(form.streamMode)) {
     if (!isKnownMode(form.streamMode)) {
@@ -177,24 +192,26 @@ export function buildSettingsPayload(form: SettingsForm, view: SettingsView): Se
 /**
  * The form as it opens: the stored view, minus what the server cannot show.
  *
- * The two secrets start blank whatever is stored — `sitePassword` is not on the wire at all and
- * `clientSecret` only through `hasClientSecret` — which is exactly why blank has to mean "keep".
+ * The client secret starts blank whatever is stored — it is only on the wire through `hasClientSecret` —
+ * which is exactly why blank has to mean "keep". `publicAccess` is copied across as-is: a switch
+ * initialised to `false` would render a public instance as closed, and nothing on the form would then
+ * correct it, because an unchanged-looking switch submits nothing.
  *
  * `redirectUri` stays blank when nothing is stored, rather than being filled with the derived address
- * the way the wizard fills it. There, the visitor has to copy the address into Azure; here, writing
- * it into the field would make the next save submit a value that differs from the stored (empty)
- * one, and the backend counts that as a credential change — a save of the site title would drop the
- * refresh token for a field nobody touched. The panel shows the derived address as a hint instead.
+ * the way the wizard fills it. There, the visitor has to copy the address into Azure; here, writing it
+ * into the field would make the next save submit a value that differs from the stored (empty) one, and
+ * the backend counts that as a credential change — a save of the site title would drop the refresh token
+ * for a field nobody touched. The page shows the derived address as a hint instead.
  *
- * What a stored address is kept as, it is kept as: the panel shows the bytes Microsoft is actually
- * sent, and `buildSettingsPayload` omits it again unless the owner edits it, so a stored `http`
- * callback (which the wizard accepts and `PUT /api/settings` would reject) cannot break a save.
+ * What a stored address is kept as, it is kept as: the page shows the bytes Microsoft is actually sent,
+ * and `buildSettingsPayload` omits it again unless the owner edits it, so a stored `http` callback (which
+ * the wizard accepts and `PUT /api/settings` would reject) cannot break a save.
  */
 export function settingsFormFromView(view: SettingsView): SettingsForm {
   return {
     siteTitle: view.siteTitle,
     siteLogo: view.siteLogo,
-    sitePassword: "",
+    publicAccess: view.publicAccess,
     streamMode: view.streamMode,
     tenant: view.tenant,
     clientId: view.clientId,
@@ -206,16 +223,17 @@ export function settingsFormFromView(view: SettingsView): SettingsForm {
 /**
  * Which credentials this form would actually change, in the order the backend compares them.
  *
- * `PUT /api/settings` deletes `meta:refresh_token` when the stored tenant, client id, secret or
- * callback differs after the write (spec §6.3: 改凭据后需重新授权). The panel warns before saving when
- * this is non-empty, because the alternative is a user who edited a title and is suddenly back at the
- * Microsoft sign-in with no explanation.
+ * `PUT /api/settings` deletes `meta:refresh_token` when the stored tenant, client id, secret or callback
+ * differs after the write (spec §6.3: 改凭据后需重新授权). The page warns before saving when this is
+ * non-empty, because the alternative is a user who edited a title and is suddenly back at the Microsoft
+ * sign-in with no explanation. `publicAccess` is deliberately not one of the four: the backend writes it
+ * without touching the token, because the switch is presentation and not a credential.
  *
- * The comparison is made against what the payload will do, not against what the inputs contain: a
- * blank field is omitted, so it keeps its stored value and is not a change — and neither is a field
- * that still holds it, which `buildSettingsPayload` omits for exactly the same reason. The secret is
- * the one field that cannot be compared — the stored value is never sent down — so any typed secret
- * counts, which is the safe direction: a needless warning beats a surprise logout.
+ * The comparison is made against what the payload will do, not against what the inputs contain: a blank
+ * field is omitted, so it keeps its stored value and is not a change — and neither is a field that still
+ * holds it, which `buildSettingsPayload` omits for exactly the same reason. The secret is the one field
+ * that cannot be compared — the stored value is never sent down — so any typed secret counts, which is the
+ * safe direction: a needless warning beats a surprise logout.
  */
 export function credentialChanges(form: SettingsForm, view: SettingsView): CredentialField[] {
   const changed: CredentialField[] = [];
@@ -240,8 +258,8 @@ export function credentialChanges(form: SettingsForm, view: SettingsView): Crede
 /**
  * `GET /api/settings`: the stored settings, with the secret reduced to `hasClientSecret`.
  *
- * Needs a site session when a password is set (401 `unauthorized` otherwise) — which is why the panel
- * is only reachable from the navbar on the browser landing, where a session already exists.
+ * Requires an admin session (401 `unauthorized` otherwise) — which is why the page reads it on mount:
+ * `/admin` only renders the settings for a caller the shell has already confirmed is the admin.
  */
 export function getSettings(): Promise<SettingsView> {
   return request<SettingsView>("/api/settings");
@@ -250,10 +268,10 @@ export function getSettings(): Promise<SettingsView> {
 /**
  * `PUT /api/settings`: writes what the payload carries and keeps the rest; returns the new view.
  *
- * A rejected body (a blank client id, a non-https callback, an unknown mode) changes nothing at all —
- * the backend validates before it writes — so the panel can show the backend's message and leave the
- * form as it was. That is also why the payload omits unchanged fields: a field the owner never touched
- * must not be able to fail the validation and take the whole save with it.
+ * A rejected body (a blank client id, a non-https callback, an unknown mode) changes nothing at all — the
+ * backend validates before it writes — so the page can show the backend's message and leave the form as
+ * it was. That is also why the payload omits unchanged fields: a field the owner never touched must not be
+ * able to fail the validation and take the whole save with it.
  */
 export function putSettings(payload: SettingsPayload): Promise<SettingsView> {
   return request<SettingsView>("/api/settings", { method: "PUT", body: JSON.stringify(payload) });

@@ -1,7 +1,11 @@
-/* The navbar 浮层 chrome — 收藏 / 最近访问 / 设置. Tokens only — see styles/theme.scss.
+/* The navbar 浮层 chrome — 收藏 / 最近访问. Tokens only — see styles/theme.scss.
  *
- * One stylesheet for the panel shell on purpose: the three panels are the same card with different bodies,
- * and two files would drift the first time one gains a row or a z-index. */
+ * One stylesheet for the panel shell on purpose: the two panels are the same card with different bodies,
+ * and two files would drift the first time one gains a row or a z-index.
+ *
+ * 设置 used to be a third body — a two-column form — which is where `.wide` and `.formBody` came from.
+ * It is a page at `/admin` now (spec §6.2), so both rules are gone along with the caller: the page owns
+ * its own scroll container, and nothing but a list goes inside this card. */
 
 /*
  * The click-away layer. No background: this is a popover, not a modal, so the listing stays readable
@@ -17,16 +21,6 @@
   inset: 0;
   z-index: 15;
   background: transparent;
-}
-
-/*
- * The settings form's scroll container: a form body scrolls, not the card, so the header stays put and the
- * fields move — the same rule the list follows with `.list`. Named apart from `.body`, which is a row's
- * text column in the list panels.
- */
-.formBody {
-  overflow-y: auto;
-  padding: var(--space-4);
 }
 
 /*
@@ -49,23 +43,6 @@
   border-radius: var(--radius-lg);
   background: var(--surface);
   box-shadow: var(--shadow-lg);
-}
-
-/*
- * The settings form is two columns of inputs, so it needs more width than a list of rows fits in. A second
- * class on the same card rather than a second panel: everything else about it — the anchor, the z-index, the
- * close button, the scroll rule — is the shell's and must not be restated. Declared after `.panel` so it
- * wins the cascade on equal specificity.
- */
-.wide {
-  width: min(38rem, calc(100vw - 2 * var(--space-4)));
-  /*
-   * Taller than a list panel, because a form must be scrollable *and* keep its submit button reachable:
-   * at the list's 32rem the settings form scrolls ~300px and the 保存 button starts below the fold, where
-   * a click lands on the click-away layer instead. The form still scrolls on a short viewport; it just
-   * does not need to on a normal one.
-   */
-  max-height: min(82vh, 46rem);
 }
 
 .head {

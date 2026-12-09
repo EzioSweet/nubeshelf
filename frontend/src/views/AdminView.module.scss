@@ -1,4 +1,4 @@
-/* The site-password screen. Tokens only, as everywhere else — see styles/theme.scss. */
+/* 管理员页. Tokens only — see styles/theme.scss, which index.tsx loads once for the app. */
 
 .page {
   display: flex;
@@ -8,27 +8,31 @@
 }
 
 .card {
+  display: flex;
   width: 100%;
-  max-width: 380px;
+  max-width: 40rem;
+  flex-direction: column;
+  gap: var(--space-4);
   padding: var(--space-5);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--surface);
   box-shadow: var(--shadow);
-  /* Vertically centred on a tall screen: a login box looks lost when it hugs the top. */
+  /* Centred on a tall screen: a login box hugging the top looks lost. */
   align-self: center;
 }
 
 .title {
-  margin: 0 0 var(--space-1);
+  margin: 0;
   font-size: 1.2rem;
   font-weight: 600;
 }
 
-.subtitle {
-  margin: 0 0 var(--space-4);
+.hint {
+  margin: 0;
   color: var(--muted);
   font-size: 0.9rem;
+  line-height: 1.6;
 }
 
 .form {
@@ -43,13 +47,15 @@
 }
 
 .input {
+  box-sizing: border-box;
+  width: 100%;
   padding: var(--space-2) var(--space-3);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface-raised);
   color: var(--text);
-  font-family: inherit;
-  font-size: 0.95rem;
+  font-family: var(--font-mono);
+  font-size: 1rem;
 }
 
 .input:focus-visible {
@@ -58,7 +64,8 @@
 }
 
 .submit {
-  padding: var(--space-2) var(--space-4);
+  align-self: flex-start;
+  padding: var(--space-2) var(--space-5);
   border: 1px solid transparent;
   border-radius: var(--radius);
   background: var(--accent);
@@ -86,4 +93,32 @@
   background: var(--danger-soft);
   color: var(--danger);
   font-size: 0.9rem;
+}
+
+/* A quieter line than the error slot: where else to go, or what happens next. */
+.notice {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1.6;
+}
+
+.link {
+  margin-left: var(--space-2);
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.link:hover {
+  text-decoration: underline;
+}
+
+/* A command the owner has to run on the host, so it must not be reflowed into prose. */
+.code {
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
 }

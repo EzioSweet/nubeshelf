@@ -2,23 +2,29 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use actix_web::cookie::{time, Cookie, CookieBuilder, SameSite};
 use actix_web::http::header;
-use actix_web::{delete, get, post, put, web, HttpRequest, HttpResponse, ResponseError};
+use actix_web::{
+    delete, get, post, put, web, HttpRequest, HttpResponse, HttpResponseBuilder, ResponseError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::RwLockReadGuard;
 
+use crate::admin;
 use crate::graph::{GraphError, Item, ItemKind, ListResult, REFRESH_TOKEN_KEY, TOO_LARGE};
-use crate::store::{now_millis, Favorite, Progress, Recent, Settings, StreamMode};
+use crate::store::{
+    now_millis, now_secs, public_access_literal, Favorite, Progress, Recent, Settings, StreamMode,
+    ADMIN_LAST_TOTP_STEP_KEY, ADMIN_RECOVERY_TICKET_KEY, ADMIN_SESSION_VERSION_KEY,
+    ADMIN_TOTP_SECRET_KEY, PUBLIC_ACCESS_KEY, SITE_PASSWORD_KEY,
+};
 use crate::util::{normalize_path, parent_dirs};
 use crate::web::cookies::{
     hmac_sha256, sign_session, sign_unlock, verify_session, verify_unlock, COOKIE_TTL_SECS,
     SESSION_COOKIE, UNLOCK_COOKIE,
 };
 use crate::web::guard::filter_hidden;
+use crate::web::rate_limit::GLOBAL_SCOPE;
 use crate::web::stream::{
     content_disposition, download_name, fetch, inline_view, preview_view, proxy,
 };
@@ -108,6 +114,24 @@ impl ApiError {
         )
     }
 
+    /// 503 with the `unconfigured` code: the instance holds no OneDrive authorization at all.
+    ///
+    /// Kept apart from `upstream` on purpose, because the two ask opposite things of the visitor: an
+    /// `upstream` failure (Graph 5xx, Graph throttling, a proxy's 502) is worth a retry, while this one
+    /// cannot succeed until an admin connects the drive. Sharing 502 would make every retryable 5xx look
+    /// like a permanently unconfigured instance, and sharing the code would be the same lie in reverse.
+    ///
+    /// 503 rather than 403 or 409: the SPA maps a codeless 403 to `unauthorized` (a login prompt that
+    /// cannot fix this) and a codeless 409 to `bad_request`. A *coded* 503 is safe — `toApiError` keeps
+    /// the server's code and only falls back to the status map when the body does not parse.
+    pub fn unconfigured(message: impl Into<String>) -> Self {
+        Self::new(
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+            "unconfigured",
+            message,
+        )
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(
             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -125,6 +149,69 @@ impl ApiError {
         Self::new(
             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
             "reauthorize",
+            message,
+        )
+    }
+
+    /// 401: an enrollment existed but its deadline has passed, so it can no longer be confirmed.
+    ///
+    /// Distinct from `unauthorized` because the caller *did* hold a valid enrollment cookie: the UI
+    /// can say "the code expired, start again" instead of "you are not allowed here", and the two
+    /// need different recovery steps.
+    pub fn enrollment_expired(message: impl Into<String>) -> Self {
+        Self::new(
+            actix_web::http::StatusCode::UNAUTHORIZED,
+            "enrollment_expired",
+            message,
+        )
+    }
+
+    /// 409: another enrollment is already pending, and it is not this caller's to replace.
+    ///
+    /// The status says what a 401 could not: the request was legitimate, but the instance already has
+    /// one live enrollment and silently swapping its secret would strand the browser holding the QR.
+    pub fn enrollment_in_progress(message: impl Into<String>) -> Self {
+        Self::new(
+            actix_web::http::StatusCode::CONFLICT,
+            "enrollment_in_progress",
+            message,
+        )
+    }
+
+    /// 429: too many failed authentication attempts inside the window, for this address or instance-wide.
+    ///
+    /// The client is told to back off rather than to re-check the credential, and the handler refuses
+    /// before looking at the code at all — that is the point of asking the limiter first.
+    pub fn rate_limited(message: impl Into<String>) -> Self {
+        Self::new(
+            actix_web::http::StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            message,
+        )
+    }
+
+    /// 401 with the `otp_replayed` code: the code is correct but its time step was already spent.
+    ///
+    /// Kept separate from a plain wrong code so the UI can say "that one has been used, wait for a new
+    /// one" instead of "wrong password", which would send a confident user back to typing it again.
+    pub fn otp_replayed(message: impl Into<String>) -> Self {
+        Self::new(
+            actix_web::http::StatusCode::UNAUTHORIZED,
+            "otp_replayed",
+            message,
+        )
+    }
+
+    /// 403 `recovery_required`: the instance can only be enrolled from the machine it runs on.
+    ///
+    /// An instance that is configured but has no admin secret *and* no legacy site password has no
+    /// credential left to prove ownership with. The answer is `one-go admin recovery`, which mints a
+    /// one-shot token on the host itself — so the code names that route instead of letting a caller
+    /// start an enrollment nobody can authorise (spec §5.4: 无口令旧实例 … 不接受匿名自选绑定).
+    pub fn recovery_required(message: impl Into<String>) -> Self {
+        Self::new(
+            actix_web::http::StatusCode::FORBIDDEN,
+            "recovery_required",
             message,
         )
     }
@@ -151,10 +238,7 @@ impl ResponseError for ApiError {
 }
 
 pub fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or_default()
+    now_secs()
 }
 
 /// Trusts `X-Forwarded-Proto` from a TLS-terminating proxy, else the scheme of the connection.
@@ -193,13 +277,33 @@ fn cookie_builder(
         .finish()
 }
 
-fn session_cookie(state: &AppState, req: &HttpRequest) -> Cookie<'static> {
-    cookie_builder(
+fn session_cookie(state: &AppState, req: &HttpRequest) -> Result<Cookie<'static>, ApiError> {
+    Ok(cookie_builder(
         SESSION_COOKIE,
-        sign_session(&state.secret, unix_now().saturating_add(COOKIE_TTL_SECS)),
+        sign_session(
+            &state.secret,
+            unix_now().saturating_add(COOKIE_TTL_SECS),
+            session_version(state)?,
+        ),
         req,
         COOKIE_TTL_SECS,
-    )
+    ))
+}
+
+/// The admin session version every session cookie is minted with and checked against.
+///
+/// One reader for both halves on purpose: if signing and verifying disagreed about the current
+/// version, every cookie would be rejected. `Ok(0)` is the legitimate "no version yet" case — a key
+/// that has never been written — so a virgin instance still signs and accepts version-`0` sessions.
+///
+/// A key that exists but does not parse is an error, and both directions fail closed on it. Minting
+/// would hand out a version-`0` cookie, and verifying would compare every cookie against `0`, so a
+/// single corrupt byte would let any unexpired pre-bump cookie back in and defeat revocation.
+fn session_version(state: &AppState) -> Result<u64, ApiError> {
+    state
+        .store
+        .session_version()
+        .map_err(|error| ApiError::internal(format!("读取会话版本失败：{error}")))
 }
 
 fn cleared_session_cookie(req: &HttpRequest) -> Cookie<'static> {
@@ -220,27 +324,85 @@ fn unlock_cookie(state: &AppState, req: &HttpRequest, paths: &[String]) -> Cooki
     )
 }
 
-/// A valid, unexpired `session` cookie signed with the current session secret.
+/// A valid, unexpired `session` cookie signed with the current session secret and carrying the
+/// current session version.
+///
+/// Fails closed when the stored version cannot be read: if we cannot say which version is current,
+/// no cookie can match it, so every session is refused rather than silently compared against `0`.
 fn session_cookie_valid(req: &HttpRequest, state: &AppState) -> bool {
+    let ver = match session_version(state) {
+        Ok(ver) => ver,
+        Err(_) => return false,
+    };
     req.cookie(SESSION_COOKIE)
-        .and_then(|cookie| verify_session(&state.secret, cookie.value(), unix_now()).map(|_| ()))
+        .and_then(|cookie| {
+            verify_session(&state.secret, cookie.value(), unix_now(), ver).map(|_| ())
+        })
         .is_some()
 }
 
-/// An empty site password opens the site; otherwise the signed `session` cookie must be valid.
-pub fn session_ok(req: &HttpRequest, state: &AppState) -> bool {
-    let settings: RwLockReadGuard<'_, Settings> = match state.settings.try_read() {
-        Ok(settings) => settings,
-        // A write is in flight: fail closed rather than read a half-applied password.
-        Err(_) => return false,
-    };
-    settings.site_password.is_empty() || session_cookie_valid(req, state)
+/// The admin session version this request bears, or 401 when it bears none.
+///
+/// Built on the one verifier rather than a second copy of it: if signing, [`session_cookie_valid`]
+/// and this function ever disagreed about what a session is, a cookie would be minted that the next
+/// request refuses. A corrupt counter is a 500 here and not a 401 — "we cannot say which version is
+/// current" is a server fault, and [`session_version`] owns that decision.
+fn admin_session_version(req: &HttpRequest, state: &AppState) -> Result<u64, ApiError> {
+    let ver = session_version(state)?;
+    if session_cookie_valid(req, state) {
+        Ok(ver)
+    } else {
+        Err(ApiError::unauthorized("请先登录"))
+    }
 }
 
-/// True only while the in-memory settings still carry no `clientId`, i.e. the install is virgin.
+/// Whether the request carries an admin session: a signed, unexpired cookie minted at the version
+/// now current.
+fn admin_authenticated(req: &HttpRequest, state: &AppState) -> bool {
+    session_cookie_valid(req, state)
+}
+
+/// The admin gate: 401 unless the request carries a valid admin session, and the version it carries.
 ///
-/// Fails closed: if a settings write is in flight we report "configured", so setup demands a
-/// session rather than briefly reopening itself.
+/// This is the *only* way into a private endpoint. There is deliberately no "no credential is
+/// configured yet, so let them in" arm: an instance with no admin enrolled has no legitimate caller
+/// for these routes at all, which is exactly the anonymous-write takeover that spec §5.4 removes.
+fn require_admin(req: &HttpRequest, state: &AppState) -> Result<u64, ApiError> {
+    admin_session_version(req, state)
+}
+
+/// The in-memory public-access switch, failing closed while a settings write is in flight.
+///
+/// "Closed" is the safe answer: a half-applied write must not be read as "the owner just opened the
+/// site", and the very next request after the publish sees the committed value.
+fn public_access(state: &AppState) -> bool {
+    match state.settings.try_read() {
+        Ok(settings) => settings.public_access,
+        Err(_) => false,
+    }
+}
+
+/// The read gate: `publicAccess || adminAuthenticated` (spec §5.4), reporting whether the caller is
+/// the admin.
+///
+/// The answer matters, not only that the call is allowed: a public listing must carry
+/// `progress: null` while the admin's listing carries their playback positions, so the caller needs
+/// to know *which* of the two arms let them in. Checked against the session first — a public
+/// instance's admin still gets the admin view.
+fn require_read(req: &HttpRequest, state: &AppState) -> Result<bool, ApiError> {
+    if admin_authenticated(req, state) {
+        return Ok(true);
+    }
+    if public_access(state) {
+        return Ok(false);
+    }
+    Err(ApiError::unauthorized("站点已关闭公开访问，请管理员登录"))
+}
+
+/// Whether the instance is still virgin, i.e. the in-memory settings carry no `clientId`.
+///
+/// Fails closed: if a settings write is in flight we report "configured", so setup stays closed
+/// rather than briefly reopening itself.
 fn client_id_is_empty(state: &AppState) -> bool {
     match state.settings.try_read() {
         Ok(settings) => settings.client_id.trim().is_empty(),
@@ -248,32 +410,25 @@ fn client_id_is_empty(state: &AppState) -> bool {
     }
 }
 
-/// Setup is open while the instance is unconfigured (no `clientId` yet), and beyond that only to a
-/// caller holding a valid session cookie.
+/// Whether a legacy instance still has to be migrated: a stored site password and no admin secret.
 ///
-/// `session_ok` cannot be reused directly here: it reports `true` for a passwordless site, which
-/// would leave setup — and therefore the Azure credentials — open forever to anonymous callers. The
-/// credential half is the right predicate once a `clientId` exists, so a configured-but-passwordless
-/// instance is still closed to *setup* until its owner sets a site password (`PUT /api/settings`,
-/// which has a wider gate on purpose — see `settings_writable`).
-fn setup_is_open(req: &HttpRequest, state: &AppState) -> bool {
-    client_id_is_empty(state) || session_cookie_valid(req, state)
-}
-
-/// The settings gate: `setup_is_open`, plus "the instance has no site password yet".
-///
-/// Rationale: a passwordless instance is open by documented design — `session_ok` already lets
-/// anyone read the whole drive — so refusing configuration writes there buys nothing and costs
-/// recoverability.
-///
-/// Without the extra arm the gate is a terminal lockout: `POST /api/login` answers 400 while
-/// `site_password` is empty, so no session cookie can be minted, and an empty `sitePassword` means
-/// "keep", so the password can never be added either. A configured-but-passwordless instance (the
-/// state a pre-gate anonymous PUT left behind) would be permanently unreachable for
-/// `PUT /api/settings` *and* `POST /api/setup`. The first write that sets a password closes the door
-/// behind it, because `session_ok` then demands a session for everyone.
-fn settings_writable(req: &HttpRequest, state: &AppState) -> bool {
-    session_ok(req, state) || client_id_is_empty(state)
+/// Both halves are needed. A password alone means the instance has never been enrolled through the
+/// new flow, which is what `POST /api/admin/migrate` (Task 5) exists for; a password *beside* an
+/// admin secret is the leftover of an enrollment whose commit is already past, so it is not a state
+/// the UI should act on.
+fn migration_required(state: &AppState) -> Result<bool, ApiError> {
+    let legacy = state
+        .store
+        .get_str(SITE_PASSWORD_KEY)
+        .map_err(|error| ApiError::internal(format!("读取口令状态失败：{error}")))?;
+    if legacy.is_none_or(|password| password.is_empty()) {
+        return Ok(false);
+    }
+    let enrolled = state
+        .store
+        .admin_secret()
+        .map_err(|error| ApiError::internal(format!("读取管理员状态失败：{error}")))?;
+    Ok(enrolled.is_none())
 }
 
 /// Compares two secrets through fixed-width HMACs, so the comparison itself is constant-time.
@@ -311,59 +466,69 @@ fn authorized(state: &AppState) -> Result<bool, ApiError> {
         .map_err(|error| ApiError::internal(format!("读取授权状态失败：{error}")))
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Prefill {
-    tenant: String,
-    client_id: String,
-    redirect_uri: String,
-    has_client_secret: bool,
-    site_title: String,
-    site_logo: String,
-    stream_mode: &'static str,
-}
-
+/// The public landing contract (spec §5.4). Seven fields, and deliberately no Azure prefill: a
+/// configuration that names the tenant, client id and callback address belongs to `/api/settings`,
+/// which is admin-only now.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigResponse {
     site_title: String,
     site_logo: String,
-    site_auth_required: bool,
-    authorized: bool,
+    /// `canRead` for an anonymous visitor; the switch the admin controls from `/admin`.
+    public_access: bool,
+    /// Whether an admin authenticator has been bound — the instance is enrolled.
+    admin_configured: bool,
+    /// Never configured: `/setup` is the screen.
     setup_required: bool,
-    prefill: Prefill,
+    /// A legacy site password with no authenticator yet: `/admin` must offer the migration.
+    migration_required: bool,
+    /// A refresh token exists, so the drive is reachable. Not the same fact as `setup_required`.
+    authorized: bool,
 }
 
 #[get("/api/config")]
 pub async fn config(state: web::Data<AppState>) -> Result<HttpResponse, ApiError> {
     let settings = settings_snapshot(&state).await;
-    let authorized = authorized(&state)?;
+    let admin_configured = state
+        .store
+        .admin_secret()
+        .map_err(|error| ApiError::internal(format!("读取管理员状态失败：{error}")))?
+        .is_some();
     Ok(HttpResponse::Ok().json(ConfigResponse {
         site_title: settings.site_title.clone(),
         site_logo: settings.site_logo.clone(),
-        site_auth_required: !settings.site_password.is_empty(),
-        authorized,
-        // "Needs setup" means *never configured*, which is the same predicate `setup_is_open` and
-        // `settings_writable` already use — not "no refresh token". Spec §7.2 lists four landings and
-        // calls `/setup` the 首次 wizard, reachable 仅 `setupRequired`; §6.3:158 then describes a
-        // separate 授权引导页 for `authorized: false`. Keying this on `!authorized` collapsed the two:
-        // the authorize page became unreachable, a configured-but-unauthorised owner was dumped into the
-        // wizard (whose blank fields *clear* what is stored, unlike the settings panel), and the ⚙ panel
-        // disappeared exactly when the credentials needed fixing. A token is a *later* fact than a
+        public_access: settings.public_access,
+        admin_configured,
+        // "Needs setup" means *never configured*, keyed on the committed `clientId` — not on
+        // `!authorized` (spec §7.2 lists four landings; collapsing the two made `/authorize`
+        // unreachable and dumped an owner who changed their Azure credentials into a first-run
+        // wizard whose blank fields *clear* what they just typed). A token is a *later* fact than a
         // clientId, so `setup_required` must not depend on it.
         setup_required: client_id_is_empty(&state),
-        prefill: Prefill {
-            tenant: settings.tenant.clone(),
-            client_id: settings.client_id.clone(),
-            redirect_uri: settings.redirect_uri.clone(),
-            has_client_secret: !settings.client_secret.is_empty(),
-            site_title: settings.site_title.clone(),
-            site_logo: settings.site_logo.clone(),
-            stream_mode: settings.stream_mode.as_str(),
-        },
+        migration_required: migration_required(&state)?,
+        authorized: authorized(&state)?,
     }))
 }
 
+// ---- first-run enrollment ---------------------------------------------------------------------
+//
+// `POST /api/setup` no longer configures anything. It stages a pending enrollment — the wizard's
+// settings, a fresh TOTP secret and the hash of a cookie token — and hands back a QR code. Only
+// `POST /api/setup/confirm`, holding a 6-digit code from that QR, commits the whole thing in one sled
+// batch. That ordering is the fix for the first-run exposure window: between opening the wizard and
+// binding an authenticator the instance used to be fully configured and reachable with the owner's own
+// Azure credentials, and a wizard abandoned halfway left the instance half-configured with no way back.
+
+/// The enrollment cookie: it proves the caller is the browser that was shown the QR.
+const SETUP_COOKIE: &str = "onego_setup";
+/// Its lifetime matches the pending record's: past the record's deadline the cookie can unlock
+/// nothing, so there is nothing to keep it around for.
+const SETUP_COOKIE_TTL_SECS: i64 = admin::ENROLLMENT_TTL_SECS;
+
+/// The body of `POST /api/setup`: the wizard's Azure and site fields, and *no* site password.
+///
+/// The site password is gone from the product; access is `Settings::public_access` (Task 4 exposes the
+/// switch), so setup stages `public_access = true` and an empty password unconditionally.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupBody {
@@ -378,51 +543,140 @@ pub struct SetupBody {
     #[serde(default)]
     pub site_title: String,
     #[serde(default)]
-    pub site_password: String,
-    #[serde(default)]
     pub site_logo: String,
     #[serde(default)]
     pub stream_mode: String,
 }
 
-#[post("/api/setup")]
-pub async fn setup(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-    body: web::Json<SetupBody>,
-) -> Result<HttpResponse, ApiError> {
-    let body = body.into_inner();
-    // Setup stays open only while the instance has never been configured (no stored `clientId`);
-    // once one exists the caller must hold a valid session cookie, or a passwordless instance would
-    // let anyone rewrite the Azure credentials.
-    if !setup_is_open(&req, &state) {
-        return Err(ApiError::forbidden("请先登录后再修改初始化设置"));
-    }
-    if body.client_id.trim().is_empty() {
-        return Err(ApiError::bad_request("Client ID 不能为空"));
-    }
+/// The body of `POST /api/setup/confirm`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmBody {
+    #[serde(default)]
+    pub code: String,
+}
 
-    let stream_mode = StreamMode::parse(&body.stream_mode).unwrap_or(StreamMode::Redirect);
-    // Same serialisation as `put_settings`: setup writes the whole struct, so it must not interleave
-    // with a concurrent settings write.
-    let _write_guard = state.settings_write.lock().await;
-    // Neither secret is ever echoed back, so on a re-run both wizard fields are blank. Blank means
-    // *keep* here, exactly as in `put_settings` — the two writes now share one rule. The alternative
-    // (writing verbatim) made "open the wizard, change the title, save" wipe the Azure secret and,
-    // worse, the site password, silently turning a protected instance world-readable; the UI ticks
-    // that used to stand in for this rule are gone because the write itself is no longer destructive.
-    let current = settings_snapshot(&state).await;
-    let keep_if_empty = |stored: String, submitted: String| {
+/// The only two fields an enrollment ever returns. The secret and the `otpauth://` URI stay server-side:
+/// the QR is rendered from the URI and the URI is then dropped, so there is no field a future handler
+/// can serialise by accident.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrollmentResponse {
+    qr_data_url: String,
+    expires_at: i64,
+}
+
+/// Never cache an enrollment artifact: a QR on a shared proxy or a browser's history is a code generator
+/// handed to whoever uses that machine next.
+fn no_store(mut response: HttpResponseBuilder) -> HttpResponseBuilder {
+    response.insert_header((header::CACHE_CONTROL, "no-store"));
+    response
+}
+
+fn setup_cookie(req: &HttpRequest, token: &str) -> Cookie<'static> {
+    cookie_builder(SETUP_COOKIE, token.to_string(), req, SETUP_COOKIE_TTL_SECS)
+}
+
+fn cleared_setup_cookie(req: &HttpRequest) -> Cookie<'static> {
+    cookie_builder(SETUP_COOKIE, String::new(), req, 0)
+}
+
+/// The raw enrollment token the browser holds, or `None` when there is no usable one.
+///
+/// An empty value counts as absent: a cleared cookie is still *sent* until it expires, and hashing `""`
+/// and comparing it against a record would treat "no enrollment" and "a cleared cookie" alike.
+fn setup_token(req: &HttpRequest) -> Option<String> {
+    enrollment_token(req, SETUP_COOKIE)
+}
+
+/// The non-empty value of the named cookie, or `None`. See [`setup_token`] for why empty is absent.
+fn enrollment_token(req: &HttpRequest, name: &str) -> Option<String> {
+    req.cookie(name)
+        .map(|cookie| cookie.value().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// The pending enrollment this request's cookie unlocks.
+///
+/// Three things must all hold, and each failure says something different:
+/// - a cookie whose hash matches the record (else 401: this caller is not the enrolled browser),
+/// - a record that still exists and is not expired (expired is its own code, 401 `enrollment_expired`,
+///   because the caller *was* legitimate and simply ran out of time — the recovery is to start again),
+/// - the kind this route owns (`Setup`; a migration/reset/recovery record belongs to the Task 4/5 routes
+///   and must not be confirmable through the first-run door).
+///
+/// The comparison hashes the *presented* token and compares it to the stored hash, so the token itself
+/// is never needed server-side beyond this moment.
+fn enrollment_for(
+    req: &HttpRequest,
+    state: &AppState,
+) -> Result<admin::PendingEnrollment, ApiError> {
+    let presented = setup_token(req).ok_or_else(|| ApiError::unauthorized("没有进行中的绑定"))?;
+    pending_unlocked_by(state, &presented, &[admin::EnrollmentKind::Setup])
+}
+
+/// The core of every enrollment gate: the record the presented token unlocks, if this route owns it.
+///
+/// The order is deliberate and security-relevant, and Task 3's review approved it:
+///
+/// 1. **The token hash is compared before the kind is looked at.** Answering "that is the wrong kind of
+///    enrollment" to a caller who does not hold the token would confirm the existence of an enrollment
+///    and which flow it belongs to, to anyone who asks. A caller that cannot prove it holds the token
+///    gets one answer, whatever is staged.
+/// 2. **Then the kind**, because the four flows differ in who may reach them: the wizard's door must not
+///    confirm a migration, and the migration door must not confirm a `Setup` record's staged settings.
+///
+/// Both cookie tokens are already fixed-width digests after hashing, so the comparison cannot leak the
+/// presented token's length.
+fn pending_unlocked_by(
+    state: &AppState,
+    presented: &str,
+    allowed: &[admin::EnrollmentKind],
+) -> Result<admin::PendingEnrollment, ApiError> {
+    let record = match admin::read_pending(&state.store)
+        .map_err(internal_store("读取绑定状态失败"))?
+    {
+        admin::PendingStatus::Live(record) => *record,
+        admin::PendingStatus::Expired => {
+            return Err(ApiError::enrollment_expired("绑定已过期，请重新开始"))
+        }
+        admin::PendingStatus::Absent => return Err(ApiError::unauthorized("没有进行中的绑定")),
+    };
+    let presented_hash = admin::hash_token(&state.secret, presented);
+    if !constant_time_eq(&state.secret, &presented_hash, &record.token_hash) {
+        return Err(ApiError::unauthorized("绑定凭据无效"));
+    }
+    if !allowed.contains(&record.kind) {
+        return Err(ApiError::unauthorized("该绑定不属于此流程"));
+    }
+    Ok(record)
+}
+
+/// Maps a store failure onto the shared 500 envelope with a fixed prefix.
+fn internal_store(prefix: &'static str) -> impl Fn(anyhow::Error) -> ApiError {
+    move |error| ApiError::internal(format!("{prefix}：{error}"))
+}
+
+/// The settings a setup start stages, without writing them anywhere.
+///
+/// The "blank means keep" rule for the client secret is unchanged from the old single-phase setup: the
+/// wizard renders both secret fields blank because neither is ever echoed back, so a re-run must not
+/// wipe a stored credential. On a virgin install there is nothing to keep, which is the common case.
+fn staged_settings(body: SetupBody, current: &Settings) -> Settings {
+    let keep_if_empty = |stored: &str, submitted: String| {
         if submitted.is_empty() {
-            stored
+            stored.to_string()
         } else {
             submitted
         }
     };
-    let settings = Settings {
+    Settings {
         site_title: body.site_title,
-        site_password: keep_if_empty(current.site_password.clone(), body.site_password),
-        stream_mode,
+        // Setup no longer owns a password: the site is public until the admin says otherwise, and the
+        // legacy key is deleted by the commit.
+        site_password: String::new(),
+        public_access: true,
+        stream_mode: StreamMode::parse(&body.stream_mode).unwrap_or(StreamMode::Redirect),
         site_logo: body.site_logo,
         tenant: if body.tenant.is_empty() {
             DEFAULT_TENANT.to_string()
@@ -430,43 +684,945 @@ pub async fn setup(
             body.tenant
         },
         client_id: body.client_id,
-        client_secret: keep_if_empty(current.client_secret.clone(), body.client_secret),
+        client_secret: keep_if_empty(&current.client_secret, body.client_secret),
         redirect_uri: body.redirect_uri,
-    };
-    settings
-        .save(&state.store)
-        .map_err(|error| ApiError::internal(format!("保存设置失败：{error}")))?;
-    *state.settings.write().await = settings.clone();
-    state.tokens.update_settings(&settings);
-
-    let mut response = HttpResponse::Ok();
-    if !settings.site_password.is_empty() {
-        response.cookie(session_cookie(&state, &req));
     }
-    Ok(response.json(json!({ "ok": true })))
 }
 
-#[derive(Debug, Deserialize)]
-pub struct LoginBody {
+/// `POST /api/setup`: stage an enrollment and return its QR. **Nothing is committed here.**
+///
+/// Open only while the instance has never been configured (no stored `clientId`). Unlike the old gate,
+/// a session cookie no longer opens it: after the first successful enrollment the wizard is closed,
+/// full stop, which is what keeps a configured instance's Azure credentials unwritable from outside.
+#[post("/api/setup")]
+pub async fn setup(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<SetupBody>,
+) -> Result<HttpResponse, ApiError> {
+    let body = body.into_inner();
+    // Serialised with the settings writes so a start and a commit cannot interleave.
+    let _write_guard = state.settings_write.lock().await;
+    // The virgin gate is read *under* the lock: `setup_confirm` publishes the committed settings before
+    // it releases the lock, so a check made before acquiring it can pass on a view a commit is about to
+    // replace — and the start would then stage a second enrollment on a configured instance.
+    if !client_id_is_empty(&state) {
+        return Err(ApiError::forbidden("实例已初始化，无法重新绑定"));
+    }
+    if body.client_id.trim().is_empty() {
+        return Err(ApiError::bad_request("Client ID 不能为空"));
+    }
+    // Validated before anything is staged, so a rejected body leaves the store untouched — the same
+    // rule `put_settings` applies.
+    if !body.redirect_uri.is_empty() {
+        validate_redirect_uri(&body.redirect_uri)?;
+    }
+    // An expired record is dropped first: it cannot be confirmed, so it must not hold the slot.
+    admin::clear_expired_pending(&state.store).map_err(internal_store("读取绑定状态失败"))?;
+    if admin::load_pending(&state.store)
+        .map_err(internal_store("读取绑定状态失败"))?
+        .is_some()
+    {
+        // One enrollment at a time. Replacing it would strand the first browser in front of a QR whose
+        // secret no longer exists, so the newcomer is told to wait (or the first browser cancels).
+        return Err(ApiError::enrollment_in_progress(
+            "已有进行中的绑定，请先完成或取消",
+        ));
+    }
+
+    let current = settings_snapshot(&state).await;
+    let settings = staged_settings(body, &current);
+    let secret = admin::new_secret();
+    let token = admin::random_token();
+    // The version is read now, not at commit time: it is the version a human was shown a QR against,
+    // and a corrupt counter must fail the start rather than mint a doomed enrollment.
+    let session_version = session_version(&state)?;
+    let expires_at = unix_now().saturating_add(SETUP_COOKIE_TTL_SECS);
+    let record = admin::PendingEnrollment {
+        kind: admin::EnrollmentKind::Setup,
+        secret: secret.clone(),
+        token_hash: admin::hash_token(&state.secret, &token),
+        expires_at,
+        session_version,
+        settings: Some(settings),
+    };
+    admin::store_pending(&state.store, &record).map_err(internal_store("保存绑定状态失败"))?;
+
+    let qr_data_url =
+        admin::qr_data_url(&secret).map_err(|_| ApiError::internal("生成二维码失败"))?;
+    Ok(no_store(HttpResponse::Ok())
+        .cookie(setup_cookie(&req, &token))
+        .json(EnrollmentResponse {
+            qr_data_url,
+            expires_at,
+        }))
+}
+
+/// `GET /api/setup/qr`: re-read the QR of the enrollment this browser started.
+///
+/// Exists because the wizard's only other copy of the code is on screen: a page refresh, or a second
+/// tab, would otherwise leave the user with an enrollment they cannot complete and no way to see it.
+#[get("/api/setup/qr")]
+pub async fn setup_qr(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, ApiError> {
+    let record = enrollment_for(&req, &state)?;
+    let qr_data_url =
+        admin::qr_data_url(&record.secret).map_err(|_| ApiError::internal("生成二维码失败"))?;
+    Ok(no_store(HttpResponse::Ok()).json(EnrollmentResponse {
+        qr_data_url,
+        expires_at: record.expires_at,
+    }))
+}
+
+/// `POST /api/setup/confirm`: check the code, then commit everything at once.
+///
+/// The commit is a single sled batch — settings, TOTP secret, session version, spent step, and the
+/// removal of the pending record and the legacy site password — followed by a flush. Either every key
+/// is on disk or none is, so there is no window in which the instance is configured but unenrolled, or
+/// enrolled but still holding a pending record. The session cookie is minted only after the batch is
+/// durable, at the version the batch just wrote.
+#[post("/api/setup/confirm")]
+pub async fn setup_confirm(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<ConfirmBody>,
+) -> Result<HttpResponse, ApiError> {
+    // The directly-connected address, never `X-Forwarded-For`: a header the caller writes cannot be the
+    // identity a brute-force budget is measured against.
+    let scope = peer_scope(&req);
+    let now = unix_now();
+    if !state.auth_rate_limiter.allow_attempt(&scope, now) {
+        return Err(ApiError::rate_limited("尝试次数过多，请稍后再试"));
+    }
+    let record = enrollment_for(&req, &state)?;
+    let settings = record
+        .settings
+        .clone()
+        .ok_or_else(|| ApiError::internal("绑定记录缺少待写入的设置"))?;
+
+    // From here the whole check-and-commit is serialised with every other settings write. Two confirms
+    // that raced each other would both read the same `last_totp_step`, both accept the same code, and
+    // both commit — spending one code twice, which is exactly what the persisted step exists to prevent.
+    // The lock is held across the batch so the step that decides acceptance is the step on disk.
+    let write_guard = state.settings_write.lock().await;
+    // "A pending record exists" does not authorise configuring an instance. A record on an instance that
+    // is already configured can only be one a start staged through the race the lock above closes, and
+    // confirming it would overwrite the committed credentials and replace the committed second factor.
+    // Checked under the lock, like the start's gate, so the two cannot disagree about "configured".
+    if !client_id_is_empty(&state) {
+        return Err(ApiError::forbidden("实例已初始化，无法重新绑定"));
+    }
+    let last_step = state
+        .store
+        .last_totp_step()
+        .map_err(internal_store("读取动态码状态失败"))?;
+    let step = match admin::verify_code(&record.secret, &body.code, now, last_step) {
+        Ok(step) => step,
+        // Both refusals count as a failed attempt, on the address *and* against the instance-wide
+        // budget, so a caller spread across many addresses cannot out-type the shared limit.
+        Err(admin::AdminError::ReplayedCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::otp_replayed("该动态码已使用，请稍后再试"));
+        }
+        // A valid enrollment cookie was presented, so any code here is a guess at its secret: both
+        // scopes, whether or not the guess was shaped like a code. Deliberately stricter than
+        // `login`, which has no cookie to gate on and must not let garbage fill the shared budget.
+        Err(admin::AdminError::MalformedCode) | Err(admin::AdminError::InvalidCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::unauthorized("动态码错误"));
+        }
+        // The staged secret is one we generated, so this is a server fault, not the caller's.
+        Err(admin::AdminError::InvalidSecret) | Err(admin::AdminError::QrEncoding) => {
+            return Err(ApiError::internal("绑定状态无效"))
+        }
+    };
+
+    // One batch, one atomic write: settings + admin material in, pending record and legacy password out.
+    let mut batch = sled::Batch::default();
+    settings.write_batch(&mut batch);
+    batch.insert(ADMIN_TOTP_SECRET_KEY.as_bytes(), record.secret.as_bytes());
+    batch.insert(
+        ADMIN_SESSION_VERSION_KEY.as_bytes(),
+        record.session_version.to_string().as_bytes(),
+    );
+    batch.insert(
+        ADMIN_LAST_TOTP_STEP_KEY.as_bytes(),
+        step.to_string().as_bytes(),
+    );
+    batch.remove(admin::PENDING_ENROLLMENT_KEY.as_bytes());
+    // Ordered after `write_batch`, which inserts an empty `meta:site_password`: a sled batch keeps one
+    // operation per key, so the remove wins and the legacy key is *gone* rather than present-but-empty.
+    // Gone matters because `Settings::load` migrates a missing key differently from an empty value, and
+    // Task 5's migration flow keys off "a legacy password exists".
+    batch.remove(SITE_PASSWORD_KEY.as_bytes());
+    state
+        .store
+        .apply_batch(&batch)
+        .map_err(internal_store("提交初始化设置失败"))?;
+    // Durable before it is acknowledged: a commit reported as done must survive a crash, or the browser
+    // moves on holding a session for an instance that is still unconfigured.
+    state
+        .store
+        .flush()
+        .map_err(internal_store("提交初始化设置失败"))?;
+
+    // Only now does the process agree with the disk, and the write lock is released with it: the
+    // published settings and the committed batch belong to the same writer.
+    *state.settings.write().await = settings.clone();
+    state.tokens.update_settings(&settings);
+    drop(write_guard);
+    // A correct code is a successful authentication for this address, so its failures stop counting.
+    state.auth_rate_limiter.record_success(&scope);
+    state.auth_rate_limiter.record_success(GLOBAL_SCOPE);
+
+    let session = sign_session(
+        &state.secret,
+        now.saturating_add(COOKIE_TTL_SECS),
+        record.session_version,
+    );
+    Ok(no_store(HttpResponse::Ok())
+        .cookie(cookie_builder(
+            SESSION_COOKIE,
+            session,
+            &req,
+            COOKIE_TTL_SECS,
+        ))
+        .cookie(cleared_setup_cookie(&req))
+        .json(json!({ "ok": true })))
+}
+
+/// `DELETE /api/setup`: cancel the enrollment this browser started and start over.
+///
+/// This is the only escape for a user who lost their cookie *and* their QR — and the only way a
+/// legitimate owner can replace a live enrollment, which is why `409` is not a dead end.
+#[delete("/api/setup")]
+pub async fn setup_cancel(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, ApiError> {
+    let _record = enrollment_for(&req, &state)?;
+    admin::delete_pending(&state.store).map_err(internal_store("清除绑定状态失败"))?;
+    Ok(no_store(HttpResponse::Ok())
+        .cookie(cleared_setup_cookie(&req))
+        .json(json!({ "ok": true })))
+}
+
+// ---- legacy migration and host-local recovery -------------------------------------------------
+//
+// Both flows reuse the two-phase enrollment Task 3 built: prove ownership (the old site password, or
+// a one-time token that only a person with shell access to the host can mint), stage a
+// `PendingEnrollment` behind the `onego_enroll` cookie, and commit nothing until a code from the new
+// secret checks out. What differs between them — and from the wizard — is only *who is allowed to
+// start one*.
+
+/// The enrollment cookie for migration, reset and recovery (spec §5.3). Distinct from `onego_setup`
+/// so a wizard cookie can never drive these flows: they commit different things, and the setup door
+/// owns the staged `Settings`.
+const ENROLL_COOKIE: &str = "onego_enroll";
+
+/// The kinds the admin enrollment routes own. `Setup` is deliberately absent — the wizard has its own
+/// endpoints, and its record carries a staged `Settings` these routes must not be able to commit.
+const ADMIN_ENROLLMENT_KINDS: &[admin::EnrollmentKind] = &[
+    admin::EnrollmentKind::Migration,
+    admin::EnrollmentKind::Reset,
+    admin::EnrollmentKind::Recovery,
+];
+
+fn enroll_cookie(req: &HttpRequest, token: &str) -> Cookie<'static> {
+    cookie_builder(ENROLL_COOKIE, token.to_string(), req, SETUP_COOKIE_TTL_SECS)
+}
+
+fn cleared_enroll_cookie(req: &HttpRequest) -> Cookie<'static> {
+    cookie_builder(ENROLL_COOKIE, String::new(), req, 0)
+}
+
+/// The pending record this request's `onego_enroll` cookie unlocks, if this route owns its kind.
+fn admin_enrollment_for(
+    req: &HttpRequest,
+    state: &AppState,
+) -> Result<admin::PendingEnrollment, ApiError> {
+    let presented =
+        admin_enrollment_token(req).ok_or_else(|| ApiError::unauthorized("没有进行中的绑定"))?;
+    pending_unlocked_by(state, &presented, ADMIN_ENROLLMENT_KINDS)
+}
+
+fn admin_enrollment_token(req: &HttpRequest) -> Option<String> {
+    enrollment_token(req, ENROLL_COOKIE)
+}
+
+/// The body of `POST /api/admin/migrate`: the instance's old site password.
+///
+/// Deliberately **no** `Debug`: a derived one prints the password into any `{:?}`, including the
+/// message of a failed `unwrap` or `assert` — the same leak `Settings`'s hand-written impl exists to
+/// prevent. The struct is only ever an extractor, so nothing needs the impl.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrateBody {
     #[serde(default)]
     pub password: String,
 }
 
+/// The body of `POST /api/admin/recover`: the one-time token `one-go admin recovery` printed.
+///
+/// No `Debug` for the same reason as [`MigrateBody`]: this is a live credential until it is redeemed,
+/// and the whole point of the design is that it reaches a human's eyes exactly once.
+#[derive(Deserialize)]
+pub struct RecoverBody {
+    #[serde(default)]
+    pub token: String,
+}
+
+/// Stages a pending enrollment of `kind` and answers with its QR and a fresh `onego_enroll` cookie.
+///
+/// Shared by the two starts because they differ only in how ownership was proved. The caller must
+/// already hold `settings_write`, so the "is another enrollment live?" check and the write that
+/// claims the slot belong to one writer.
+fn stage_enrollment(
+    req: &HttpRequest,
+    state: &AppState,
+    kind: admin::EnrollmentKind,
+) -> Result<HttpResponse, ApiError> {
+    let secret = admin::new_secret();
+    let token = admin::random_token();
+    // Read now rather than at confirm time, so a corrupt counter fails the start instead of minting
+    // a doomed enrollment. The confirm re-reads it anyway: a token is not a revocation, so the
+    // version may legitimately have moved by the time the code arrives.
+    let session_version = session_version(state)?;
+    let expires_at = unix_now().saturating_add(SETUP_COOKIE_TTL_SECS);
+    let record = admin::PendingEnrollment {
+        kind,
+        secret: secret.clone(),
+        token_hash: admin::hash_token(&state.secret, &token),
+        expires_at,
+        session_version,
+        // Only `Setup` stages settings. A migration or recovery changes the second factor, not the
+        // configuration, so there is nothing to write but the secret.
+        settings: None,
+    };
+    admin::store_pending(&state.store, &record).map_err(internal_store("保存绑定状态失败"))?;
+    let qr_data_url =
+        admin::qr_data_url(&secret).map_err(|_| ApiError::internal("生成二维码失败"))?;
+    Ok(no_store(HttpResponse::Ok())
+        .cookie(enroll_cookie(req, &token))
+        .json(EnrollmentResponse {
+            qr_data_url,
+            expires_at,
+        }))
+}
+
+/// `POST /api/admin/migrate`: prove ownership with the legacy site password, then stage a TOTP
+/// enrollment (spec §5.4).
+///
+/// Open only while `migrationRequired` holds. An instance that is configured but has *no* legacy
+/// password has no credential left to prove ownership with, and the answer is the local recovery
+/// command rather than an enrollment any anonymous caller could start.
+#[post("/api/admin/migrate")]
+pub async fn admin_migrate(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<MigrateBody>,
+) -> Result<HttpResponse, ApiError> {
+    // The directly-connected address, never `X-Forwarded-For`: a header the caller writes cannot be
+    // the identity a brute-force budget is measured against.
+    let scope = peer_scope(&req);
+    let now = unix_now();
+    if !state.auth_rate_limiter.allow_attempt(&scope, now) {
+        return Err(ApiError::rate_limited("尝试次数过多，请稍后再试"));
+    }
+    let body = body.into_inner();
+
+    let _write_guard = state.settings_write.lock().await;
+
+    // A password is the only credential this door accepts. An empty or absent one is not "no check",
+    // it is "there is nothing here to check", so it is answered with the route that does work.
+    let legacy = state
+        .store
+        .get_str(SITE_PASSWORD_KEY)
+        .map_err(internal_store("读取口令状态失败"))?
+        .filter(|password| !password.is_empty())
+        .ok_or_else(|| {
+            ApiError::recovery_required(
+                "该实例没有旧口令，请在本机运行 one-go admin recovery 获取一次性恢复令牌",
+            )
+        })?;
+    // A committed secret beside a password means the migration already happened, and this must not
+    // become a way to install a second authenticator on an enrolled instance.
+    if state
+        .store
+        .admin_secret()
+        .map_err(internal_store("读取管理员状态失败"))?
+        .is_some()
+    {
+        return Err(ApiError::forbidden("实例已完成绑定，无法再次迁移"));
+    }
+
+    // A wrong password is a credential that was really checked, so it is metered on the address *and*
+    // against the instance-wide budget: this is one of the four endpoints §5.6 names.
+    if !constant_time_eq(&state.secret, &body.password, &legacy) {
+        record_failure(&state, &scope, now);
+        return Err(ApiError::unauthorized("旧口令错误"));
+    }
+    // Counted as a success only once everything below has gone through, so a 409 from another live
+    // enrollment does not hand back a budget this attempt did not earn.
+
+    admin::clear_expired_pending(&state.store).map_err(internal_store("读取绑定状态失败"))?;
+    if admin::load_pending(&state.store)
+        .map_err(internal_store("读取绑定状态失败"))?
+        .is_some()
+    {
+        return Err(ApiError::enrollment_in_progress(
+            "已有进行中的绑定，请先完成或等待其过期",
+        ));
+    }
+
+    let response = stage_enrollment(&req, &state, admin::EnrollmentKind::Migration)?;
+    state.auth_rate_limiter.record_success(&scope);
+    Ok(response)
+}
+
+/// `POST /api/admin/recover`: redeem a one-time token minted on this machine, then stage a TOTP
+/// enrollment (spec §5.4, §5.7).
+///
+/// The redemption is deliberately *atomic*: deleting the ticket and writing the pending record happen
+/// in one sled batch. A token therefore cannot be redeemed twice — not by two sequential requests,
+/// and not by two concurrent ones, which the settings write lock serialises — and a valid token
+/// really does replace an enrollment still in progress, which is the escape hatch for a browser that
+/// walked away from a QR.
+///
+/// Nothing is revoked here. The session version is bumped by the *confirmation*, when the secret
+/// actually changes: the admin who ran the command may never redeem the token, and logging them out
+/// for printing one would be a self-inflicted outage.
+#[post("/api/admin/recover")]
+pub async fn admin_recover(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<RecoverBody>,
+) -> Result<HttpResponse, ApiError> {
+    let scope = peer_scope(&req);
+    let now = unix_now();
+    if !state.auth_rate_limiter.allow_attempt(&scope, now) {
+        return Err(ApiError::rate_limited("尝试次数过多，请稍后再试"));
+    }
+    let body = body.into_inner();
+
+    let _write_guard = state.settings_write.lock().await;
+
+    // Read under the lock so two redemptions cannot both see the ticket: the first consume clears it,
+    // and the second is answered from a store that no longer has it.
+    let ticket = match admin::read_recovery_ticket(&state.store)
+        .map_err(internal_store("读取恢复令牌失败"))?
+    {
+        admin::RecoveryTicketStatus::Live(ticket) => *ticket,
+        // Both "never issued" and "issued, then expired" are the same answer to a caller: the token
+        // cannot be redeemed and the operator has to run the command again. Reporting them apart
+        // would tell an anonymous caller whether a recovery was ever started.
+        admin::RecoveryTicketStatus::Absent | admin::RecoveryTicketStatus::Expired => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::unauthorized("恢复令牌无效或已过期"));
+        }
+    };
+    if !constant_time_eq(
+        &state.secret,
+        &admin::hash_token(&state.secret, &body.token),
+        &ticket.token_hash,
+    ) {
+        record_failure(&state, &scope, now);
+        return Err(ApiError::unauthorized("恢复令牌无效或已过期"));
+    }
+
+    // The atomic consume: the ticket goes and the enrollment arrives in one sled batch, so a reader
+    // can never observe "ticket spent, nothing staged" (a lost enrollment) or "both present" (a
+    // reusable token). The insert overwrites any pending record, which is the documented behaviour:
+    // a valid token outranks an enrollment nobody may be able to confirm any more.
+    let secret = admin::new_secret();
+    let token = admin::random_token();
+    let session_version = session_version(&state)?;
+    let expires_at = now.saturating_add(SETUP_COOKIE_TTL_SECS);
+    let record = admin::PendingEnrollment {
+        kind: admin::EnrollmentKind::Recovery,
+        secret: secret.clone(),
+        token_hash: admin::hash_token(&state.secret, &token),
+        expires_at,
+        session_version,
+        settings: None,
+    };
+    let mut batch = sled::Batch::default();
+    batch.remove(ADMIN_RECOVERY_TICKET_KEY.as_bytes());
+    batch.insert(
+        admin::PENDING_ENROLLMENT_KEY.as_bytes(),
+        serde_json::to_string(&record)
+            .map_err(|error| ApiError::internal(format!("保存绑定状态失败：{error}")))?
+            .as_bytes(),
+    );
+    state
+        .store
+        .apply_batch(&batch)
+        .map_err(internal_store("兑换恢复令牌失败"))?;
+    // Durable before it is acknowledged: a token reported as spent must not be spendable again after
+    // a crash, and the ticket's removal rides the same batch as the staged enrollment — a lost batch
+    // would lose both and hand the token back to whoever still holds it.
+    state
+        .store
+        .flush()
+        .map_err(internal_store("兑换恢复令牌失败"))?;
+
+    let qr_data_url =
+        admin::qr_data_url(&secret).map_err(|_| ApiError::internal("生成二维码失败"))?;
+    state.auth_rate_limiter.record_success(&scope);
+    Ok(no_store(HttpResponse::Ok())
+        .cookie(enroll_cookie(&req, &token))
+        .json(EnrollmentResponse {
+            qr_data_url,
+            expires_at,
+        }))
+}
+
+/// The body of `POST /api/admin/otp/start`: the six digits the *current* authenticator is showing.
+///
+/// A separate type from [`ConfirmBody`] on purpose, even though both are one string: the two codes
+/// belong to two different secrets, and a body threaded into the wrong handler would otherwise type
+/// check.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtpStartBody {
+    #[serde(default)]
+    pub current_code: String,
+}
+
+/// `POST /api/admin/otp/start`: prove the current authenticator, then stage a replacement QR
+/// (spec §5.4 OTP 重置).
+///
+/// Two credentials gate this, and both are checked before anything is staged:
+///
+/// 1. **The admin session** ([`require_admin`]). A reset is administered by the person already logged
+///    in; there is no anonymous path to replacing the second factor. Read under `settings_write`, so
+///    the version it reports is the one the record captures — nothing can bump the counter between
+///    the read and the write that consumes the slot.
+/// 2. **The code from the current authenticator** (`currentCode`), verified against the *committed*
+///    secret and metered by §5.6's rule, which is the login's: the limiter is asked first, a wrong or
+///    replayed code charges the caller's address **and** the instance-wide budget, and a body that
+///    cannot be a code charges only the address, because it never reached the cryptography.
+///
+/// The accepted step is then advanced and **flushed before the QR is returned**, exactly as `login`
+/// does, and for a sharper reason: here the code is the credential that authorises replacing the
+/// second factor. A step that were only buffered could come back after a crash and buy the same
+/// replacement twice. §5.6 makes the point explicitly ("验证成功时立即推进 last step，即使随后新绑定
+/// 过期，该时间步也不能重复使用"), which is also why nothing below ever rolls the step back: an
+/// enrollment that expires strands its code just as a confirmed one does.
+///
+/// What is *not* done here is the replacement. The old secret and the session version are untouched
+/// until [`admin_enrollment_confirm`] accepts a code from the new QR, so an abandoned reset changes
+/// nothing at all.
+#[post("/api/admin/otp/start")]
+pub async fn admin_otp_start(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<OtpStartBody>,
+) -> Result<HttpResponse, ApiError> {
+    // The directly-connected address, never `X-Forwarded-For`: a header the caller writes cannot be
+    // the identity a brute-force budget is measured against.
+    let scope = peer_scope(&req);
+    let now = unix_now();
+    if !state.auth_rate_limiter.allow_attempt(&scope, now) {
+        return Err(ApiError::rate_limited("尝试次数过多，请稍后再试"));
+    }
+    let body = body.into_inner();
+
+    let _write_guard = state.settings_write.lock().await;
+
+    // The gate, under the lock: the version this admits is the version `stage_enrollment` will
+    // capture a moment later, so the record's base is provably the caller's own.
+    require_admin(&req, &state)?;
+
+    // An instance with no committed secret has nothing to replace; that is a first-run install, and
+    // the answer is the wizard rather than a 401 (same shape as `login`).
+    let secret = state
+        .store
+        .admin_secret()
+        .map_err(internal_store("读取管理员状态失败"))?
+        .ok_or_else(|| ApiError::bad_request("实例尚未初始化，请先完成初始化"))?;
+    let last_step = state
+        .store
+        .last_totp_step()
+        .map_err(internal_store("读取动态码状态失败"))?;
+    let step = match admin::verify_code(&secret, &body.current_code, now, last_step) {
+        Ok(step) => step,
+        // Both of these are a credential that was really checked, so both count — on the address and
+        // on the instance-wide budget. A brute-force guess is by definition six digits, so charging a
+        // wrong guess to the address alone would leave the 30/300 s shared cap untouched by this
+        // endpoint, and a distributed attacker would get five guesses per address, unbounded.
+        Err(admin::AdminError::ReplayedCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::otp_replayed("该动态码已使用，请稍后再试"));
+        }
+        Err(admin::AdminError::InvalidCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::unauthorized("动态码错误"));
+        }
+        // The one arm that never presents a code: a body that cannot be a code never reached the
+        // cryptography, so it is not a guess and must not be able to fill the shared budget. §5.6
+        // makes this the login's rule verbatim ("与登录使用相同的限速和重放规则"); the caller's own
+        // address is still charged, because address churn is what that budget bounds.
+        Err(admin::AdminError::MalformedCode) => {
+            state.auth_rate_limiter.record_failure(&scope, now);
+            return Err(ApiError::unauthorized("动态码错误"));
+        }
+        // The committed secret is one this instance generated, so this is a server fault.
+        Err(admin::AdminError::InvalidSecret) | Err(admin::AdminError::QrEncoding) => {
+            return Err(ApiError::internal("管理员认证状态无效"))
+        }
+    };
+
+    // Durable before it is acknowledged, and before the record exists: a crash must not hand this step
+    // back, or the code that authorised the replacement could authorise a second one. `set_str` is a
+    // bare insert sled may still be buffering, so the flush is what makes that true — same pair, same
+    // reasoning, as `login`. §5.6 asks for exactly this ordering ("验证成功时立即推进 last step"), which
+    // is why the flush precedes even the conflict check below: from the moment a code checks out it is
+    // spent, whatever this request goes on to answer.
+    state
+        .store
+        .set_str(ADMIN_LAST_TOTP_STEP_KEY, &step.to_string())
+        .map_err(internal_store("保存动态码状态失败"))?;
+    state
+        .store
+        .flush()
+        .map_err(internal_store("保存动态码状态失败"))?;
+
+    // One enrollment at a time (spec §5.3). Checked after the code, like `admin_migrate`, so the
+    // conflict is only ever visible to a caller who has proved the current code — and an expired
+    // record is dropped first, so a stale one cannot block a legitimate reset.
+    admin::clear_expired_pending(&state.store).map_err(internal_store("读取绑定状态失败"))?;
+    if admin::load_pending(&state.store)
+        .map_err(internal_store("读取绑定状态失败"))?
+        .is_some()
+    {
+        return Err(ApiError::enrollment_in_progress(
+            "已有进行中的绑定，请先完成或等待其过期",
+        ));
+    }
+
+    // `Reset` stages no settings: it replaces the second factor, not the configuration.
+    let response = stage_enrollment(&req, &state, admin::EnrollmentKind::Reset)?;
+    // A correct code is a successful authentication for this address, so its failures stop counting.
+    // Only this address: clearing `GLOBAL_SCOPE` would hand a distributed attacker a reset button.
+    state.auth_rate_limiter.record_success(&scope);
+    Ok(response)
+}
+
+/// `GET /api/admin/enrollment`: re-read the QR of the enrollment this browser started.
+///
+/// The gate is kind-dependent, because the flows differ in whether a session can exist at all:
+/// migration and recovery are reached by a caller who has *no* session yet (that is the whole point),
+/// so the enrollment cookie is the only credential they have. A reset belongs to an admin who is
+/// already logged in — it replaces a live authenticator — so it also demands the session, and a
+/// reset record forged into the store cannot be read without one.
+#[get("/api/admin/enrollment")]
+pub async fn admin_enrollment(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, ApiError> {
+    let record = admin_enrollment_for(&req, &state)?;
+    if record.kind == admin::EnrollmentKind::Reset {
+        require_admin(&req, &state)?;
+    }
+    let qr_data_url =
+        admin::qr_data_url(&record.secret).map_err(|_| ApiError::internal("生成二维码失败"))?;
+    Ok(no_store(HttpResponse::Ok()).json(EnrollmentResponse {
+        qr_data_url,
+        expires_at: record.expires_at,
+    }))
+}
+
+/// `POST /api/admin/enrollment/confirm`: check the new code, then commit the migration, recovery or
+/// reset.
+///
+/// The commit is one sled batch — new secret, `version = current + 1`, the spent step, and the removal
+/// of the pending record — followed by a flush. The migration and recovery arms add the materialised
+/// public-access flag and the removal of the legacy site password and any recovery ticket. Either
+/// every key lands or none does, so there is no window in which the instance is enrolled but still
+/// holding the old credential, or revoked but still carrying the old secret.
+///
+/// The version is `current + 1`, read here rather than taken from the record: the record captured the
+/// version at *start* time, and a bump that already happened in between must not be undone by
+/// writing a stale number back.
+///
+/// **The reset arm differs in three ways, all of them deliberate:**
+///
+/// 1. It demands the admin session, and specifically the one that *started* it: the live version must
+///    equal the record's captured `session_version`, checked under `settings_write` so no bump can
+///    slip between the check and the commit. A session minted after some other revocation did not
+///    authorise this replacement and must not be able to complete it.
+/// 2. The new secret's code is verified against a step counter of **0**, not the instance's live
+///    `meta:admin_last_totp_step`. Starting the reset spent the current code's step, and the new QR's
+///    first code is almost always in that same 30-second window — so verifying against the old counter
+///    would refuse every reset performed inside one window as `otp_replayed`. The step budget is
+///    per-secret ("重置 OTP 后从新 secret 重新开始"), and the old secret is discarded in the batch below,
+///    so restarting at 0 costs nothing: the old step can never be compared against a secret again.
+/// 3. Nothing about the configuration is touched. The legacy password and the recovery ticket belong
+///    to the migration and recovery arms; a reset replaces the second factor and the session version,
+///    and — unlike a migration — must not materialise `meta:public_access`, because it deletes
+///    nothing that `Settings::load` derives from.
+#[post("/api/admin/enrollment/confirm")]
+pub async fn admin_enrollment_confirm(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<ConfirmBody>,
+) -> Result<HttpResponse, ApiError> {
+    let scope = peer_scope(&req);
+    let now = unix_now();
+    if !state.auth_rate_limiter.allow_attempt(&scope, now) {
+        return Err(ApiError::rate_limited("尝试次数过多，请稍后再试"));
+    }
+    let record = admin_enrollment_for(&req, &state)?;
+    let is_reset = record.kind == admin::EnrollmentKind::Reset;
+
+    // Serialised with every other writer from here on: two confirms racing each other would both read
+    // the same `last_totp_step`, both accept the same code and both commit, spending one code twice.
+    let write_guard = state.settings_write.lock().await;
+
+    // The reset's session gate, and it comes *before* the code: the caller must be the admin whose
+    // session the start captured. `require_admin` reports the version now current, so comparing it
+    // with the record's base is exactly "this is the session that started the reset".
+    if is_reset {
+        let current = require_admin(&req, &state)?;
+        if current != record.session_version {
+            return Err(ApiError::unauthorized(
+                "重置由其它会话发起，请重新输入当前动态码",
+            ));
+        }
+    }
+
+    // Ruling: a reset's new secret restarts its step budget at 0 (see the doc comment). Every other
+    // kind verifies against the instance's live counter, because their staged secret replaces nothing
+    // that was ever accepted a code.
+    let last_step = if is_reset {
+        0
+    } else {
+        state
+            .store
+            .last_totp_step()
+            .map_err(internal_store("读取动态码状态失败"))?
+    };
+    let step = match admin::verify_code(&record.secret, &body.code, now, last_step) {
+        Ok(step) => step,
+        Err(admin::AdminError::ReplayedCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::otp_replayed("该动态码已使用，请稍后再试"));
+        }
+        // A valid enrollment cookie was presented, so any code here is a guess at its secret: both
+        // scopes, whether or not the guess was shaped like a code (same rule as `setup_confirm`).
+        Err(admin::AdminError::MalformedCode) | Err(admin::AdminError::InvalidCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::unauthorized("动态码错误"));
+        }
+        // The staged secret is one we generated, so this is a server fault, not the caller's.
+        Err(admin::AdminError::InvalidSecret) | Err(admin::AdminError::QrEncoding) => {
+            return Err(ApiError::internal("绑定状态无效"))
+        }
+    };
+
+    // A reset's base version was just proved equal to the live one under this lock, so it is also the
+    // right number to increment; the other kinds re-read it, because for them the record's captured
+    // version is only informative.
+    let base = if is_reset {
+        record.session_version
+    } else {
+        session_version(&state)?
+    };
+    let version = base
+        .checked_add(1)
+        .ok_or_else(|| ApiError::internal("会话版本已溢出"))?;
+
+    let mut batch = sled::Batch::default();
+    batch.insert(ADMIN_TOTP_SECRET_KEY.as_bytes(), record.secret.as_bytes());
+    batch.insert(
+        ADMIN_SESSION_VERSION_KEY.as_bytes(),
+        version.to_string().as_bytes(),
+    );
+    batch.insert(
+        ADMIN_LAST_TOTP_STEP_KEY.as_bytes(),
+        step.to_string().as_bytes(),
+    );
+    batch.remove(admin::PENDING_ENROLLMENT_KEY.as_bytes());
+    // The configuration half of the commit belongs to the flows that *end an instance's old
+    // authentication model*. A reset replaces a live secret on an already-enrolled instance, so it has
+    // no legacy password to drop, no ticket to consume, and no derived `publicAccess` to materialise.
+    let published = if is_reset {
+        None
+    } else {
+        // Read the current settings through the one loader that owns the legacy derivation: deleting
+        // `meta:site_password` without materialising `meta:public_access` first would make
+        // `Settings::load` derive "public" and silently open a site that was closed.
+        let current = Settings::load(&state.store).map_err(internal_store("读取设置失败"))?;
+        batch.insert(
+            PUBLIC_ACCESS_KEY.as_bytes(),
+            public_access_literal(current.public_access),
+        );
+        batch.remove(SITE_PASSWORD_KEY.as_bytes());
+        // The ticket was consumed at redemption; removing it again makes "the flow is over" true even
+        // if the operator ran the command a second time between redeeming and confirming.
+        batch.remove(ADMIN_RECOVERY_TICKET_KEY.as_bytes());
+        let mut published = current;
+        // Blanked as well as removed on disk: `Settings::save` writes it back from the snapshot, so a
+        // stale copy would resurrect it on the next settings change.
+        published.site_password = String::new();
+        Some(published)
+    };
+    state
+        .store
+        .apply_batch(&batch)
+        .map_err(internal_store("提交绑定失败"))?;
+    // Durable before it is acknowledged: a commit reported as done must survive a crash, or the
+    // browser moves on with a session for an instance that is still on the old credential.
+    state
+        .store
+        .flush()
+        .map_err(internal_store("提交绑定失败"))?;
+
+    // The process agrees with the disk, and the write lock is released with it. Only the kinds that
+    // changed the configuration have anything to publish.
+    if let Some(published) = published {
+        *state.settings.write().await = published.clone();
+        state.tokens.update_settings(&published);
+    }
+    drop(write_guard);
+
+    // Only the caller's own budget recovers. Clearing `GLOBAL_SCOPE` here would let one honest
+    // authentication wipe the instance-wide limit a distributed attacker is being held back by.
+    state.auth_rate_limiter.record_success(&scope);
+
+    let session = sign_session(&state.secret, now.saturating_add(COOKIE_TTL_SECS), version);
+    Ok(no_store(HttpResponse::Ok())
+        .cookie(cookie_builder(
+            SESSION_COOKIE,
+            session,
+            &req,
+            COOKIE_TTL_SECS,
+        ))
+        .cookie(cleared_enroll_cookie(&req))
+        .json(json!({ "ok": true })))
+}
+
+/// The rate-limit scope for a request: its directly-connected peer address, or a marker when the
+/// transport does not report one (tests, unix sockets).
+///
+/// The fallback is deliberately a *single* shared bucket rather than "no limit": an environment where
+/// `peer_addr` is unavailable must not become an unlimited path through the limiter.
+fn peer_scope(req: &HttpRequest) -> String {
+    match req.peer_addr() {
+        Some(addr) => addr.ip().to_string(),
+        None => "peer-unknown".to_string(),
+    }
+}
+
+/// Records one failed authentication against both the caller's address and the instance-wide budget.
+fn record_failure(state: &AppState, scope: &str, now: i64) {
+    state.auth_rate_limiter.record_failure(scope, now);
+    state.auth_rate_limiter.record_failure(GLOBAL_SCOPE, now);
+}
+
+/// The body of `POST /api/login`: six digits from the admin's authenticator, and nothing else.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginBody {
+    #[serde(default)]
+    pub code: String,
+}
+
+/// `POST /api/login`: verify a TOTP code and mint a 7-day admin session.
+///
+/// The single credential-checking endpoint a stranger can reach, so the shape here is the whole
+/// brute-force story:
+///
+/// 1. Ask the limiter *first*. A spent budget refuses without the code ever being read, or an
+///    attacker whose attempts are already refused still gets each guess verified for free.
+/// 2. Count a failure on **both** the caller's address and the instance-wide budget wherever a
+///    credential was actually checked: a replayed code and a well-formed wrong guess. Only a body that
+///    cannot be a code is charged to the address alone — it never reached the cryptography, and
+///    letting it feed the shared budget would give a cookieless caller a way to lock the owner out.
+///    The per-address budget is charged in every case, because address churn is what it bounds.
+/// 3. On success, advance `meta:admin_last_totp_step` durably and clear only *this address's*
+///    failures. The global scope is fed here and never cleared: wiping it on one honest login would
+///    hand a distributed attacker a reset button.
 #[post("/api/login")]
 pub async fn login(
     req: HttpRequest,
     state: web::Data<AppState>,
     body: web::Json<LoginBody>,
 ) -> Result<HttpResponse, ApiError> {
-    let settings = settings_snapshot(&state).await;
-    if settings.site_password.is_empty() {
-        return Err(ApiError::bad_request("站点未设置口令"));
+    // The directly-connected address, never `X-Forwarded-For`: a header the caller writes cannot be
+    // the identity a brute-force budget is measured against.
+    let scope = peer_scope(&req);
+    let now = unix_now();
+    if !state.auth_rate_limiter.allow_attempt(&scope, now) {
+        return Err(ApiError::rate_limited("尝试次数过多，请稍后再试"));
     }
-    if !constant_time_eq(&state.secret, &body.password, &settings.site_password) {
-        return Err(ApiError::unauthorized("口令错误"));
-    }
-    Ok(HttpResponse::Ok()
-        .cookie(session_cookie(&state, &req))
+    // An unenrolled instance has nothing to verify against: no admin has ever bound an authenticator,
+    // so this is a first-run install and setup is the screen. Not a 401 — the caller may well be the
+    // owner, and the answer they need is "there is nothing here yet".
+    //
+    // Read under the same lock as the code check below, so the secret and the step are the pair on
+    // disk: two logins racing each other would otherwise both accept the same code, and a login
+    // racing the enrollment commit would verify against a secret being replaced.
+    let _write_guard = state.settings_write.lock().await;
+    let secret = state
+        .store
+        .admin_secret()
+        .map_err(internal_store("读取管理员状态失败"))?
+        .ok_or_else(|| ApiError::bad_request("实例尚未初始化，请先完成初始化"))?;
+    let last_step = state
+        .store
+        .last_totp_step()
+        .map_err(internal_store("读取动态码状态失败"))?;
+    let step = match admin::verify_code(&secret, &body.code, now, last_step) {
+        Ok(step) => step,
+        // Both refusals are a credential that was really checked, so they count — on the address and
+        // on the instance-wide budget. A brute-force guess is by definition six digits, so if a wrong
+        // guess were charged to the address alone the 30/300 s shared cap would never be fed by this
+        // endpoint at all, and a distributed attacker would get five guesses per address, unbounded.
+        Err(admin::AdminError::ReplayedCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::otp_replayed("该动态码已使用，请稍后再试"));
+        }
+        Err(admin::AdminError::InvalidCode) => {
+            record_failure(&state, &scope, now);
+            return Err(ApiError::unauthorized("动态码错误"));
+        }
+        // The one arm that never presents a code: a body that cannot be a code never reached the
+        // cryptography, so it is not a guess and must not be able to fill the shared budget with
+        // garbage. The caller's own address is still charged, because address churn is what that
+        // budget bounds.
+        Err(admin::AdminError::MalformedCode) => {
+            state.auth_rate_limiter.record_failure(&scope, now);
+            return Err(ApiError::unauthorized("动态码错误"));
+        }
+        // The stored secret is one we generated, so this is a server fault, not the caller's.
+        Err(admin::AdminError::InvalidSecret) | Err(admin::AdminError::QrEncoding) => {
+            return Err(ApiError::internal("管理员认证状态无效"))
+        }
+    };
+    // Persisted *durably* before the session is minted: a code that authenticated one request must
+    // never authenticate a second one, even if this process dies a moment later. `set_str` is a bare
+    // insert that sled may still be holding in its buffer, so the flush is what makes the comment
+    // true — without it a crash inside the skew window lets the accepted step be replayed. Same
+    // reasoning, and the same two calls, as `setup_confirm`'s commit.
+    state
+        .store
+        .set_str(ADMIN_LAST_TOTP_STEP_KEY, &step.to_string())
+        .map_err(internal_store("保存动态码状态失败"))?;
+    state
+        .store
+        .flush()
+        .map_err(internal_store("保存动态码状态失败"))?;
+
+    // Only the caller's own budget recovers. Clearing `GLOBAL_SCOPE` here would let one honest login
+    // wipe the instance-wide limit a distributed attacker is being held back by.
+    state.auth_rate_limiter.record_success(&scope);
+
+    Ok(no_store(HttpResponse::Ok())
+        .cookie(session_cookie(&state, &req)?)
         .json(json!({ "ok": true })))
 }
 
@@ -539,9 +1695,9 @@ pub async fn auth_start(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    // Admin only: the state cookie this mints is the one the callback trusts, so a visitor must not
+    // be able to start a flow whose completion would overwrite the owner's refresh token.
+    require_admin(&req, &state)?;
     let settings = settings_snapshot(&state).await;
     // `authorize_url` is synchronous and falls back to its own snapshot when the lock is busy; seed
     // that snapshot from the settings just read so the URL cannot be built from defaults mid-write.
@@ -567,12 +1723,18 @@ pub struct CallbackQuery {
 }
 
 /// `GET /api/auth/callback`: verifies the echoed `state`, trades the code for a refresh token.
+///
+/// The admin gate comes *first*, before the state cookie is even read. The state cookie only proves
+/// the caller started a flow; it is not a credential. A public visitor who somehow holds a correct
+/// `oauth_state` (a shared browser, a leaked URL) must not be able to drive a token exchange that
+/// would overwrite the owner's stored refresh token with one granted under their own account.
 #[get("/api/auth/callback")]
 pub async fn auth_callback(
     req: HttpRequest,
     state: web::Data<AppState>,
     query: web::Query<CallbackQuery>,
 ) -> Result<HttpResponse, ApiError> {
+    require_admin(&req, &state)?;
     let expected = req
         .cookie(OAUTH_STATE_COOKIE)
         .map(|cookie| cookie.value().to_string())
@@ -596,12 +1758,15 @@ pub async fn auth_callback(
         .finish())
 }
 
+/// The admin-only settings shape. It replaces the old `siteAuthRequired` with the switch that now
+/// *is* the access control; the site password is gone from the wire entirely.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsView {
     site_title: String,
     site_logo: String,
-    site_auth_required: bool,
+    /// Whether anonymous visitors may read files. Directory locks still apply in both modes.
+    public_access: bool,
     stream_mode: &'static str,
     tenant: String,
     client_id: String,
@@ -615,7 +1780,7 @@ impl SettingsView {
         Self {
             site_title: settings.site_title.clone(),
             site_logo: settings.site_logo.clone(),
-            site_auth_required: !settings.site_password.is_empty(),
+            public_access: settings.public_access,
             stream_mode: settings.stream_mode.as_str(),
             tenant: settings.tenant.clone(),
             client_id: settings.client_id.clone(),
@@ -630,11 +1795,13 @@ pub async fn get_settings(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    // Admin always, whatever `publicAccess` says: this response names the tenant, the Azure client id
+    // and the callback address, and it is how the owner changes them.
+    require_admin(&req, &state)?;
     let settings = settings_snapshot(&state).await;
-    Ok(HttpResponse::Ok().json(SettingsView::new(&settings)))
+    // A settings response is owner-only material, so it must not sit in a shared proxy's cache next
+    // to the owner's browser (spec §5.3).
+    Ok(no_store(HttpResponse::Ok()).json(SettingsView::new(&settings)))
 }
 
 /// An explicit callback address must be something Microsoft can actually send an authorization code
@@ -659,6 +1826,11 @@ fn validate_redirect_uri(value: &str) -> Result<(), ApiError> {
 }
 
 /// Every field is optional so a partial update never erases what it did not mention.
+///
+/// `site_password` is gone: the site password is not a credential the product has any more, and a
+/// body that still sends one is simply an unknown field. `public_access` is a real `bool` on the wire
+/// so a wrongly-typed value is a 400 from serde (see `json_error_handler`) rather than a silent
+/// coerce that would open or close the site.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsBody {
@@ -667,7 +1839,7 @@ pub struct SettingsBody {
     #[serde(default)]
     site_logo: Option<String>,
     #[serde(default)]
-    site_password: Option<String>,
+    public_access: Option<bool>,
     #[serde(default)]
     stream_mode: Option<String>,
     #[serde(default)]
@@ -696,13 +1868,10 @@ pub async fn put_settings(
     state: web::Data<AppState>,
     body: web::Json<SettingsBody>,
 ) -> Result<HttpResponse, ApiError> {
-    // `session_ok` answers 401 for an anonymous caller on a password-protected instance, which is what
-    // the UI turns into the password screen; `settings_writable` widens that to the states where no
-    // session can exist in the first place (no password yet, or no `clientId` yet), so the gate can
-    // never become a lockout. See `settings_writable` for why that is safe.
-    if !settings_writable(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    // Admin always. There is no "no credential configured yet, so let them through" arm any more:
+    // that branch is what let an anonymous caller take a fresh install over, and the first-run write
+    // path is `POST /api/setup`, which commits nothing until a code is confirmed.
+    require_admin(&req, &state)?;
     let body = body.into_inner();
     // Only the two secrets treat an empty value as "keep"; every other field is taken literally, so
     // an unrecognised or missing mode is the caller's mistake rather than a silent no-op.
@@ -742,8 +1911,10 @@ pub async fn put_settings(
     if let Some(value) = body.site_logo {
         settings.site_logo = value;
     }
-    if let Some(value) = SettingsBody::keep_if_empty(body.site_password) {
-        settings.site_password = value;
+    // The switch is presentation, not a credential: an admin may close their own site, and that
+    // must never invalidate the OneDrive authorization the way a new client secret does.
+    if let Some(value) = body.public_access {
+        settings.public_access = value;
     }
     if let Some(mode) = stream_mode {
         settings.stream_mode = mode;
@@ -794,7 +1965,7 @@ pub async fn put_settings(
     *state.settings.write().await = settings.clone();
     state.tokens.update_settings(&settings);
 
-    Ok(HttpResponse::Ok().json(SettingsView::new(&settings)))
+    Ok(no_store(HttpResponse::Ok()).json(SettingsView::new(&settings)))
 }
 
 /// A `.password` file longer than this is treated as an upstream failure, not as a password.
@@ -846,9 +2017,8 @@ pub async fn unlock(
     state: web::Data<AppState>,
     body: web::Json<UnlockBody>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    // A read: unlocking answers a directory's lock, which `publicAccess` governs like any other read.
+    require_read(&req, &state)?;
     let path = normalize_path(&body.path)
         .map_err(|error| ApiError::bad_request(format!("路径无效：{error}")))?;
 
@@ -901,16 +2071,18 @@ pub async fn unlock(
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MeResponse {
-    authenticated: bool,
-    site_auth_required: bool,
+    /// The caller holds a valid, current-version admin session.
+    admin_authenticated: bool,
+    /// `publicAccess || adminAuthenticated`: whether file reads will be served at all.
+    can_read: bool,
 }
 
 #[get("/api/me")]
 pub async fn me(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResponse, ApiError> {
-    let settings = settings_snapshot(&state).await;
+    let is_admin = admin_authenticated(&req, &state);
     Ok(HttpResponse::Ok().json(MeResponse {
-        authenticated: session_ok(&req, &state),
-        site_auth_required: !settings.site_password.is_empty(),
+        admin_authenticated: is_admin,
+        can_read: is_admin || public_access(&state),
     }))
 }
 
@@ -920,13 +2092,16 @@ pub async fn me(req: HttpRequest, state: web::Data<AppState>) -> Result<HttpResp
 /// - `Unauthorized` → 500 `reauthorize`: the refresh token was rejected; the UI must ask for a new
 ///   authorization. Never a 401 — the browser treats 401 as "the site session is gone" and bounces
 ///   to the site-password screen, which cannot fix a dead refresh token.
-/// - `NotConfigured` → 502 `upstream`: no OneDrive authorization has been stored yet.
-/// - `Upstream(detail)` → 502 `upstream`: Graph answered with an error; `detail` is passed through.
+/// - `NotConfigured` → 503 `unconfigured`: no OneDrive authorization has been stored yet, so nothing was
+///   asked of Graph and no retry can help until an admin connects the drive.
+/// - `Upstream(detail)` → 502 `upstream`: Graph answered with an error; `detail` is passed through, and
+///   this one *is* worth a retry (a throttle, a Graph 5xx). Never collapse it into `unconfigured`: `upstream`
+///   is the code for every 5xx, so the distinction has to live here rather than in the client.
 pub(crate) fn graph_error(error: GraphError) -> ApiError {
     match error {
         GraphError::NotFound => ApiError::not_found("资源不存在"),
         GraphError::Unauthorized => ApiError::reauthorize("OneDrive 授权已失效，请重新授权"),
-        GraphError::NotConfigured => ApiError::upstream("OneDrive 尚未授权"),
+        GraphError::NotConfigured => ApiError::unconfigured("OneDrive 尚未授权"),
         GraphError::Upstream(detail) => ApiError::upstream(format!("上游请求失败：{detail}")),
     }
 }
@@ -983,13 +2158,25 @@ impl ListResponse {
 
     /// Builds the wire view of one page, resolving the playback progress of its media items in a
     /// single store call.
+    ///
+    /// `is_admin` is a decision *this request* makes, not a property of the cached body: the list
+    /// cache holds a `ListResult` (item metadata, no progress), and every render resolves progress
+    /// afresh. A page cached by an admin's request is therefore still safe to serve to a public
+    /// visitor, and a page cached by a public request still yields progress to the admin.
+    /// `progress` is `null` for everyone else, which is what keeps a public listing from leaking what
+    /// the owner watched and how far they got.
     fn listed(
         path: String,
         result: &ListResult,
         store: &crate::store::Store,
+        is_admin: bool,
     ) -> Result<Self, ApiError> {
         let items = filter_hidden(result.items.clone());
-        let progress = page_progress(store, &items)?;
+        let progress = if is_admin {
+            page_progress(store, &items)?
+        } else {
+            HashMap::new()
+        };
         Ok(Self {
             path,
             locked: false,
@@ -1063,9 +2250,9 @@ pub async fn list(
     state: web::Data<AppState>,
     query: web::Query<ListQuery>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    // `publicAccess || adminAuthenticated`, and the answer decides whether the page carries the
+    // admin's playback positions (see `ListResponse::listed`).
+    let is_admin = require_read(&req, &state)?;
     let raw = if query.path.is_empty() {
         "/"
     } else {
@@ -1103,7 +2290,7 @@ pub async fn list(
             fetched
         }
     };
-    Ok(HttpResponse::Ok().json(ListResponse::listed(path, &result, &state.store)?))
+    Ok(HttpResponse::Ok().json(ListResponse::listed(path, &result, &state.store, is_admin)?))
 }
 
 /// The path of a single file, resolved for every content endpoint.
@@ -1116,9 +2303,7 @@ async fn file_path(
     state: &AppState,
     query_path: &str,
 ) -> Result<String, ApiError> {
-    if !session_ok(req, state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    require_read(req, state)?;
     let requested = if query_path.is_empty() {
         "/"
     } else {
@@ -1361,9 +2546,7 @@ pub async fn put_progress(
     state: web::Data<AppState>,
     body: web::Json<ProgressBody>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    require_admin(&req, &state)?;
     let body = body.into_inner();
     let item_id = required_item_id(&body.item_id)?;
     if body.duration_ms > 0 && body.position_ms >= body.duration_ms {
@@ -1539,9 +2722,7 @@ pub async fn list_favorites(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    require_admin(&req, &state)?;
     let favorites = state
         .store
         .list_favorites()
@@ -1565,9 +2746,7 @@ pub async fn add_favorite(
     state: web::Data<AppState>,
     body: web::Json<ItemBody>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    require_admin(&req, &state)?;
     let body = body.into_inner();
     let item_id = required_item_id(&body.item_id)?;
     state
@@ -1589,9 +2768,7 @@ pub async fn remove_favorite(
     state: web::Data<AppState>,
     query: web::Query<ItemQuery>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    require_admin(&req, &state)?;
     let item_id = required_item_id(&query.item_id)?;
     state
         .store
@@ -1605,9 +2782,7 @@ pub async fn list_recent(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    require_admin(&req, &state)?;
     let recents = state
         .store
         .list_recent()
@@ -1631,9 +2806,7 @@ pub async fn add_recent(
     state: web::Data<AppState>,
     body: web::Json<ItemBody>,
 ) -> Result<HttpResponse, ApiError> {
-    if !session_ok(&req, &state) {
-        return Err(ApiError::unauthorized("请先登录"));
-    }
+    require_admin(&req, &state)?;
     let body = body.into_inner();
     let item_id = required_item_id(&body.item_id)?;
     let recent = Recent {
@@ -1652,9 +2825,160 @@ pub async fn add_recent(
 
 #[cfg(test)]
 mod tests {
-    use super::{constant_time_eq, validate_redirect_uri};
+    use super::*;
+    use crate::graph::OAuthEndpoints;
 
     const SECRET: &[u8] = b"session-secret";
+
+    /// A live app state over an empty data dir, so the store-backed session helpers can be driven
+    /// without a mock Graph server (nothing here touches the network).
+    fn state_in(dir: &std::path::Path) -> web::Data<AppState> {
+        web::Data::new(
+            crate::build_app_state_with(
+                dir,
+                OAuthEndpoints {
+                    base: "http://127.0.0.1:1".to_string(),
+                },
+                "http://127.0.0.1:1/v1.0".to_string(),
+                100,
+            )
+            .expect("build app state"),
+        )
+    }
+
+    fn session_request(token: &str) -> HttpRequest {
+        actix_web::test::TestRequest::get()
+            .uri("/api/settings")
+            .cookie(actix_web::cookie::Cookie::new(SESSION_COOKIE, token))
+            .to_http_request()
+    }
+
+    /// A corrupt `meta:admin_session_version` must reject every cookie, including an unexpired
+    /// `ver: 0` one: no version can match a value we cannot read.
+    #[actix_web::test]
+    async fn a_corrupt_session_version_rejects_a_version_zero_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path());
+        state
+            .store
+            .set_str("meta:admin_session_version", "not-a-number")
+            .expect("corrupt the version");
+
+        let token = sign_session(&state.secret, unix_now() + 60, 0);
+        assert!(
+            !admin_authenticated(&session_request(&token), &state),
+            "a ver:0 cookie authenticated against a corrupt version"
+        );
+
+        // Not any other version either, and the gate agrees with the raw check — and both answer 500,
+        // not 401: "we cannot say which version is current" is a server fault, so the admin gate says
+        // so rather than pretending the caller simply is not logged in.
+        for ver in [1, 7] {
+            let token = sign_session(&state.secret, unix_now() + 60, ver);
+            let req = session_request(&token);
+            assert!(
+                !admin_authenticated(&req, &state),
+                "a ver:{ver} cookie authenticated against a corrupt version"
+            );
+            assert!(!session_cookie_valid(&req, &state));
+            let error = require_admin(&req, &state).expect_err("a corrupt version must refuse");
+            assert_eq!(
+                error.status_code(),
+                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
+            );
+            // A read on a *public* instance still succeeds: `publicAccess` needs no session at all,
+            // so a broken counter cannot take a public site's reads down with it.
+            assert!(!require_read(&req, &state).unwrap());
+        }
+    }
+
+    /// Issuance fails closed too: a corrupt counter must not mint a fresh version-`0` cookie, which
+    /// is a cookie that would authenticate the moment the key is repaired to `0`.
+    #[actix_web::test]
+    async fn a_corrupt_session_version_refuses_to_mint_a_session_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path());
+        let req = actix_web::test::TestRequest::post()
+            .uri("/api/login")
+            .to_http_request();
+
+        state
+            .store
+            .set_str("meta:admin_session_version", "-1")
+            .expect("corrupt the version");
+        let error = session_cookie(&state, &req).expect_err("a corrupt version must not mint");
+        assert_eq!(
+            error.status_code(),
+            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            error.error_response().status(),
+            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    /// The absent-key case stays legitimate: `Ok(0)` means "no version yet", so a virgin instance
+    /// still mints and accepts version-`0` sessions.
+    #[actix_web::test]
+    async fn an_absent_session_version_is_zero_and_still_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path());
+        assert_eq!(session_version(&state).unwrap(), 0);
+
+        // The request only supplies the cookie flags for minting; its own cookie is irrelevant.
+        let req = actix_web::test::TestRequest::post()
+            .uri("/api/login")
+            .to_http_request();
+        let cookie =
+            session_cookie(&state, &req).expect("a virgin instance mints a session cookie");
+        let req = session_request(cookie.value());
+        assert!(session_cookie_valid(&req, &state));
+        assert_eq!(admin_session_version(&req, &state).unwrap(), 0);
+        assert!(admin_authenticated(&req, &state));
+        assert_eq!(require_admin(&req, &state).unwrap(), 0);
+    }
+
+    /// `require_read` fails closed while a settings write is in flight: a half-applied write must not
+    /// be read as "public", and the very next request after the publish sees the committed value.
+    #[actix_web::test]
+    async fn public_access_fails_closed_during_a_settings_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path());
+        state.settings.write().await.public_access = true;
+        let req = session_request("no-such-cookie");
+        assert!(!require_read(&req, &state).unwrap());
+
+        let guard = state.settings.write().await;
+        assert!(
+            !public_access(&state),
+            "a held write lock must not read as an open site"
+        );
+        // And the gate agrees: closed, and the caller is not the admin, so it refuses.
+        assert_eq!(
+            require_read(&req, &state).unwrap_err().status_code(),
+            actix_web::http::StatusCode::UNAUTHORIZED
+        );
+        drop(guard);
+        assert!(!require_read(&req, &state).unwrap());
+    }
+
+    /// A private instance refuses an anonymous read; an admin session opens it. The switch is only
+    /// consulted when the session is absent, so a public instance's admin still counts as the admin.
+    #[actix_web::test]
+    async fn require_read_reports_whether_the_caller_is_the_admin() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(dir.path());
+        let anonymous = session_request("no-such-cookie");
+        let admin = session_request(&sign_session(&state.secret, unix_now() + 60, 0));
+
+        state.settings.write().await.public_access = false;
+        assert!(require_read(&anonymous, &state).is_err());
+        assert!(require_read(&admin, &state).unwrap());
+
+        state.settings.write().await.public_access = true;
+        assert!(!require_read(&anonymous, &state).unwrap());
+        assert!(require_read(&admin, &state).unwrap());
+    }
 
     #[test]
     fn redirect_uri_validation_accepts_only_absolute_https_urls() {
@@ -1713,5 +3037,36 @@ mod tests {
             crate::web::cookies::hmac_sha256(SECRET, b"pw"),
             crate::web::cookies::hmac_sha256(b"other-secret", b"pw")
         );
+    }
+
+    /// `graph_error` is the single place a `GraphError` becomes a wire answer, and its two 5xx-ish arms
+    /// must stay distinguishable: `NotConfigured` means "no OneDrive token has ever been stored" and gets
+    /// its own 503 `unconfigured` (the SPA sends the visitor to the admin), while `Upstream` is a real
+    /// Graph failure and stays 502 `upstream` (the SPA offers a retry). Collapsing them told a visitor
+    /// with a merely throttled drive that no OneDrive was connected, and offered no way to retry.
+    #[test]
+    fn graph_error_keeps_an_unconfigured_drive_apart_from_an_upstream_failure() {
+        let unconfigured = graph_error(GraphError::NotConfigured);
+        assert_eq!(
+            unconfigured.status_code(),
+            actix_web::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(unconfigured.code, "unconfigured");
+        // 502 would collide with `upstream`; 403/409 would be rewritten by the SPA's status map.
+        assert_ne!(
+            unconfigured.status_code(),
+            actix_web::http::StatusCode::BAD_GATEWAY
+        );
+
+        let upstream = graph_error(GraphError::Upstream(
+            "graph returned 429: TooManyRequests".to_string(),
+        ));
+        assert_eq!(
+            upstream.status_code(),
+            actix_web::http::StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(upstream.code, "upstream");
+        // The Graph detail is passed through, which is what makes 502 the retryable arm.
+        assert!(upstream.message.contains("429"));
     }
 }

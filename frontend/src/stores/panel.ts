@@ -14,6 +14,12 @@
  * indirection is also what keeps the panels renderable from the app shell (they are in the navbar, above
  * the route) while the navigation itself happens where the router is.
  *
+ * ### 设置 is not a panel any more
+ *
+ * It became a page at `/admin` (spec §6.2), so its entry is an `<A href="/admin">` in the top bar and its
+ * state is the page's own. Leaving a `settings` kind here would have left `PANELS` driving an entry whose
+ * panel is deleted — a button that opens nothing, and a map the shell could not satisfy.
+ *
  * The decisions are here rather than in components because they are decisions, and small ones are only
  * worth their own file if they can be tested without a DOM.
  */
@@ -23,8 +29,8 @@ import { createStore } from "solid-js/store";
 
 import { parentPath } from "../lib/path";
 
-/** The three panels the navbar offers. */
-export type PanelKind = "favorites" | "recent" | "settings";
+/** The two panels the navbar offers. */
+export type PanelKind = "favorites" | "recent";
 
 /**
  * The panels the navbar offers, in the order a reader meets them.
@@ -33,30 +39,17 @@ export type PanelKind = "favorites" | "recent" | "settings";
  * here *is* the order on screen and a test can pin the two together. A new panel means a new label in
  * `PANEL_LABELS` and a mount in the shell; the entries and their `aria-expanded` states follow from here.
  */
-export const PANELS: readonly PanelKind[] = ["favorites", "recent", "settings"];
+export const PANELS: readonly PanelKind[] = ["favorites", "recent"];
 
 /**
  * The Chinese label per panel, so the button and the panel header cannot drift.
  *
- * 设置 is the odd one: the other two name a list of the visitor's own things, while this one names the
- * owner's controls. It sits last for that reason, and the shell renders it as ⚙ rather than as a word —
- * `PANEL_LABELS.settings` is the accessible name and the panel's own header, not the button's glyph.
+ * Both name a list of the admin's own things — the two are admin-only now (spec §5.4), which is also why
+ * neither needs a glyph to set it apart from a settings control that no longer shares the bar.
  */
 export const PANEL_LABELS: Record<PanelKind, string> = {
   favorites: "收藏",
   recent: "最近访问",
-  settings: "设置",
-};
-
-/**
- * The navbar glyph for a panel, for the entries that show an icon rather than a word.
- *
- * Only 设置 does. The two lists are labelled in words because their entries are the visitor's own stuff
- * and "♥ 收藏" reads as one thing; a gear for the settings entry matches the spec's own navbar sketch
- * (♥收藏 ⏱最近 ⚙设置) and keeps the owner's controls visually apart from the visitor's lists.
- */
-export const PANEL_GLYPHS: Partial<Record<PanelKind, string>> = {
-  settings: "⚙",
 };
 
 /**

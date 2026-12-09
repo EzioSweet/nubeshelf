@@ -27,6 +27,13 @@ export interface AudioBarProps {
   itemId?: string;
   /** The position saved for this track, from the listing; `null` starts from the beginning. */
   progress?: Progress | null;
+  /**
+   * Whether this browser holds an admin session — `PUT /api/progress` requires one (spec §5.4).
+   *
+   * Every report is skipped without it rather than sent and refused, for the same reason the video player
+   * skips them: a 401 per ten seconds of listening is a console warning and nothing else.
+   */
+  adminAuthenticated: boolean;
   /** The snapshot the heart writes, so the bar can offer 收藏 like every other preview can. */
   snapshot?: ItemSnapshot | null;
   /** Closes the preview — the view removes the query parameter. */
@@ -154,6 +161,12 @@ export function AudioBar(props: AudioBarProps): JSX.Element {
 
   /** One report, if the resume has landed and `reportGate` says the position is worth a request. */
   function report(force: boolean): void {
+    // A public visitor's report would be answered 401 — the write is admin-only (spec §5.4) — and this runs
+    // on every `timeupdate`, so sending it would log a warning every ten seconds of listening and save
+    // nothing.
+    if (!props.adminAuthenticated) {
+      return;
+    }
     const at = positionMs();
     if ((props.itemId ?? "") === "" || at === null) {
       return;
@@ -172,6 +185,10 @@ export function AudioBar(props: AudioBarProps): JSX.Element {
 
   /** The end of the track: the duration as the position, which is the pair the server deletes on. */
   function reportFinished(): void {
+    // The completion report is the same admin-only write, and the same 401 for anyone else.
+    if (!props.adminAuthenticated) {
+      return;
+    }
     const done = finishedReport(durationMs());
     const itemId = props.itemId ?? "";
     if (itemId === "" || done === null) {

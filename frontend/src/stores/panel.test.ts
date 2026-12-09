@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import { PANELS, PANEL_GLYPHS, PANEL_LABELS, createPanelStore, openPanel, panelTarget } from "./panel";
+import { PANELS, PANEL_LABELS, createPanelStore, openPanel, panelTarget } from "./panel";
 
 describe("openPanel", () => {
   it("opens the panel that was asked for", () => {
@@ -36,20 +36,25 @@ describe("PANELS", () => {
    * to render `Shell`, but "the order on screen is the order of this list" is a fact a test can still hold
    * — and it is the fact the constant exists to state. A hand-written pair of `entry(...)` calls would
    * make `PANELS` a comment with a test that compared it to itself.
+   *
+   * The set is now the *two* list panels, and 设置 is deliberately absent: the settings became a page at
+   * `/admin` (spec §6.2), so its navbar entry is a link rather than an entry in this map. A `settings` kind
+   * left behind here would drive a panel that no longer exists — a toggle that opens nothing, which is the
+   * one failure the "mounts a panel for every kind it lists" test below cannot catch if the mount were
+   * deleted along with the panel.
    */
   const shell = readFileSync(fileURLToPath(new URL("../App.tsx", import.meta.url)), "utf8");
 
   it("is the list the navbar maps over, in the order the visitor reads it", () => {
     expect(shell).toMatch(/<For\s+each=\{PANELS\}/);
-    // 设置 last: the two lists are the visitor's own things, and the gear is the owner's controls.
-    expect(PANELS).toEqual(["favorites", "recent", "settings"]);
+    expect(PANELS).toEqual(["favorites", "recent"]);
   });
 
-  it("gives every panel a label, and only 设置 a glyph to show instead of it", () => {
-    // The glyph is what the button renders, so a kind listed in `PANELS` with neither a label nor a
-    // glyph would be an empty button; a glyph with no label would be a button nothing names.
-    expect(Object.keys(PANEL_GLYPHS)).toEqual(["settings"]);
-    expect(PANEL_GLYPHS.settings).toBe("⚙");
+  it("holds no settings kind, because the settings are a page now", () => {
+    // From the other side: the kind is gone from the type, so this is a compile-time fact restated as an
+    // explicit record. Its entry point is `/admin`, pinned in `appWiring.test.ts`.
+    expect(PANELS).not.toContain("settings");
+    expect(Object.keys(PANEL_LABELS)).not.toContain("settings");
   });
 
   it("names exactly the panels that have a label", () => {

@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod cache;
 pub mod cli;
 pub mod graph;
@@ -22,15 +23,19 @@ use crate::web::guard::Guard;
 /// Everything the HTTP handlers share: local state, the OAuth client and the in-process caches.
 pub struct AppState {
     pub settings: Arc<RwLock<Settings>>,
-    /// Serialises the whole settings mutation — read the snapshot, write sled, publish the in-memory
-    /// copy — so two concurrent `PUT /api/settings` calls cannot interleave.
+    /// Serialises every settings mutation *and* every write that has to agree with it — read the
+    /// snapshot, write sled, publish the in-memory copy — so two concurrent callers cannot
+    /// interleave.
     ///
-    /// `Settings::save` writes eight sled keys with no transaction, and the handler computes
-    /// `credentials_changed` from a snapshot taken before it writes. Without this lock, two writes
-    /// that overlap can land as a hybrid (a title change and a credential change each computed from
-    /// the pre-other snapshot), and the refresh-token delete can be decided from a stale view — the
-    /// worst failure mode in the app, since it leaves credentials and token out of step. Held for
-    /// the duration of `put_settings` and `setup` only.
+    /// `Settings::save` applies its nine keys as one sled batch, so a reader can no longer see a
+    /// title from this write next to credentials from the last one. The lock is still needed because
+    /// the writer computes `credentials_changed` from a snapshot taken *before* it writes: two writes
+    /// that overlap can still decide the refresh-token delete from a stale view — the worst failure
+    /// mode in the app, since it leaves credentials and token out of step.
+    ///
+    /// Held by `put_settings`, `setup` (whose virgin gate must not be read across a commit),
+    /// `setup_confirm` (whose check-and-commit must be one writer, or one TOTP step is spent twice),
+    /// and `login` (same reason, plus it must not verify against a secret being replaced).
     pub settings_write: tokio::sync::Mutex<()>,
     pub store: Arc<Store>,
     pub secret: Vec<u8>,
@@ -42,6 +47,9 @@ pub struct AppState {
     pub graph: Arc<Graph>,
     pub guard: Arc<Guard>,
     pub caches: Arc<Caches>,
+    /// Sliding-window limiter for the authentication endpoints (Tasks 3–5 gate on it). One instance
+    /// per process, shared by every worker thread.
+    pub auth_rate_limiter: web::rate_limit::RateLimiter,
 }
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -153,6 +161,7 @@ pub fn build_app_state_with(
         graph,
         guard,
         caches: Arc::new(Caches::new()),
+        auth_rate_limiter: web::rate_limit::RateLimiter::new(),
     })
 }
 

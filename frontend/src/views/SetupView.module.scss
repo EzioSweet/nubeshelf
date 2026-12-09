@@ -102,7 +102,7 @@
   line-height: 1.5;
 }
 
-/* The note that carries the 前往登录 link: the only door out of a setup page that answers 403. */
+/* The note that carries the 前往管理页 link: what the public-access switch will be after setup. */
 .notice {
   margin: 0;
   color: var(--muted);
@@ -117,6 +117,17 @@
 }
 
 .link:hover {
+  text-decoration: underline;
+}
+
+/* An inline link inside a sentence, so it takes no margin and no break of its own. */
+.linkInline {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.linkInline:hover {
   text-decoration: underline;
 }
 

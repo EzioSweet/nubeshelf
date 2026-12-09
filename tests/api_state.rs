@@ -10,7 +10,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TENANT: &str = "contoso-tenant";
 const TOKEN_PATH: &str = "/contoso-tenant/oauth2/v2.0/token";
-const SITE_PASSWORD: &str = "site-pw";
 
 struct Fixture {
     state: Data<AppState>,
@@ -44,8 +43,11 @@ impl Fixture {
         }
     }
 
-    /// Seeds an authorized OneDrive (refresh token + credentials) and an optional site password.
-    async fn authorized(&self, site_password: &str) {
+    /// Seeds an authorized OneDrive (refresh token + credentials) and the public-access switch.
+    ///
+    /// Every state endpoint is admin-only no matter what the switch says, so the fixture always drives
+    /// these with an admin session attached (see `admin_request`).
+    async fn authorized(&self, public_access: bool) {
         self.state
             .store
             .set_str("meta:refresh_token", "rt1")
@@ -54,7 +56,7 @@ impl Fixture {
             tenant: TENANT.to_string(),
             client_id: "client-id".to_string(),
             client_secret: "client-secret".to_string(),
-            site_password: site_password.to_string(),
+            public_access,
             ..Settings::default()
         };
         *self.state.settings.write().await = settings.clone();
@@ -62,7 +64,12 @@ impl Fixture {
     }
 
     fn session(&self) -> String {
-        one_go::web::cookies::sign_session(&self.state.secret, one_go::web::api::unix_now() + 60)
+        let ver = self.state.store.session_version().expect("session version");
+        one_go::web::cookies::sign_session(
+            &self.state.secret,
+            one_go::web::api::unix_now() + 60,
+            ver,
+        )
     }
 
     async fn mount_children(&self, dir: &str, body: Value) {
@@ -97,7 +104,7 @@ impl Fixture {
     }
 
     async fn get_with_unlock(&self, uri: &str, unlock: &str) -> Res {
-        self.send(
+        self.send_as_admin(
             test::TestRequest::get()
                 .uri(uri)
                 .cookie(Cookie::new("unlocked", unlock.to_string())),
@@ -105,12 +112,20 @@ impl Fixture {
         .await
     }
 
+    /// The raw transport, with no cookie of any kind: the anonymous matrix uses it.
     async fn send(&self, req: test::TestRequest) -> Res {
         send(&self.state, req).await
     }
 
+    /// The same transport with the admin's session cookie attached, which is what every state
+    /// endpoint now demands (spec §5.4: 收藏/最近/进度 始终要求管理员会话).
+    async fn send_as_admin(&self, req: test::TestRequest) -> Res {
+        self.send(req.cookie(Cookie::new("session", self.session())))
+            .await
+    }
+
     async fn get(&self, uri: &str) -> Res {
-        self.send(test::TestRequest::get().uri(uri)).await
+        self.send_as_admin(test::TestRequest::get().uri(uri)).await
     }
 
     async fn session_get(&self, uri: &str, session: &str) -> Res {
@@ -123,17 +138,18 @@ impl Fixture {
     }
 
     async fn put_progress(&self, body: Value) -> Res {
-        self.send(test::TestRequest::put().uri("/api/progress").set_json(body))
+        self.send_as_admin(test::TestRequest::put().uri("/api/progress").set_json(body))
             .await
     }
 
     async fn post(&self, uri: &str, body: Value) -> Res {
-        self.send(test::TestRequest::post().uri(uri).set_json(body))
+        self.send_as_admin(test::TestRequest::post().uri(uri).set_json(body))
             .await
     }
 
     async fn delete(&self, uri: &str) -> Res {
-        self.send(test::TestRequest::delete().uri(uri)).await
+        self.send_as_admin(test::TestRequest::delete().uri(uri))
+            .await
     }
 }
 
@@ -224,7 +240,7 @@ fn recent_body(item_id: &str, name: &str) -> Value {
 #[actix_web::test]
 async fn progress_is_written_and_read_back() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
 
     let put = f
         .put_progress(json!({"itemId": "v1", "positionMs": 1_000, "durationMs": 5_000}))
@@ -247,7 +263,7 @@ async fn progress_is_written_and_read_back() {
 #[actix_web::test]
 async fn playing_to_the_end_deletes_the_progress_record() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.put_progress(json!({"itemId": "v1", "positionMs": 1_000, "durationMs": 5_000}))
         .await;
 
@@ -263,7 +279,7 @@ async fn playing_to_the_end_deletes_the_progress_record() {
 #[actix_web::test]
 async fn a_zero_length_media_keeps_its_progress_instead_of_being_treated_as_finished() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
 
     let res = f
         .put_progress(json!({"itemId": "live", "positionMs": 7, "durationMs": 0}))
@@ -283,7 +299,7 @@ async fn a_zero_length_media_keeps_its_progress_instead_of_being_treated_as_fini
 #[actix_web::test]
 async fn progress_with_an_empty_item_id_is_400() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
 
     let put = f
         .put_progress(json!({"itemId": "", "positionMs": 1, "durationMs": 2}))
@@ -301,7 +317,7 @@ async fn there_is_no_single_item_progress_read() {
     // the options. This pins that it stayed deleted: a re-added route would answer 200/404-with-a-message,
     // not the unknown-route envelope.
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.put_progress(json!({"itemId": "v1", "positionMs": 1, "durationMs": 2}))
         .await;
 
@@ -323,7 +339,7 @@ async fn there_is_no_single_item_progress_read() {
 #[actix_web::test]
 async fn favorites_are_added_listed_newest_first_and_removed() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
 
     assert_eq!(f.get("/api/favorites").await.json(), json!([]));
 
@@ -356,7 +372,7 @@ async fn favorites_are_added_listed_newest_first_and_removed() {
 #[actix_web::test]
 async fn re_adding_a_favorite_keeps_the_original_added_at() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
 
     f.post("/api/favorites", favorite_body("a", "a.mp4")).await;
     let original = f.get("/api/favorites").await.json()[0]["addedAt"]
@@ -379,7 +395,7 @@ async fn re_adding_a_favorite_keeps_the_original_added_at() {
 #[actix_web::test]
 async fn adding_a_favorite_with_an_empty_item_id_is_400() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
 
     let res = f
         .post(
@@ -395,7 +411,7 @@ async fn adding_a_favorite_with_an_empty_item_id_is_400() {
 #[actix_web::test]
 async fn recent_is_listed_newest_first_and_upserts_a_repeated_visit() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
 
     assert_eq!(f.get("/api/recent").await.json(), json!([]));
 
@@ -423,7 +439,7 @@ async fn recent_is_listed_newest_first_and_upserts_a_repeated_visit() {
 #[actix_web::test]
 async fn a_recent_visit_with_an_empty_item_id_is_400() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
 
     let res = f
         .post(
@@ -439,7 +455,7 @@ async fn a_recent_visit_with_an_empty_item_id_is_400() {
 #[actix_web::test]
 async fn a_listing_carries_progress_for_media_items_only() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_children(
         "/",
         json!({"value": [
@@ -491,7 +507,7 @@ async fn a_listing_carries_progress_for_media_items_only() {
 #[actix_web::test]
 async fn a_media_item_without_progress_reports_null() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_children("/", json!({"value": [media("vid", "v.mp4", "video")]}))
         .await;
 
@@ -502,7 +518,7 @@ async fn a_media_item_without_progress_reports_null() {
 #[actix_web::test]
 async fn a_cached_listing_still_reports_fresh_progress() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_children("/", json!({"value": [media("vid", "v.mp4", "video")]}))
         .await;
 
@@ -528,7 +544,7 @@ async fn a_cached_listing_still_reports_fresh_progress() {
 #[actix_web::test]
 async fn a_corrupt_progress_row_degrades_the_listing_instead_of_failing_it() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_children(
         "/",
         json!({"value": [media("bad", "broken.mp4", "video"), media("vid", "v.mp4", "video")]}),
@@ -559,7 +575,7 @@ async fn a_corrupt_progress_row_degrades_the_listing_instead_of_failing_it() {
 #[actix_web::test]
 async fn a_favorite_inside_a_locked_folder_has_its_name_and_path_redacted() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     // `/videos` carries a `.password`; the root does not.
     f.mount_locked("/videos").await;
     f.mount_unlocked("/").await;
@@ -593,7 +609,7 @@ async fn a_favorite_inside_a_locked_folder_has_its_name_and_path_redacted() {
 #[actix_web::test]
 async fn a_recent_visit_inside_a_locked_folder_has_its_name_and_path_redacted() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/videos").await;
     f.mount_unlocked("/").await;
 
@@ -609,7 +625,7 @@ async fn a_recent_visit_inside_a_locked_folder_has_its_name_and_path_redacted() 
 #[actix_web::test]
 async fn a_state_row_whose_folder_is_not_locked_is_untouched() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_unlocked("/videos").await;
     f.mount_unlocked("/").await;
 
@@ -620,73 +636,113 @@ async fn a_state_row_whose_folder_is_not_locked_is_untouched() {
     assert_eq!(f.get("/api/recent").await.json()[0]["name"], "b.mp4");
 }
 
+/// Every private state endpoint is admin-only — with the public switch on *and* off. `publicAccess`
+/// governs file reads only, because favorites/recent/progress describe what the admin watched.
 #[actix_web::test]
-async fn every_state_endpoint_requires_a_session_once_a_site_password_is_set() {
-    let f = Fixture::new().await;
-    f.authorized(SITE_PASSWORD).await;
+async fn every_state_endpoint_requires_an_admin_session() {
+    for public_access in [true, false] {
+        let f = Fixture::new().await;
+        f.authorized(public_access).await;
 
-    let requests = [
-        (
-            "PUT /api/progress",
-            test::TestRequest::put()
-                .uri("/api/progress")
-                .set_json(json!({"itemId": "v1", "positionMs": 1, "durationMs": 2})),
-        ),
+        let requests = [
+            (
+                "PUT /api/progress",
+                test::TestRequest::put()
+                    .uri("/api/progress")
+                    .set_json(json!({"itemId": "v1", "positionMs": 1, "durationMs": 2})),
+            ),
+            (
+                "GET /api/favorites",
+                test::TestRequest::get().uri("/api/favorites"),
+            ),
+            (
+                "POST /api/favorites",
+                test::TestRequest::post()
+                    .uri("/api/favorites")
+                    .set_json(favorite_body("a", "a.mp4")),
+            ),
+            (
+                "DELETE /api/favorites",
+                test::TestRequest::delete().uri("/api/favorites?itemId=a"),
+            ),
+            (
+                "GET /api/recent",
+                test::TestRequest::get().uri("/api/recent"),
+            ),
+            (
+                "POST /api/recent",
+                test::TestRequest::post()
+                    .uri("/api/recent")
+                    .set_json(recent_body("a", "a.mp4")),
+            ),
+        ];
+        for (label, req) in requests {
+            let res = f.send(req).await;
+            assert_eq!(
+                res.status,
+                StatusCode::UNAUTHORIZED,
+                "{label} should be unauthorized (publicAccess = {public_access})"
+            );
+            assert_eq!(res.error_code(), "unauthorized");
+        }
+
+        assert!(f.state.store.scan_prefix("progress:").unwrap().is_empty());
+        assert!(f.state.store.scan_prefix("fav:").unwrap().is_empty());
+        assert!(f.state.store.scan_prefix("recent:").unwrap().is_empty());
+
+        // The admin's own session opens all of them.
+        let session = f.session();
+        for uri in ["/api/favorites", "/api/recent"] {
+            let res = f.session_get(uri, &session).await;
+            assert_eq!(
+                res.status,
+                StatusCode::OK,
+                "GET {uri} should accept an admin session"
+            );
+        }
+        let put = f
+            .send(
+                test::TestRequest::put()
+                    .uri("/api/progress")
+                    .cookie(Cookie::new("session", session.clone()))
+                    .set_json(json!({"itemId": "v1", "positionMs": 1, "durationMs": 2})),
+            )
+            .await;
+        assert_eq!(put.status, StatusCode::OK);
+    }
+}
+
+/// An outdated session version is not an admin session: the state endpoints fail closed on it rather
+/// than treating the cookie as "logged in".
+#[actix_web::test]
+async fn an_outdated_session_version_is_refused_by_every_state_endpoint() {
+    let f = Fixture::new().await;
+    f.authorized(true).await;
+    let session = f.session();
+    f.state
+        .store
+        .set_str("meta:admin_session_version", "1")
+        .expect("bump the version");
+
+    for (label, req) in [
         (
             "GET /api/favorites",
             test::TestRequest::get().uri("/api/favorites"),
-        ),
-        (
-            "POST /api/favorites",
-            test::TestRequest::post()
-                .uri("/api/favorites")
-                .set_json(favorite_body("a", "a.mp4")),
-        ),
-        (
-            "DELETE /api/favorites",
-            test::TestRequest::delete().uri("/api/favorites?itemId=a"),
         ),
         (
             "GET /api/recent",
             test::TestRequest::get().uri("/api/recent"),
         ),
         (
-            "POST /api/recent",
-            test::TestRequest::post()
-                .uri("/api/recent")
-                .set_json(recent_body("a", "a.mp4")),
-        ),
-    ];
-    for (label, req) in requests {
-        let res = f.send(req).await;
-        assert_eq!(
-            res.status,
-            StatusCode::UNAUTHORIZED,
-            "{label} should be unauthorized"
-        );
-        assert_eq!(res.error_code(), "unauthorized");
-    }
-
-    assert!(f.state.store.scan_prefix("progress:").unwrap().is_empty());
-    assert!(f.state.store.scan_prefix("fav:").unwrap().is_empty());
-    assert!(f.state.store.scan_prefix("recent:").unwrap().is_empty());
-
-    let session = f.session();
-    for uri in ["/api/favorites", "/api/recent"] {
-        let res = f.session_get(uri, &session).await;
-        assert_ne!(
-            res.status,
-            StatusCode::UNAUTHORIZED,
-            "GET {uri} should accept a session"
-        );
-    }
-    let put = f
-        .send(
+            "PUT /api/progress",
             test::TestRequest::put()
                 .uri("/api/progress")
-                .cookie(Cookie::new("session", session.clone()))
                 .set_json(json!({"itemId": "v1", "positionMs": 1, "durationMs": 2})),
-        )
-        .await;
-    assert_eq!(put.status, StatusCode::OK);
+        ),
+    ] {
+        let res = f
+            .send(req.cookie(Cookie::new("session", session.clone())))
+            .await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{label}");
+    }
 }

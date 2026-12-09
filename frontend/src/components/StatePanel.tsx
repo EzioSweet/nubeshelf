@@ -1,5 +1,5 @@
 /**
- * The shared shell for the navbar panels — 收藏, 最近访问 (spec §6.8) and 设置 (spec §7.2).
+ * The shared shell for the navbar panels — 收藏 and 最近访问 (spec §6.8).
  *
  * `PanelShell` is the chrome: the click-away layer, the anchored card, the header with its title and close
  * button, and Escape. Everything that hangs off the navbar lives in it, so the app has exactly one panel
@@ -10,6 +10,10 @@
  * and one stylesheet rather than two files that would drift the first time one of them gains a row. What
  * differs is the data, the empty copy, and the extra control a favourite offers (remove it); all three are
  * props. `FavoritesPanel` and `RecentPanel` are those three differences and nothing else.
+ *
+ * The 设置 panel used to be a third body here. It is the page at `/admin` now (spec §6.2), and its `wide`
+ * prop and `.wide` / `.formBody` rules went with it — a form is not a floating list, and the page owns its
+ * own scroll container.
  *
  * A panel is an overlay anchored under the navbar, not a modal: it has no dark scrim, and clicking
  * anywhere else closes it. That is the shape the spec asks for (导航栏入口 + 浮层), and it is what lets a
@@ -83,18 +87,20 @@ export interface PanelShellProps {
   title: string;
   /** Closes the panel; also bound to Escape. */
   onClose: () => void;
-  /** Widens the card, for a body that is a form rather than a list of rows. */
-  wide?: boolean;
   children?: JSX.Element;
 }
 
 /**
  * The panel chrome: click-away layer, anchored card, header, Escape.
  *
- * The shell takes no opinion on what goes inside it — `StatePanel` puts a list here and `SettingsPanel`
- * puts a form — which is the whole reason it is a separate export: a third panel style would be a third
- * place to get the z-index wrong. `layers.test.ts` reads the stylesheet this component uses, so both
- * shapes inherit the layering it pins.
+ * The shell takes no opinion on what goes inside it — every caller puts a list here — which is the whole
+ * reason it is a separate export: a second panel style would be a second place to get the z-index wrong.
+ * `layers.test.ts` reads the stylesheet this component uses, so every panel inherits the layering it pins.
+ *
+ * It used to take a `wide` prop for the settings form, which needed two columns of inputs. The settings
+ * are a page now (spec §6.2), so the prop, its class expression and the `.wide` / `.formBody` rules that
+ * backed it were deleted rather than left behind: a branch no caller can reach is a shape the next panel
+ * author would copy.
  */
 export function PanelShell(props: PanelShellProps): JSX.Element {
   useEscapeClose(() => props.onClose());
@@ -108,11 +114,7 @@ export function PanelShell(props: PanelShellProps): JSX.Element {
        */}
       <div class={styles.backdrop} onClick={() => props.onClose()} aria-hidden="true" />
 
-      <section
-        class={props.wide ? `${styles.panel} ${styles.wide}` : styles.panel}
-        role="dialog"
-        aria-label={props.title}
-      >
+      <section class={styles.panel} role="dialog" aria-label={props.title}>
         <header class={styles.head}>
           <span class={styles.title}>{props.title}</span>
           <button class={styles.close} type="button" onClick={() => props.onClose()} title="关闭（Esc）">

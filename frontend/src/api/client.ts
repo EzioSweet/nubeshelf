@@ -33,8 +33,27 @@ export function apiUrl(path: string, params?: Record<string, QueryValue>): strin
 
 /**
  * The closed set of `code` values the backend emits — see the `ApiError::new` call sites in
- * `src/web/api.rs`. Tasks 17–20 branch on these literals, so the union is what makes a typo like
+ * `src/web/api.rs`. The UI branches on these literals, so the union is what makes a typo like
  * `"reathorize"` a compile error instead of a silent fallthrough to a generic message.
+ *
+ * The enrollment and authentication codes are the ones this task added, and each exists because the
+ * recovery differs from every other refusal:
+ *
+ * - `enrollment_expired` (401) — the caller *did* hold a valid enrollment cookie and ran out of time,
+ *   so the answer is "start again", not "you are not allowed here".
+ * - `enrollment_in_progress` (409) — another enrollment is live and it is not this caller's to replace.
+ * - `otp_replayed` (401) — the code is *correct* but its 30-second step is already spent, so telling the
+ *   user it is wrong sends a confident person back to retype a number that is right.
+ * - `rate_limited` (429) — the credential was not even looked at; the client must back off.
+ * - `recovery_required` (403) — the instance has no credential left to prove ownership with, and the
+ *   route out is the local `one-go admin recovery` command.
+ * - `unconfigured` (503) — the instance holds no OneDrive authorization at all (`graph_error`'s
+ *   `NotConfigured` arm). It is *not* `upstream`: that code is every 5xx, including the ones a retry
+ *   fixes, so telling the two apart on the wire is what lets the browser offer 重试 for a throttle and
+ *   name the administrator for a missing token.
+ *
+ * `forbidden` and `conflict` are the status-derived fallbacks for a refusal the backend sends with a
+ * code this union does not enumerate; they are here so a `switch` over the set stays exhaustive.
  */
 export type ApiErrorCode =
   | "unauthorized"
@@ -44,7 +63,15 @@ export type ApiErrorCode =
   | "internal"
   | "too_large"
   | "bad_request"
-  | "reauthorize";
+  | "reauthorize"
+  | "unconfigured"
+  | "forbidden"
+  | "conflict"
+  | "otp_replayed"
+  | "rate_limited"
+  | "enrollment_expired"
+  | "enrollment_in_progress"
+  | "recovery_required";
 
 /**
  * An API failure, carrying what the UI needs to react: the backend's `code`, its human-readable
@@ -79,6 +106,9 @@ const CODE_BY_STATUS: Record<number, ApiErrorCode> = {
   413: "too_large",
   500: "internal",
   502: "upstream",
+  // Deliberately the *codeless* reading of a 503: a reverse proxy's error page says nothing about
+  // OneDrive, and "retry" is the right advice for it. The backend's own 503 carries the `unconfigured`
+  // code in its envelope, and `toApiError` prefers the server's code over this map.
   503: "upstream",
 };
 

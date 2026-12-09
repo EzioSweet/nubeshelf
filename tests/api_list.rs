@@ -12,7 +12,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const TENANT: &str = "contoso-tenant";
 const TOKEN_PATH: &str = "/contoso-tenant/oauth2/v2.0/token";
 const LIST_SELECT: &str = "id,name,size,folder,file,image,video,audio,lastModifiedDateTime";
-const SITE_PASSWORD: &str = "site-pw";
 
 struct Fixture {
     state: Data<AppState>,
@@ -50,8 +49,8 @@ impl Fixture {
         }
     }
 
-    /// Seeds an authorized OneDrive (refresh token + credentials) and an optional site password.
-    async fn authorized(&self, site_password: &str) {
+    /// Seeds an authorized OneDrive (refresh token + credentials) and the public-access switch.
+    async fn authorized(&self, public_access: bool) {
         self.state
             .store
             .set_str("meta:refresh_token", "rt1")
@@ -60,7 +59,7 @@ impl Fixture {
             tenant: TENANT.to_string(),
             client_id: "client-id".to_string(),
             client_secret: "client-secret".to_string(),
-            site_password: site_password.to_string(),
+            public_access,
             ..Settings::default()
         };
         *self.state.settings.write().await = settings.clone();
@@ -129,6 +128,10 @@ impl Res {
         serde_json::from_slice(&self.body).expect("json body")
     }
 
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
     fn error_code(&self) -> String {
         self.json()["error"]["code"]
             .as_str()
@@ -185,7 +188,7 @@ fn folder(id: &str, name: &str) -> Value {
 #[actix_web::test]
 async fn normal_listing_filters_hidden_entries() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_children(
         "/",
         json!({"value": [
@@ -222,7 +225,7 @@ async fn normal_listing_filters_hidden_entries() {
 #[actix_web::test]
 async fn a_locked_ancestor_hides_the_listing_with_http_200() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/a").await;
     f.forbid_children("/a/b").await;
 
@@ -239,7 +242,7 @@ async fn a_locked_ancestor_hides_the_listing_with_http_200() {
 #[actix_web::test]
 async fn a_directory_with_its_own_password_is_locked() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/a").await;
     f.forbid_children("/a").await;
 
@@ -254,7 +257,7 @@ async fn a_directory_with_its_own_password_is_locked() {
 #[actix_web::test]
 async fn folders_come_first_then_names_case_insensitively() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_children(
         "/",
         json!({"value": [
@@ -297,7 +300,7 @@ async fn folders_come_first_then_names_case_insensitively() {
 #[actix_web::test]
 async fn two_identical_requests_hit_the_graph_once() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_children(
         "/",
         json!({"value": [file("1", "a.txt"), {"id": "2", "name": ".hidden", "file": {}}]}),
@@ -317,7 +320,7 @@ async fn two_identical_requests_hit_the_graph_once() {
 #[actix_web::test]
 async fn case_and_trailing_slash_variants_share_the_cache_entry() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_children("/a/b", json!({"value": [file("1", "a.txt")]}), 1)
         .await;
 
@@ -333,7 +336,7 @@ async fn case_and_trailing_slash_variants_share_the_cache_entry() {
 #[actix_web::test]
 async fn truncated_is_passed_through() {
     let f = Fixture::with_max_items(2).await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_children(
         "/",
         json!({"value": [file("1", "a.txt"), file("2", "b.txt"), file("3", "c.txt")]}),
@@ -350,7 +353,7 @@ async fn truncated_is_passed_through() {
 #[actix_web::test]
 async fn a_dot_segment_in_the_path_is_rejected() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.forbid_children("/").await;
 
     let res = f.get("/api/list?path=/a/%2e%2e/b").await;
@@ -358,31 +361,130 @@ async fn a_dot_segment_in_the_path_is_rejected() {
     assert_eq!(res.error_code(), "bad_request");
 }
 
+/// The read gate is `publicAccess || adminAuthenticated`: open by default, closed by the switch, and
+/// an admin session satisfies it either way. The directory lock is independent of both.
 #[actix_web::test]
-async fn listing_requires_a_session_once_a_site_password_is_set() {
+async fn listing_follows_the_public_access_switch() {
     let f = Fixture::new().await;
-    f.authorized(SITE_PASSWORD).await;
+    f.authorized(true).await;
     f.mount_children("/", json!({"value": [file("1", "a.txt")]}), 1)
         .await;
 
+    // Open: no cookie needed at all.
+    let anonymous = f.get("/api/list?path=/").await;
+    assert_eq!(anonymous.status, StatusCode::OK, "{}", anonymous.text());
+    assert_eq!(anonymous.names(), ["a.txt".to_string()]);
+
+    // Closed: the same request is refused, and the admin session is what satisfies it.
+    f.state.settings.write().await.public_access = false;
     let anonymous = f.get("/api/list?path=/").await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
     assert_eq!(anonymous.error_code(), "unauthorized");
 
-    let session =
-        one_go::web::cookies::sign_session(&f.state.secret, one_go::web::api::unix_now() + 60);
+    let session = one_go::web::cookies::sign_session(
+        &f.state.secret,
+        one_go::web::api::unix_now() + 60,
+        f.state.store.session_version().unwrap(),
+    );
     let authenticated = f.get_with_session("/api/list?path=/", &session).await;
-    assert_eq!(authenticated.status, StatusCode::OK);
+    assert_eq!(
+        authenticated.status,
+        StatusCode::OK,
+        "{}",
+        authenticated.text()
+    );
     assert_eq!(authenticated.names(), ["a.txt".to_string()]);
 }
 
+/// A locked directory answers 200 `locked` to whoever may read at all, and a 401 to whoever may not:
+/// the gate comes before the lock walk, and public access never bypasses a lock.
 #[actix_web::test]
-async fn a_missing_refresh_token_is_a_502_upstream() {
+async fn a_directory_lock_behaves_the_same_in_both_access_modes() {
     let f = Fixture::new().await;
-    // No refresh token in sled: the token manager reports `NotConfigured`.
+    f.authorized(true).await;
+    f.mount_locked("/a").await;
+    f.forbid_children("/a").await;
+
+    let public = f.get("/api/list?path=/a").await;
+    assert_eq!(public.status, StatusCode::OK, "{}", public.text());
+    assert_eq!(public.json()["locked"], true);
+    assert_eq!(public.json()["lockedAt"], "/a");
+    assert_eq!(public.json()["items"].as_array().unwrap().len(), 0);
+
+    f.state.settings.write().await.public_access = false;
+    let refused = f.get("/api/list?path=/a").await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+
+    let session = one_go::web::cookies::sign_session(
+        &f.state.secret,
+        one_go::web::api::unix_now() + 60,
+        f.state.store.session_version().unwrap(),
+    );
+    let locked = f.get_with_session("/api/list?path=/a", &session).await;
+    assert_eq!(locked.status, StatusCode::OK, "{}", locked.text());
+    assert_eq!(locked.json()["locked"], true);
+    assert_eq!(locked.json()["lockedAt"], "/a");
+}
+
+/// The public listing never carries the admin's playback positions; the admin listing does.
+#[actix_web::test]
+async fn a_public_listing_reports_no_progress() {
+    let f = Fixture::new().await;
+    f.authorized(true).await;
+    f.mount_children(
+        "/",
+        json!({"value": [
+            {"id": "vid", "name": "v.mp4", "file": {"mimeType": "video/mp4"}, "size": 10,
+             "video": {"height": 1}},
+        ]}),
+        1,
+    )
+    .await;
+
+    let session = one_go::web::cookies::sign_session(
+        &f.state.secret,
+        one_go::web::api::unix_now() + 60,
+        f.state.store.session_version().unwrap(),
+    );
+    let put = send(
+        &f.state,
+        test::TestRequest::put()
+            .uri("/api/progress")
+            .cookie(Cookie::new("session", session.clone()))
+            .set_json(json!({"itemId": "vid", "positionMs": 500, "durationMs": 1_000})),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK);
+
+    // The admin's own read populated the cache; the anonymous read of that same page must not see
+    // the position, and the admin's next read must still see it.
+    let admin = f.get_with_session("/api/list?path=/", &session).await;
+    assert_eq!(
+        admin.json()["items"][0]["progress"],
+        json!({"positionMs": 500, "durationMs": 1_000})
+    );
+
+    let public = f.get("/api/list?path=/").await;
+    assert_eq!(public.status, StatusCode::OK);
+    assert!(public.json()["items"][0]["progress"].is_null());
+
+    let admin = f.get_with_session("/api/list?path=/", &session).await;
+    assert_eq!(
+        admin.json()["items"][0]["progress"],
+        json!({"positionMs": 500, "durationMs": 1_000})
+    );
+}
+
+#[actix_web::test]
+async fn a_missing_refresh_token_is_a_503_unconfigured() {
+    let f = Fixture::new().await;
+    // No refresh token in sled: the token manager reports `NotConfigured`. That is *not* an upstream
+    // failure — nothing was asked of Graph — so it gets its own code: a visitor seeing `upstream` would
+    // be told to retry a request that cannot succeed until an admin connects the drive, and a client
+    // that treats every 502 as "no drive connected" would say the same to a merely throttled one.
     let res = f.get("/api/list?path=/").await;
-    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
-    assert_eq!(res.error_code(), "upstream");
+    assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.error_code(), "unconfigured");
     assert!(res.json()["error"]["message"]
         .as_str()
         .unwrap_or_default()
@@ -392,7 +494,7 @@ async fn a_missing_refresh_token_is_a_502_upstream() {
 #[actix_web::test]
 async fn a_rejected_refresh_token_asks_for_reauthorization_without_a_401() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     // The token endpoint refuses the stored refresh token, so the drive is unreachable.
     Mock::given(method("POST"))
         .and(request_path(TOKEN_PATH))
@@ -418,7 +520,7 @@ async fn a_rejected_refresh_token_asks_for_reauthorization_without_a_401() {
 #[actix_web::test]
 async fn an_unlocked_cookie_lifts_the_lock_on_that_directory() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/a").await;
     f.mount_children("/a", json!({"value": [file("1", "a.txt")]}), 1)
         .await;
@@ -444,7 +546,7 @@ async fn an_unlocked_cookie_lifts_the_lock_on_that_directory() {
 #[actix_web::test]
 async fn an_unlocked_ancestor_lifts_the_lock_for_its_descendants() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/a").await;
     f.mount_children("/a/b", json!({"value": [file("1", "b.txt")]}), 1)
         .await;
@@ -473,7 +575,7 @@ async fn an_unlocked_ancestor_lifts_the_lock_for_its_descendants() {
 #[actix_web::test]
 async fn a_forged_unlocked_cookie_does_not_lift_the_lock() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/a").await;
     f.forbid_children("/a").await;
 
@@ -498,7 +600,7 @@ async fn a_forged_unlocked_cookie_does_not_lift_the_lock() {
 #[actix_web::test]
 async fn a_locked_response_is_not_written_to_the_list_cache() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_locked("/a").await;
     f.mount_children("/a", json!({"value": [file("1", "a.txt")]}), 1)
         .await;
@@ -526,7 +628,7 @@ async fn a_locked_response_is_not_written_to_the_list_cache() {
 #[actix_web::test]
 async fn a_cached_listing_never_bypasses_a_lock() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     let cached = one_go::graph::ListResult {
         items: vec![one_go::graph::Item {
             id: "1".to_string(),
@@ -557,7 +659,7 @@ async fn a_cached_listing_never_bypasses_a_lock() {
 #[actix_web::test]
 async fn hidden_entries_are_filtered_out_of_cached_listings() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     let cached = one_go::graph::ListResult {
         items: vec![
             one_go::graph::Item {
@@ -591,7 +693,7 @@ async fn hidden_entries_are_filtered_out_of_cached_listings() {
 #[actix_web::test]
 async fn a_missing_path_defaults_to_the_root() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_children("/", json!({"value": [file("1", "a.txt")]}), 1)
         .await;
 
@@ -604,7 +706,7 @@ async fn a_missing_path_defaults_to_the_root() {
 #[actix_web::test]
 async fn an_upstream_listing_failure_is_a_502_upstream() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     Mock::given(method("GET"))
         .and(request_path(children_path("/")))
         .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
@@ -618,9 +720,32 @@ async fn an_upstream_listing_failure_is_a_502_upstream() {
 }
 
 #[actix_web::test]
+async fn a_throttled_listing_stays_a_retryable_502_upstream() {
+    let f = Fixture::new().await;
+    f.authorized(true).await;
+    // Graph throttling is the case the *client* must not mistake for "no drive connected": a 429 is
+    // transient and a retry really does fix it, so it keeps the shared `upstream` code rather than the
+    // `unconfigured` one the SPA sends a visitor to the admin for.
+    Mock::given(method("GET"))
+        .and(request_path(children_path("/")))
+        .respond_with(ResponseTemplate::new(429).set_body_string("TooManyRequests"))
+        .expect(1)
+        .mount(&f.server)
+        .await;
+
+    let res = f.get("/api/list?path=/").await;
+    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(res.error_code(), "upstream");
+    assert!(res.json()["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("429"));
+}
+
+#[actix_web::test]
 async fn a_failed_listing_is_not_cached() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     Mock::given(method("GET"))
         .and(request_path(children_path("/")))
         .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
@@ -641,7 +766,7 @@ async fn a_failed_listing_is_not_cached() {
 #[actix_web::test]
 async fn a_failed_lock_probe_never_serves_the_listing() {
     let f = Fixture::new().await;
-    f.authorized("").await;
+    f.authorized(true).await;
     f.mount_probe("/", ResponseTemplate::new(503).set_body_string("boom"))
         .await;
     f.forbid_children("/").await;

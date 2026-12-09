@@ -1,15 +1,24 @@
 /**
- * The setup wizard and the site-password screen: their API calls and the pure mapping between the
- * `/api/config` prefill and the form state.
+ * The setup wizard's API calls and the pure mapping behind its form.
  *
- * Everything here is deliberately free of Solid so the mapping is testable on its own; the views in
- * `src/views/` only bind signals to it. Fetching stays in `api/client.ts` — this module builds a
- * body and hands it to `request`, so the error envelope, the credentials and the content-type
- * behaviour are shared rather than restated.
+ * Setup is two-phase (spec §5.4): `POST /api/setup` *stages* the settings, a TOTP secret and a
+ * pending-enrollment record, and answers with the QR of that secret; only `POST /api/setup/confirm`,
+ * holding a six-digit code from that QR, commits anything. That ordering is the fix for the first-run
+ * exposure window — between opening the wizard and binding an authenticator the instance used to be
+ * fully configured and reachable with the owner's own Azure credentials.
+ *
+ * The site password is gone from the product. Access is `Settings::public_access`, the switch the admin
+ * owns from `/admin`, so neither the form nor the payload has a password field: `SetupBody` has no such
+ * key, and a body that still sent one would be silently ignored.
+ *
+ * Everything here is deliberately free of Solid so the mapping is testable on its own; the views only
+ * bind signals to it. Fetching stays in `api/client.ts` — this module builds a body and hands it to
+ * `request`, so the error envelope, the credentials and the content-type behaviour are shared rather
+ * than restated.
  */
 
 import { request } from "./client";
-import type { Prefill, StreamMode } from "../types";
+import type { Enrollment, StreamMode } from "../types";
 
 /** The OAuth callback path the backend registers with Microsoft. */
 const CALLBACK_PATH = "/api/auth/callback";
@@ -17,13 +26,14 @@ const CALLBACK_PATH = "/api/auth/callback";
 /**
  * The callback address a visitor must register in Azure for *this* origin.
  *
- * `prefill.redirectUri` is usually empty because the backend derives the callback from the request's
- * `Host` header, so the form has to show the address itself. Trailing slashes are stripped: the
- * backend compares the stored value byte for byte against what it sends Microsoft, and
- * `https://x//api/auth/callback` is a different registration than `https://x/api/auth/callback`.
+ * Nothing is stored to prefer: `/api/config` carries no prefill any more, and the backend derives the
+ * callback from the request's `Host` header when the stored value is empty. So the wizard has to *show*
+ * the address, and this is where it comes from. Trailing slashes are stripped: the backend compares the
+ * stored value byte for byte against what it sends Microsoft, and `https://x//api/auth/callback` is a
+ * different registration than `https://x/api/auth/callback`.
  *
- * An empty origin yields the same-origin path `/api/auth/callback`, which is what a non-browser
- * caller (a test, a script) gets.
+ * An empty origin yields the same-origin path `/api/auth/callback`, which is what a non-browser caller
+ * (a test, a script) gets.
  */
 export function defaultRedirectUri(origin: string): string {
   const base = origin.replace(/\/+$/, "");
@@ -69,23 +79,21 @@ export interface SetupForm {
   clientSecret: string;
   redirectUri: string;
   siteTitle: string;
-  sitePassword: string;
   siteLogo: string;
   streamMode: StreamMode;
 }
 
 /**
- * The body of `POST /api/setup` — all eight fields, always.
+ * The body of `POST /api/setup` — all seven fields, always, and no password.
  *
- * The backend deserialises every field with `#[serde(default)]` and writes the whole `Settings`
- * struct, so an omitted key silently stores an empty value: leaving `siteLogo` out would wipe the
- * logo. The type makes that impossible to get wrong by accident.
+ * The backend deserialises every field with `#[serde(default)]` and stages the whole `Settings` struct,
+ * so an omitted key silently stages an empty value: leaving `siteLogo` out would blank the logo. The
+ * type makes that impossible to get wrong by accident, and the absence of `sitePassword` makes the
+ * opposite mistake impossible too — the field is not a key the backend accepts any more.
  *
- * Two fields excepted by the backend itself: `clientSecret` and `sitePassword` are read as
- * *keep-if-empty*, exactly as `PUT /api/settings` reads them, because neither is ever echoed back and
- * so both are always blank on a returning owner's form. There used to be a UI-side guard for this
- * (`setupSubmitBlockers`, a tick per destructive field); it is gone because the write is no longer
- * destructive, and a confirmation for a hazard the server no longer has teaches the wrong rule.
+ * `clientSecret` is read as *keep-if-empty* by the backend (`keep_if_empty`), exactly as
+ * `PUT /api/settings` reads it, because it is never echoed back and so is always blank on a returning
+ * owner's form.
  */
 export interface SetupPayload {
   tenant: string;
@@ -93,29 +101,30 @@ export interface SetupPayload {
   clientSecret: string;
   redirectUri: string;
   siteTitle: string;
-  sitePassword: string;
   siteLogo: string;
   streamMode: StreamMode;
 }
 
 /**
- * Builds the form's starting values from the `/api/config` prefill.
+ * The wizard's starting values.
  *
- * Two fields can never come from the server: `clientSecret` (the secret is not on the wire —
- * `hasClientSecret` only says that one is stored) and `sitePassword`. Both start empty, and both are
- * now submitted as "keep what is stored" — the backend treats a blank in either field as no change,
- * so the untouched form is safe rather than destructive.
+ * Built locally rather than prefilled from the server: `/api/config` stopped carrying an Azure prefill
+ * when it became a public contract (spec §5.4), and `/setup` is only reachable on an instance that has
+ * never been configured — so there is nothing stored to prefill *from*. The defaults are the spec's:
+ * `organizations`, a blank client id and secret, the site title 我的网盘, no logo, and `redirect` mode.
+ *
+ * `redirectUri` is the one field that is not a constant: the owner has to copy it into Azure, and only
+ * the visiting origin knows what it is.
  */
-export function setupFormFromPrefill(prefill: Prefill, origin: string): SetupForm {
+export function defaultSetupForm(origin: string): SetupForm {
   return {
-    tenant: splitTenant(prefill.tenant),
-    clientId: prefill.clientId,
+    tenant: { choice: "organizations", custom: "" },
+    clientId: "",
     clientSecret: "",
-    redirectUri: prefill.redirectUri === "" ? defaultRedirectUri(origin) : prefill.redirectUri,
-    siteTitle: prefill.siteTitle,
-    sitePassword: "",
-    siteLogo: prefill.siteLogo,
-    streamMode: prefill.streamMode,
+    redirectUri: defaultRedirectUri(origin),
+    siteTitle: "我的网盘",
+    siteLogo: "",
+    streamMode: "redirect",
   };
 }
 
@@ -124,37 +133,65 @@ export function setupPayloadFromForm(form: SetupForm): SetupPayload {
   return {
     tenant: joinTenant(form.tenant),
     // The identifiers are compared or parsed by the backend, so surrounding space is noise; the
-    // secret and the password are opaque, so trimming them would change what is stored.
+    // secret is opaque, so trimming it would change what is stored.
     clientId: form.clientId.trim(),
     clientSecret: form.clientSecret,
     redirectUri: form.redirectUri.trim(),
     siteTitle: form.siteTitle,
-    sitePassword: form.sitePassword,
     siteLogo: form.siteLogo,
     streamMode: form.streamMode,
   };
 }
 
 /**
- * `POST /api/setup`: writes every setting and, when a site password was given, mints the session.
+ * `POST /api/setup`: stage the settings and a TOTP secret, and return that secret's QR.
  *
- * Refused with 403 once the instance is configured unless the caller holds a session; the backend's
- * message says so and is what the form shows.
+ * **Nothing is committed here.** A second call while a record is live answers `409
+ * enrollment_in_progress` rather than silently replacing the secret, because replacing it would strand
+ * the browser holding the first QR. Open only while the instance has never been configured: after the
+ * first successful enrollment the wizard is closed, full stop.
  */
-export function postSetup(payload: SetupPayload): Promise<{ ok: boolean }> {
-  return request<{ ok: boolean }>("/api/setup", { method: "POST", body: JSON.stringify(payload) });
+export function postSetup(payload: SetupPayload): Promise<Enrollment> {
+  return request<Enrollment>("/api/setup", { method: "POST", body: JSON.stringify(payload) });
 }
 
-/** `POST /api/login`: sets the session cookie. Throws `ApiError` on a wrong password (401). */
-export function postLogin(password: string): Promise<{ ok: boolean }> {
-  return request<{ ok: boolean }>("/api/login", {
+/**
+ * `GET /api/setup/qr`: re-read the QR of the enrollment this browser started.
+ *
+ * The wizard's only other copy of the code is on screen, so a refresh or a second tab would otherwise
+ * leave the owner with an enrollment they cannot complete and no way to see it. Answers `401
+ * unauthorized` when there is no record for this cookie and `401 enrollment_expired` when there was
+ * one and the deadline passed — two different recoveries, so they get two different codes.
+ */
+export function getSetupQr(): Promise<Enrollment> {
+  return request<Enrollment>("/api/setup/qr");
+}
+
+/**
+ * `POST /api/setup/confirm`: check the code, then commit everything at once.
+ *
+ * Succeeds with an admin session cookie: the settings, the TOTP secret, the session version and the
+ * removal of the pending record are one sled batch, so the instance is never half-configured.
+ */
+export function confirmSetup(code: string): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>("/api/setup/confirm", {
     method: "POST",
-    body: JSON.stringify({ password }),
+    body: JSON.stringify({ code }),
   });
 }
 
 /**
- * `POST /api/logout`: clears the session cookie.
+ * `DELETE /api/setup`: cancel the enrollment this browser started and let the wizard start over.
+ *
+ * The only escape for an owner who lost the code — and the only way a legitimate owner can replace a
+ * live enrollment, which is why the `409` above is not a dead end.
+ */
+export function cancelSetup(): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>("/api/setup", { method: "DELETE" });
+}
+
+/**
+ * `POST /api/logout`: clears the admin session cookie.
  *
  * The cookie lives seven days, so without this call a signed-out browser stays signed in until it
  * expires. The endpoint answers 200 whatever the caller's state, so there is nothing to handle here

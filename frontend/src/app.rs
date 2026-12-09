@@ -9,9 +9,10 @@
 //! once — in particular the browser placeholder is not mounted before the
 //! decision, so no listing call can fire for a path the instance cannot serve.
 //!
-//! `BrowserView` is the real drive browser, and `SetupView` /
-//! `AuthorizeView` are real since the setup task; `AdminView` is still a
-//! one-line placeholder in `switch_route` until its own task lands.
+//! `BrowserView` is the real drive browser, `SetupView` / `AuthorizeView`
+//! are real since the setup task, and `AdminView` is real since the admin
+//! task (`/admin` mounts it plain; `/admin/recover` with the recovery
+//! door forced open).
 
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -28,6 +29,7 @@ use crate::state::panel::{
 use crate::state::{use_site_store, SiteStore};
 use crate::styles::GlobalTheme;
 use crate::types::Config;
+use crate::views::admin_view::AdminView;
 use crate::views::authorize_view::AuthorizeView;
 use crate::views::browser_view::BrowserView;
 use crate::views::setup_view::SetupView;
@@ -62,14 +64,29 @@ fn login_redirect() -> Html {
 /// `Root` and the catch-all both mount it (with an empty splat at the
 /// root). `SetupView` and `AuthorizeView` are real since the setup task and
 /// read the loaded config plus the site store the shell captured when it
-/// built this render callback; `AdminView` is still a placeholder until
-/// its own task lands.
+/// built this render callback; `AdminView` is real since the admin task,
+/// mounted here once per admin route — plain at `/admin`, with
+/// `recover` at `/admin/recover`.
 fn switch_route(route: Route, config: Config, site: SiteStore, admin_authenticated: bool) -> Html {
     match route {
         Route::Root => html! { <BrowserView path={String::new()} /> },
         Route::Setup => html! { <SetupView {config} {site} /> },
-        Route::Admin => html! { <main>{"AdminView（迁移中）"}</main> },
-        Route::AdminRecover => html! { <main>{"AdminView recover（迁移中）"}</main> },
+        Route::Admin => html! {
+            <AdminView
+                {config}
+                {admin_authenticated}
+                {site}
+                recover={false}
+            />
+        },
+        Route::AdminRecover => html! {
+            <AdminView
+                {config}
+                {admin_authenticated}
+                {site}
+                recover={true}
+            />
+        },
         Route::Login => html! { <LoginRedirect /> },
         Route::Authorize => html! {
             <AuthorizeView

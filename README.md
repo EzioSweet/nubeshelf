@@ -115,6 +115,7 @@ cargo test --release --test api_static
    - **tenant**：`organizations`（工作/学校/E5）、`consumers`（个人版 OneDrive），或选"自定义"直接填租户 ID。
    - **client_id / client_secret**：Azure 应用注册给的值。
    - **站点标题 / 站点 Logo**：顶栏文字，加一个 emoji 或图片地址（`https://…/logo.png`、`/logo.png` 都会渲染成图片，其它内容按文字显示）。
+   - **根文件夹**：`/Photos` 式路径，留空或填 `/` 表示整个 OneDrive，必须是已存在文件夹，之后可在 `/admin` 改；根自身及其子目录的 `.password` 仍生效，根上层锁不适用。
    - **播放模式**：`redirect`（微软直链，服务器零带宽）或 `proxy`（经本服务器转发）。
 3. 点 **保存并绑定认证器** → 页面换成二维码 → 用认证器 App（Microsoft Authenticator、1Password、Google Authenticator 等）扫码 → 输入它显示的 **6 位动态码** → **确认并完成绑定**。
 4. 绑定成功后点 **登录 Microsoft**（页面上的按钮，或 `/authorize` 上的同名按钮）→ 微软账号授权 → 回到首页，看到文件列表。
@@ -128,13 +129,13 @@ cargo test --release --test api_static
 `/admin` 是唯一的管理页，顶栏的 **管理** 一直可见：
 
 - **未登录**：显示 6 位动态码输入框。正确即签发 7 天有效期的管理员会话 Cookie；顶栏此时多出 **退出登录**。
-- **设置**：站点标题、Logo、播放模式；**公开访问**开关（见下一节）；Azure 的 tenant / client_id / client_secret / 回调地址；顶部是 **已连接 / 未连接** 指示（来自 `/api/config` 的 `authorized`，即 sled 里是否存在 refresh token）和 **重新授权** 按钮（点了就整页跳去微软登录）。
+- **设置**：站点标题、Logo、播放模式、根文件夹；**公开访问**开关（见下一节）；Azure 的 tenant / client_id / client_secret / 回调地址；顶部是 **已连接 / 未连接** 指示（来自 `/api/config` 的 `authorized`，即 sled 里是否存在 refresh token）和 **重新授权** 按钮（点了就整页跳去微软登录）。
 - **管理员安全 → 重置认证器**：换手机或认证器丢失时，先输入当前认证器显示的 6 位动态码，再扫新二维码并确认。确认新码后当前认证器立即作废，**其它设备上的管理员会话也同时失效**。
 - 收藏、最近访问两个浮层只对管理员显示。
 
 细节：
 
-- **留空表示保持不变。** `client_secret` 不会回显，所以它永远是空输入框；留空 = 不改，填入新值 = 替换。`tenant` 同理。`siteTitle` / `siteLogo` 是照字面写入的，清空就是清空。`redirectUri` 留空表示按访问域名推断；但页面只提交**改动过的**字段，所以已存的显式地址只能替换、不能清空——要改回推断，把推断出来的那个地址原样填回去。
+- **留空表示保持不变。** `client_secret` 不会回显，所以它永远是空输入框；留空 = 不改，填入新值 = 替换。`tenant` 同理。`siteTitle` / `siteLogo` 是照字面写入的，清空就是清空。`redirectUri` 留空表示按访问域名推断；但页面只提交**改动过的**字段，所以已存的显式地址只能替换、不能清空——要改回推断，把推断出来的那个地址原样填回去。**例外：根文件夹清空表示改回 `/`**（即清空 = 改回整盘，不是保持不变；填 `/` 效果相同）。
 - 改动 tenant / client_id / client_secret / 回调地址 会让已保存的授权失效（refresh token 属于签发它的那个应用注册）。页面会在保存前要求勾选确认，保存后提示点 **重新授权** 重新登录微软即可。
 - 改凭据保存后，页面会提示必须重新授权。就算页面重新加载，也只会到 `/authorize`，不会再被丢回初始化向导——`setupRequired` 看的是"有没有配置过"，不是"有没有 token"，所以**凭据填错也能救**（比如 `client_secret` 打错一个字符）：在 `/authorize` 点 **前往管理页** 就是 `/admin`。
 
@@ -171,7 +172,7 @@ cargo test --release --test api_static
 
 接口按门禁分三类，没有第四类：
 
-- **公开**：`GET /api/config`（七个字段：`siteTitle`、`siteLogo`、`publicAccess`、`adminConfigured`、`setupRequired`、`migrationRequired`、`authorized`；**不含 Azure prefill**，完整设置只由 `/api/settings` 给管理员）、`GET /api/me`（`{adminAuthenticated, canRead}`，`canRead = publicAccess || adminAuthenticated`）。
+- **公开**：`GET /api/config`（七个字段：`siteTitle`、`siteLogo`、`publicAccess`、`adminConfigured`、`setupRequired`、`migrationRequired`、`authorized`；**不含 Azure prefill，`rootPath` 仅管理员可见**，完整设置（含 `rootPath`）只由 `/api/settings` 给管理员，公开的 `/api/config` 仍是七字段）、`GET /api/me`（`{adminAuthenticated, canRead}`，`canRead = publicAccess || adminAuthenticated`）。
 - **读**（`publicAccess` 开着就匿名可用）：`/api/list`、`/api/stream`、`/api/preview`、`/api/raw`、`/api/thumb`、`/api/unlock`。
 - **仅管理员**：`GET/PUT /api/settings`、`GET /api/auth/start`、`GET /api/auth/callback`、`/api/favorites`（GET/POST/DELETE）、`/api/recent`（GET/POST）、`PUT /api/progress`，以及全部绑定/迁移/恢复端点（`/api/admin/*`）。`POST /api/logout` 不属于任何一类：它只是清掉当前浏览器的会话 Cookie，对谁都返回 200。
 
@@ -242,6 +243,7 @@ location / {
 | 访问模式 | 默认公开完整只读（浏览、预览、播放、下载）；`/admin` 的 **公开访问** 开关可关闭它，改成只有管理员能读 |
 | 管理员登录 | `/admin` 输入认证器 App 的 6 位 TOTP 动态码，签发 7 天会话；顶栏 **管理** 常驻，登录后多出 **退出登录** |
 | 目录浏览 | 面包屑、网格/列表切换、文件夹优先排序；单目录最多 2000 项，超出提示"仅显示前 2000 项" |
+| 根文件夹 | 默认 `/`（整个 OneDrive）。初始化向导或 `/admin` 可把根设为已存在文件夹（如 `/Photos`）；浏览器以虚拟路径浏览，根自身显示为 `/`、面包屑不显示上层、无法越出根。改根立即生效、无需重新授权，改回 `/` 即恢复整盘；根自身及其子目录的 `.password` 仍生效，根上层锁不适用。收藏/最近访问存虚拟路径快照，换根后旧记录可能失效（404 或指向新根下的同名相对路径），不会自动迁移 |
 | 预览 | 图片灯箱（同目录左右切换）、文本（≤1 MiB）、PDF 内嵌 |
 | 缩略图 | 图片与视频卡片取 `/api/thumb`；没有缩略图时退回类型图标 |
 | 播放 | 视频浮层播放器、音频底部播放条，支持拖动（Range） |
@@ -272,7 +274,12 @@ location / {
 11. **重置认证器**：`/admin` → 重置认证器 → 输当前 6 位码 → 扫新二维码 → 输新码确认。之后旧认证器不再能登录，**另一个浏览器上已登录的管理员会话被踢出**。
 12. **旧口令实例迁移**：拿一份本分支之前的数据目录启动 → `/admin` 显示迁移表单 → 输原口令 → 扫码 → 输码确认 → 新认证器可用，旧口令失效。
 13. **无口令实例恢复**：停服务 → `one-go admin recovery --data-dir <dir>` → 记下打印的令牌 → 重启 → `/admin/recover` 粘贴令牌 → 扫码 → 输码确认 → 管理员可用。
-14. Docker：`docker build -t one-go . && docker run -p 8080:8080 -v onego:/data one-go` → 重复 3–9 的关键项。
+14. **根文件夹（初始化）**：另起空数据目录，初始化第一阶段填 `/Photos` 后完成绑定与 Microsoft 授权，首页只见该目录内容、根显示为虚拟 `/`，面包屑无上层（根目录下没有 `/Photos` 一层）。
+15. **根文件夹（`/admin` 改根）**：在 `/admin` 把根改到另一个已存在文件夹，保存后立即生效且不要求重新授权（不跳重新授权、仍处已连接状态）；收藏条目点进新根下的同名相对路径，可能 404，符合快照语义。
+16. **根文件夹与目录锁**：根自身放 `.password` 后，虚拟 `/` 被锁住，口令正确才解锁进入；根上层放 `.password` 时不额外生效，虚拟 `/` 不因它上锁。
+17. **根文件夹改回 `/`**：把根改回 `/`（或在 `/admin` 清空根文件夹字段），整盘恢复，面包屑与上层目录重新可见。
+18. **根文件夹填不存在路径**：把根填成不存在的路径保存后，列表给出错误提示而不是白屏，改回有效路径即恢复浏览。
+19. Docker：`docker build -t one-go . && docker run -p 8080:8080 -v onego:/data one-go` → 重复 3–9 的关键项。
 
 ## 9. 已知限制
 

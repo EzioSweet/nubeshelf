@@ -1385,6 +1385,7 @@ async fn the_settings_view_carries_the_switch_and_no_secret() {
             "hasClientSecret",
             "publicAccess",
             "redirectUri",
+            "rootPath",
             "siteLogo",
             "siteTitle",
             "streamMode",
@@ -1392,6 +1393,7 @@ async fn the_settings_view_carries_the_switch_and_no_secret() {
         ]
     );
     assert_eq!(res.json()["publicAccess"], true);
+    assert_eq!(res.json()["rootPath"], "/");
 
     let text = res.text();
     for leak in [

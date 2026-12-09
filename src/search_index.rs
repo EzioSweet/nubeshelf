@@ -182,12 +182,30 @@ impl SearchIndex {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        // An instance that boots already configured builds its first
+        // index immediately, then every REFRESH_INTERVAL. One that boots
+        // unconfigured (first run, before setup) has nothing to crawl:
+        // its loop starts with the sleep, and the first search kicks the
+        // build once credentials exist. Checking at spawn time — while
+        // settings were just loaded and still unwritten — is what keeps
+        // that first cycle from racing a just-seeded configuration.
+        let authorized_at_boot = settings
+            .upgrade()
+            .and_then(|settings| {
+                settings
+                    .try_read()
+                    .ok()
+                    .map(|settings| !settings.client_id.is_empty())
+            })
+            .unwrap_or(false);
         let index = Arc::downgrade(self);
         handle.spawn(async move {
+            let mut first = true;
             loop {
-                // Sleep first: the first build is kicked by the first
-                // search instead of racing instance setup at boot.
-                tokio::time::sleep(REFRESH_INTERVAL).await;
+                if first && !authorized_at_boot {
+                    tokio::time::sleep(REFRESH_INTERVAL).await;
+                }
+                first = false;
                 let (Some(index), Some(graph), Some(caches), Some(settings)) = (
                     index.upgrade(),
                     graph.upgrade(),
@@ -207,6 +225,7 @@ impl SearchIndex {
                 if let Some(root) = root {
                     index.build_once(&graph, &caches, &root).await;
                 }
+                tokio::time::sleep(REFRESH_INTERVAL).await;
             }
         });
     }

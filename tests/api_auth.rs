@@ -952,8 +952,9 @@ async fn settings_put_with_an_unusable_redirect_uri_is_400() {
     let before = f.stored_settings();
 
     let session = f.session();
-    // Only an absolute https URL can ever come back from Microsoft's consent page; a relative path,
-    // a non-URL or a plain-http address would first break `/api/auth/start` and then the callback.
+    // Only an absolute https URL or an HTTP loopback URL can come back from Microsoft's consent page;
+    // a relative path, a non-URL or a public plain-http address would first break `/api/auth/start` and
+    // then the callback.
     for bad in [
         "not a url",
         "/api/auth/callback",
@@ -982,23 +983,23 @@ async fn settings_put_with_an_unusable_redirect_uri_is_400() {
 }
 
 #[actix_web::test]
-async fn settings_put_with_a_valid_https_redirect_uri_persists_it() {
+async fn settings_put_with_a_valid_redirect_uri_persists_it() {
     let f = Fixture::new().await;
     f.configured(CONFIGURED_REDIRECT).await;
 
     let session = f.session();
-    let res = f
-        .put_settings(
-            Some(&session),
-            json!({ "redirectUri": "https://contoso.example/cb?x=1" }),
-        )
-        .await;
-    assert_eq!(res.status, StatusCode::OK);
-    assert_eq!(res.json()["redirectUri"], "https://contoso.example/cb?x=1");
-    assert_eq!(
-        f.stored_settings().redirect_uri,
-        "https://contoso.example/cb?x=1"
-    );
+    for redirect in [
+        "https://contoso.example/cb?x=1",
+        "http://localhost:8080/api/auth/callback",
+        "http://127.0.0.1:3000/cb",
+    ] {
+        let res = f
+            .put_settings(Some(&session), json!({ "redirectUri": redirect }))
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "redirectUri: {redirect}");
+        assert_eq!(res.json()["redirectUri"], redirect);
+        assert_eq!(f.stored_settings().redirect_uri, redirect);
+    }
 }
 
 /// `/api/setup` is a first-run route: once a `clientId` exists it is closed, and no credential opens

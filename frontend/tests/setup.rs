@@ -480,3 +480,57 @@ async fn setup_view_form_defaults_and_empty_client_id_rejection() {
         "empty client id rejection missing: {text}"
     );
 }
+
+fn select_by_id(root: &web_sys::Element, id: &str) -> web_sys::HtmlSelectElement {
+    root.query_selector(&format!("#{id}"))
+        .unwrap()
+        .unwrap_or_else(|| panic!("select #{id} missing"))
+        .dyn_into()
+        .unwrap()
+}
+
+#[wasm_bindgen_test]
+async fn setup_view_selects_display_their_state_defaults() {
+    let root = root_with_id("setup-view-selects-root");
+    let _handle = yew::Renderer::<SetupHarness>::with_root_and_props(
+        root.clone().into(),
+        SetupHarnessProps {
+            config: setup_required_config(),
+        },
+    )
+    .render();
+
+    let mut form_ready = false;
+    for _ in 0..50 {
+        ticks(5).await;
+        if root.query_selector("#redirectUri").unwrap().is_some() {
+            form_ready = true;
+            break;
+        }
+    }
+    assert!(form_ready, "setup form never rendered");
+    ticks(10).await;
+
+    // Default state: tenant = organizations (first option), stream mode =
+    // redirect (first option). Yew's `value=` attribute on <select> does
+    // not establish option selectedness; without `selected=` on the
+    // options the browser auto-selects the LAST option, so the wizard
+    // would display custom/proxy while the state (and the eventual
+    // payload) say organizations/redirect (Task 12 fix round 1, defect 2).
+    // Assert DOM selectedness immediately after mount, no interaction.
+    let tenant = select_by_id(&root, "tenant");
+    assert_eq!(
+        tenant.value(),
+        "organizations",
+        "tenant select must display its state value after mount"
+    );
+    assert_eq!(tenant.selected_index(), 0, "organizations must be selected");
+
+    let stream = select_by_id(&root, "streamMode");
+    assert_eq!(
+        stream.value(),
+        "redirect",
+        "streamMode select must display its state value after mount"
+    );
+    assert_eq!(stream.selected_index(), 0, "redirect must be selected");
+}

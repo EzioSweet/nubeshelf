@@ -1152,17 +1152,21 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
         Some(current) => {
             let changed = credential_changes(&current.form, &current.view);
 
-            let tenant_options: Vec<Html> = TENANT_OPTIONS
-                .iter()
-                .map(|(_choice, value, label)| {
-                    html! { <option value={*value}>{ *label }</option> }
-                })
-                .collect();
             let tenant_value = match current.tenant.choice {
                 TenantChoice::Organizations => "organizations",
                 TenantChoice::Consumers => "consumers",
                 TenantChoice::Custom => "custom",
             };
+            // `selected=` per option: the select-level `value=` does not
+            // establish selectedness in Yew/DOM, so without it the browser
+            // falls back to the last option (Task 12 fix round 1, defect 2).
+            let tenant_options: Vec<Html> = TENANT_OPTIONS
+                .iter()
+                .map(|(_choice, value, label)| {
+                    let selected = *value == tenant_value;
+                    html! { <option value={*value} selected={selected}>{ *label }</option> }
+                })
+                .collect();
             let custom_tenant = if current.tenant.choice == TenantChoice::Custom {
                 html! {
                     <input
@@ -1181,7 +1185,10 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
 
             let stream_options: Vec<Html> = STREAM_MODE_OPTIONS
                 .iter()
-                .map(|(value, label)| html! { <option value={*value}>{ *label }</option> })
+                .map(|(value, label)| {
+                    let selected = *value == current.form.stream_mode.as_str();
+                    html! { <option value={*value} selected={selected}>{ *label }</option> }
+                })
                 .collect();
 
             let confirm_block = if changed.is_empty() {

@@ -154,7 +154,14 @@ pub const PREVIEW_PARAM: &str = "preview";
 ///
 /// Reads the *first* `preview` value (a hand-typed URL may repeat the key); an
 /// empty value counts as closed, mirroring the old overlay's close-by-emptying.
+///
+/// Accepts the query with or without its leading `?`: the one production
+/// caller feeds this `gloo_history::Location::query_str()`, which keeps the
+/// `?` (gloo's `query()` parser strips it, `query_str()` does not), so the
+/// marker must be dropped here or the first key parses as `?preview` and
+/// never matches.
 pub fn preview_path_from_query(query: &str) -> Option<String> {
+    let query = query.strip_prefix('?').unwrap_or(query);
     // form_urlencoded decodes `+` back to a space and `%XX` back to bytes —
     // the exact inverse of `preview_query_string`, like the old pair
     // (`URLSearchParams` out, router query record in).
@@ -391,5 +398,35 @@ mod tests {
         assert_eq!(preview_path_from_query("preview="), None);
         assert_eq!(preview_path_from_query(""), None);
         assert_eq!(preview_path_from_query("other=1"), None);
+    }
+
+    #[test]
+    fn preview_path_from_query_accepts_gloo_location_wire_format() {
+        // Regression (Task 12 fix round 1, defect 1): the browser view feeds
+        // this fn `gloo_history::Location::query_str()`, which returns the
+        // query WITH its leading `?` (gloo-history's `query()` strips the
+        // `?` before parsing; `query_str()` does not). Parsed verbatim, the
+        // first key is `?preview` and never matches. The fn must therefore
+        // accept the `?`-prefixed wire format as well as the bare one the
+        // cases above use.
+        let nasty = "/相册/100% #1.mp4";
+        let with_marker = format!("?{}", preview_query_string(nasty));
+        assert_eq!(
+            preview_path_from_query(&with_marker),
+            Some(nasty.to_string())
+        );
+        assert_eq!(
+            preview_path_from_query("?preview=%2F%E7%9B%B8%E5%86%8C%2Fa.jpg"),
+            Some("/相册/a.jpg".to_string())
+        );
+        // First value still wins behind the marker.
+        assert_eq!(
+            preview_path_from_query("?preview=/a.jpg&preview=/b.jpg"),
+            Some("/a.jpg".to_string())
+        );
+        // Empty preview behind the marker still counts as closed.
+        assert_eq!(preview_path_from_query("?preview="), None);
+        assert_eq!(preview_path_from_query("?"), None);
+        assert_eq!(preview_path_from_query("?other=1"), None);
     }
 }

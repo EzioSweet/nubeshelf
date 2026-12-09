@@ -694,9 +694,15 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
     let stale = state.loading && !state.items.is_empty();
     let style = browser_view_style();
     let root_class = style.get_class_name().to_string();
+    // `selected=` per option, driven by the same `sort_by` the select's
+    // `value=` reflects: without it the browser falls back to the last
+    // option (Task 12 fix round 1, defect 2).
     let sort_options: Vec<Html> = SORT_OPTIONS
         .iter()
-        .map(|(_, value, label)| html! { <option value={*value}>{ *label }</option> })
+        .map(|(by, value, label)| {
+            let selected = *by == sort_by;
+            html! { <option value={*value} selected={selected}>{ *label }</option> }
+        })
         .collect();
 
     html! {

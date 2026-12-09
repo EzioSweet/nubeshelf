@@ -642,6 +642,59 @@ async fn admin_settings_branch_loads_form_and_gates_credential_save() {
     );
 }
 
+fn select_by_id(root: &web_sys::Element, id: &str) -> web_sys::HtmlSelectElement {
+    root.query_selector(&format!("#{id}"))
+        .unwrap()
+        .unwrap_or_else(|| panic!("select #{id} missing"))
+        .dyn_into()
+        .unwrap()
+}
+
+#[wasm_bindgen_test]
+async fn admin_settings_selects_display_saved_values() {
+    install_fetch_stub("settings");
+    let root = root_with_id("admin-settings-selects-root");
+    let _handle = render_admin(
+        &root,
+        AdminHarnessProps {
+            config: config(false, false),
+            admin_authenticated: true,
+            recover: false,
+        },
+    )
+    .render();
+
+    assert!(
+        wait_for(&root, "#clientId").await,
+        "settings form never loaded: {}",
+        root.text_content().unwrap_or_default()
+    );
+    ticks(10).await;
+
+    // The fixture's saved values are the FIRST options (tenant
+    // organizations, streamMode redirect). Without `selected=` on the
+    // options, Yew's `value=` attribute does not establish selectedness
+    // and the browser auto-selects the LAST option, so the settings page
+    // would display custom/proxy for an instance saved as
+    // organizations/redirect (Task 12 fix round 1, defect 2). Assert the
+    // DOM selectedness right after mount, with no interaction.
+    let tenant = select_by_id(&root, "tenant");
+    assert_eq!(
+        tenant.value(),
+        "organizations",
+        "tenant select must display the saved value after mount"
+    );
+    assert_eq!(tenant.selected_index(), 0, "organizations must be selected");
+
+    let stream = select_by_id(&root, "streamMode");
+    assert_eq!(
+        stream.value(),
+        "redirect",
+        "streamMode select must display the saved value after mount"
+    );
+    assert_eq!(stream.selected_index(), 0, "redirect must be selected");
+}
+
 #[wasm_bindgen_test]
 async fn admin_settings_reset_flow_reuses_enrollment_and_returns_to_start() {
     install_fetch_stub("settings");

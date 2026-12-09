@@ -7,4 +7,5 @@ pub mod file_list;
 pub mod lock_modal;
 pub mod recent_panel;
 pub mod state_panel;
+pub mod theme_toggle;
 pub mod viewer;

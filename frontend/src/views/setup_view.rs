@@ -690,19 +690,26 @@ pub fn setup_view(props: &SetupViewProps) -> Html {
     };
 
     let current_form = (*form).clone();
+    // `selected=` on each option, not just `value=` on the select: Yew's
+    // select-level value attribute does not establish option selectedness,
+    // and the browser falls back to the last option (Task 12 fix round 1,
+    // defect 2). The selected option follows the same state the select's
+    // value reflects.
     let tenant_options: Vec<Html> = TENANT_OPTIONS
         .iter()
         .map(|(choice, label)| {
+            let selected = *choice == current_form.tenant.choice;
             html! {
-                <option value={tenant_choice_value(*choice)}>{ *label }</option>
+                <option value={tenant_choice_value(*choice)} selected={selected}>{ *label }</option>
             }
         })
         .collect();
     let stream_options: Vec<Html> = STREAM_MODE_OPTIONS
         .iter()
         .map(|(mode, label)| {
+            let selected = *mode == current_form.stream_mode;
             html! {
-                <option value={stream_mode_value(*mode)}>{ *label }</option>
+                <option value={stream_mode_value(*mode)} selected={selected}>{ *label }</option>
             }
         })
         .collect();

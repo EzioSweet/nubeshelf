@@ -21,6 +21,7 @@ use crate::api::post_logout;
 use crate::components::favorites_panel::FavoritesPanel;
 use crate::components::recent_panel::RecentPanel;
 use crate::components::state_panel::StateRow;
+use crate::components::theme_toggle::ThemeToggle;
 use crate::route::{landing_redirect, resolve_landing, Landing, Route};
 use crate::state::favorites::{use_favorites_store, FavoritesStore};
 use crate::state::panel::{
@@ -240,6 +241,11 @@ fn shell() -> Html {
                         {"退出登录"}
                     </button>
                 }
+                // The theme switch, after 管理 / 退出登录 exactly as the old
+                // App.tsx header had it — and unconditional: it is offered
+                // to every visitor on every landing (setup, admin, browser),
+                // since the choice is per-browser, not per-session.
+                <ThemeToggle />
             </header>
             { body }
 

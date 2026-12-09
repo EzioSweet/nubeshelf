@@ -15,8 +15,13 @@ use one_go_frontend::components::breadcrumb::Breadcrumb;
 use one_go_frontend::components::file_list::FileList;
 use one_go_frontend::components::lock_modal::LockModal;
 use one_go_frontend::lib::view_mode::ViewMode;
+use one_go_frontend::route::preview_path_from_query;
+use one_go_frontend::state::favorites::use_favorites_store;
+use one_go_frontend::state::panel::use_panel_store;
+use one_go_frontend::state::site::use_site_store;
+use one_go_frontend::state::{FavoritesStore, PanelStore, SiteStore};
 use one_go_frontend::types::{Item, ItemKind};
-use one_go_frontend::views::browser_view::{ViewModeToggle, ViewModeToggleProps};
+use one_go_frontend::views::browser_view::{BrowserView, ViewModeToggle, ViewModeToggleProps};
 
 /// Yields one microtask turn, letting Yew's scheduled render run.
 async fn tick() {
@@ -340,4 +345,105 @@ async fn breadcrumb_links_and_current_crumb() {
         second_href.contains("%E7%9B%B8%E5%86%8C"),
         "encoded album href expected, got: {second_href}"
     );
+}
+
+/// Mirrors `BrowserView`'s preview read exactly: the router location's
+/// `query_str()` fed to `preview_path_from_query`. Rendering the answer as
+/// text lets the test pin the gloo wire format (`?preview=…`, leading `?`
+/// included) at integration level, where the host tests cannot see it
+/// (Task 12 fix round 1, defect 1).
+#[function_component(LocationPreviewHarness)]
+fn location_preview_harness() -> Html {
+    let location = use_location();
+    let preview = location
+        .as_ref()
+        .and_then(|location| preview_path_from_query(location.query_str()));
+    let shown = preview.unwrap_or_else(|| "none".to_string());
+    html! { <div>{ shown }</div> }
+}
+
+#[function_component(LocationPreviewRoot)]
+fn location_preview_root() -> Html {
+    html! {
+        <BrowserRouter>
+            <LocationPreviewHarness />
+        </BrowserRouter>
+    }
+}
+
+#[wasm_bindgen_test]
+async fn location_query_with_leading_question_mark_yields_preview() {
+    let window = web_sys::window().unwrap();
+    let history = window.history().unwrap();
+    history
+        .push_state_with_url(
+            &wasm_bindgen::JsValue::NULL,
+            "",
+            Some("/?preview=%2F%E7%9B%B8%E5%86%8C%2Fa.pdf"),
+        )
+        .unwrap();
+
+    let root = root_with_id("browser-location-preview-root");
+    let _handle = yew::Renderer::<LocationPreviewRoot>::with_root(root.clone().into()).render();
+    ticks(20).await;
+    let text = root.text_content().unwrap_or_default();
+
+    // Restore the test page URL for the suites that mount routers after us.
+    history
+        .push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some("/"))
+        .unwrap();
+
+    assert!(
+        text.contains("/相册/a.pdf"),
+        "location-shaped query (?preview=…) must resolve to the preview path, got: {text:?}"
+    );
+}
+
+/// The full `BrowserView` under the same three contexts `App` provides. Its
+/// mount-time listing fetch fails against the test server, but the toolbar
+/// (and the sort select) render regardless.
+#[function_component(BrowserViewHarness)]
+fn browser_view_harness() -> Html {
+    let site: SiteStore = use_site_store();
+    let favorites: FavoritesStore = use_favorites_store();
+    let panels: PanelStore = use_panel_store();
+    html! {
+        <ContextProvider<PanelStore> context={panels}>
+            <ContextProvider<FavoritesStore> context={favorites}>
+                <ContextProvider<SiteStore> context={site}>
+                    <BrowserRouter>
+                        <BrowserView path={String::new()} />
+                    </BrowserRouter>
+                </ContextProvider<SiteStore>>
+            </ContextProvider<FavoritesStore>>
+        </ContextProvider<PanelStore>>
+    }
+}
+
+#[wasm_bindgen_test]
+async fn browser_sort_select_displays_state_default() {
+    let root = root_with_id("browser-sort-select-root");
+    let _handle = yew::Renderer::<BrowserViewHarness>::with_root(root.clone().into()).render();
+
+    let mut select: Option<web_sys::HtmlSelectElement> = None;
+    for _ in 0..100 {
+        if let Some(el) = root.query_selector("#sortBy").unwrap() {
+            select = Some(el.dyn_into().unwrap());
+            break;
+        }
+        ticks(5).await;
+    }
+    let select = select.expect("sort select never rendered");
+    ticks(10).await;
+
+    // Default state is SortBy::Name (first option). Yew's `value=` on the
+    // <select> does not establish option selectedness, so without
+    // `selected=` the browser falls back to the LAST option (Task 12 fix
+    // round 1, defect 2) — assert the DOM selectedness, not the attribute.
+    assert_eq!(
+        select.value(),
+        "name",
+        "sort select must display the state value immediately after mount"
+    );
+    assert_eq!(select.selected_index(), 0, "first sort option must be selected");
 }

@@ -7,9 +7,9 @@
 use actix_web::http::StatusCode;
 use actix_web::web::Data;
 use actix_web::{test, App};
-use one_go::store::Settings;
-use one_go::util::graph_escape;
-use one_go::{build_app_state_with, AppState};
+use nubeshelf::store::{hash_folder_password, Settings};
+use nubeshelf::util::graph_escape;
+use nubeshelf::{build_app_state_with, AppState};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path as request_path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -30,7 +30,7 @@ impl Fixture {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = build_app_state_with(
             dir.path(),
-            one_go::graph::OAuthEndpoints { base: server.uri() },
+            nubeshelf::graph::OAuthEndpoints { base: server.uri() },
             format!("{}/v1.0", server.uri()),
             100,
         )
@@ -75,13 +75,15 @@ impl Fixture {
             .await;
     }
 
-    async fn mount_locked(&self, dir: &str) {
-        Mock::given(method("GET"))
-            .and(request_path(probe_path(dir)))
-            .and(query_param("$select", "id"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})))
-            .mount(&self.server)
-            .await;
+    /// Seeds folder protection in the in-memory settings: `folders` guarded by one password
+    /// at version 1 (the version minted cookies below carry).
+    async fn protect(&self, folders: &[&str]) {
+        let mut settings = self.state.settings.read().await.clone();
+        settings.protected_folders = folders.iter().map(|folder| folder.to_string()).collect();
+        settings.folder_password_hash = hash_folder_password("pw");
+        settings.folder_password_version = 1;
+        *self.state.settings.write().await = settings.clone();
+        self.state.tokens.update_settings(&settings);
     }
 
     async fn mount_drive(&self) {
@@ -109,11 +111,26 @@ impl Fixture {
             ]}),
         )
         .await;
-        self.mount_locked("/locked").await;
+        self.protect(&["/locked"]).await;
     }
 
     async fn get(&self, uri: &str) -> Res {
         send(&self.state, test::TestRequest::get().uri(uri)).await
+    }
+
+    async fn get_with_unlock(&self, uri: &str) -> Res {
+        let token = nubeshelf::web::cookies::sign_unlock(
+            &self.state.secret,
+            nubeshelf::web::api::unix_now() + 60,
+            1,
+        );
+        send(
+            &self.state,
+            test::TestRequest::get()
+                .uri(uri)
+                .cookie(actix_web::cookie::Cookie::new("unlocked", token)),
+        )
+        .await
     }
 
     async fn post(&self, uri: &str) -> Res {
@@ -167,21 +184,13 @@ impl Res {
 async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
     let state = state.clone();
     let app = test::init_service(
-        App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+        App::new().configure(move |cfg| nubeshelf::configure_app(cfg, state.clone())),
     )
     .await;
     let resp = test::call_service(&app, req.to_request()).await;
     let status = resp.status();
     let body = test::read_body(resp).await.to_vec();
     Res { status, body }
-}
-
-fn probe_path(dir: &str) -> String {
-    if dir == "/" {
-        "/v1.0/me/drive/root:/.password".to_string()
-    } else {
-        format!("/v1.0/me/drive/root:{}/.password", graph_escape(dir))
-    }
 }
 
 fn children_path(dir: &str) -> String {
@@ -235,4 +244,31 @@ async fn search_rejects_blank_and_overlong_queries() {
     let long = format!("/api/search?q={}", "a".repeat(201));
     let over = f.get(&long).await;
     assert_eq!(over.status, StatusCode::BAD_REQUEST);
+}
+
+/// The global unlock cookie opens protected contents to search as well: the same visitor who
+/// may list `/locked` may find its files by name.
+#[actix_web::test]
+async fn search_reveals_locked_contents_to_an_unlocked_visitor() {
+    let f = Fixture::new().await;
+    f.authorized_public_root().await;
+    f.mount_drive().await;
+
+    // Build the index first (the public searches above prove the hiding; here the unlocked
+    // visitor must see the secret file once the index is ready).
+    let _ = f.ready_search("cat").await;
+
+    let res = f.get_with_unlock("/api/search?q=cat").await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json()["ready"], json!(true));
+    // Entries come back in path order, so the secret file slots between `/cat.jpg` and
+    // `/photos/cat-photo.png`.
+    assert_eq!(
+        res.names(),
+        [
+            "cat.jpg".to_string(),
+            "cat-secret.txt".to_string(),
+            "cat-photo.png".to_string(),
+        ]
+    );
 }

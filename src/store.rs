@@ -5,11 +5,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use base64::Engine;
+use hmac::{Hmac, Mac};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::Sha256;
 use sled::Db;
 
 use crate::admin::RecoveryTicket;
-use crate::util::normalize_root_path;
+use crate::util::{normalize_path, normalize_root_path};
 
 const SESSION_SECRET_KEY: &str = "meta:session_secret";
 /// Length of the HMAC session key; anything else stored under `meta:session_secret` is corrupt.
@@ -19,6 +21,15 @@ const SESSION_SECRET_LEN: usize = 32;
 pub(crate) const PUBLIC_ACCESS_KEY: &str = "meta:public_access";
 /// The configured root folder, stored as a normalized drive path; `"/"` is the whole drive.
 pub(crate) const ROOT_PATH_KEY: &str = "meta:root_path";
+/// The admin-configured protected folders (virtual paths under the configured root), as a JSON
+/// array. Guards those subtrees behind the unified folder password.
+pub(crate) const PROTECTED_FOLDERS_KEY: &str = "meta:protected_folders";
+/// The PBKDF2 hash of the unified folder password, in the `pbkdf2:sha256$iters$salt$dk` format
+/// [`hash_folder_password`] writes. Empty means no folder password is set.
+pub(crate) const FOLDER_PASSWORD_HASH_KEY: &str = "meta:folder_password_hash";
+/// Monotonic version of the folder password; bumping it invalidates every unlock cookie minted
+/// before the bump, the same way `ADMIN_SESSION_VERSION_KEY` revokes admin sessions.
+pub(crate) const FOLDER_PASSWORD_VERSION_KEY: &str = "meta:folder_password_version";
 /// Monotonic admin session version; bumping it invalidates every cookie minted before the bump.
 pub(crate) const ADMIN_SESSION_VERSION_KEY: &str = "meta:admin_session_version";
 /// Base32 TOTP secret of the single admin; absent until enrollment completes.
@@ -27,7 +38,7 @@ pub(crate) const ADMIN_TOTP_SECRET_KEY: &str = "meta:admin_totp_secret";
 pub(crate) const ADMIN_LAST_TOTP_STEP_KEY: &str = "meta:admin_last_totp_step";
 /// The legacy site password, removed by the enrollment commit.
 pub(crate) const SITE_PASSWORD_KEY: &str = "meta:site_password";
-/// The one-time recovery ticket `one-go admin recovery` leaves behind (spec §5.1). One key, one
+/// The one-time recovery ticket `nubeshelf admin recovery` leaves behind (spec §5.1). One key, one
 /// ticket: the CLI is the only writer, and a second run replaces the first because the newest ticket
 /// is the one the operator is still holding.
 pub(crate) const ADMIN_RECOVERY_TICKET_KEY: &str = "meta:admin_recovery_ticket";
@@ -89,6 +100,148 @@ fn default_root_path() -> String {
     "/".to_string()
 }
 
+/// Reads the protected-folder list out of the store, leniently: a value that is not a JSON array of
+/// strings, and any entry `normalize_path` rejects, simply never locks anything. The same policy as
+/// `root_path`'s fallback — a corrupt list must not take the service down, and "not locked" is the
+/// only failure mode a dropped entry can produce.
+fn load_protected_folders(store: &Store) -> Vec<String> {
+    let Some(raw) = store.get_str(PROTECTED_FOLDERS_KEY).ok().flatten() else {
+        return Vec::new();
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return Vec::new();
+    };
+    let mut folders: Vec<String> = entries
+        .into_iter()
+        // A blank entry is dropped, not normalized: `normalize_path("")` is `"/"`, and silently
+        // turning a corrupt entry into "protect everything" is the wrong failure direction. An
+        // explicit `"/"` in the list still locks the whole drive, as the spec intends.
+        .filter(|entry| !entry.trim().is_empty())
+        .filter_map(|entry| normalize_path(&entry).ok())
+        .collect();
+    folders.sort();
+    folders.dedup();
+    folders
+}
+
+/// PBKDF2-HMAC-SHA256 iteration count for the folder password. 200k rounds costs a few tens of
+/// milliseconds on a modern core — invisible at unlock time, expensive for offline guessing
+/// against a leaked database.
+const FOLDER_PASSWORD_ITERATIONS: u32 = 200_000;
+/// Highest iteration count a stored hash may name and still be verified. Anything above is
+/// corrupt data, not a stronger hash (see `parse_folder_password_hash`).
+const FOLDER_PASSWORD_MAX_ITERATIONS: u32 = 1_000_000;
+/// Longest folder password, in bytes, that can be set or verified. The unlock endpoint is
+/// anonymous-reachable, so accepted password length is a work bound: past this, verification
+/// is an immediate "no match" and setting one is a 400.
+pub const MAX_FOLDER_PASSWORD_LEN: usize = 1024;
+/// Salt length for [`hash_folder_password`]; a fresh random salt per hash, so two instances (or two
+/// changes) with the same password never store the same hash.
+const FOLDER_PASSWORD_SALT_LEN: usize = 16;
+/// Derived-key length, and with it the payload of the stored format: one 32-byte block is all
+/// PBKDF2 needs to produce.
+const FOLDER_PASSWORD_DK_LEN: usize = 32;
+
+/// Hashes a folder password for storage, in the self-describing
+/// `pbkdf2:sha256$<iterations>$<salt_b64>$<dk_b64>` format [`verify_folder_password`] reads back,
+/// so the iteration count can rise later without a flag day.
+pub fn hash_folder_password(password: &str) -> String {
+    let salt = rand::random::<[u8; FOLDER_PASSWORD_SALT_LEN]>();
+    let dk = pbkdf2_hmac_sha256(password.as_bytes(), &salt, FOLDER_PASSWORD_ITERATIONS);
+    format!(
+        "pbkdf2:sha256${}${}${}",
+        FOLDER_PASSWORD_ITERATIONS,
+        base64::engine::general_purpose::STANDARD.encode(salt),
+        base64::engine::general_purpose::STANDARD.encode(dk),
+    )
+}
+
+/// Whether `password` matches a stored [`hash_folder_password`] value.
+///
+/// Anything that does not parse — wrong scheme, bad numbers, bad base64, a derived key of the wrong
+/// length — is simply "no match": a corrupt hash must fail closed (nobody gets in) rather than
+/// erroring the unlock endpoint open.
+pub fn verify_folder_password(password: &str, stored: &str) -> bool {
+    // Over the length cap nothing can match (the setter refuses such passwords), so fail
+    // before doing any PBKDF2 work — the cap is the work bound.
+    if password.len() > MAX_FOLDER_PASSWORD_LEN {
+        return false;
+    }
+    let Some((iterations, salt, expected)) = parse_folder_password_hash(stored) else {
+        return false;
+    };
+    let actual = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iterations);
+    // Constant-time compare, so the duration does not reveal how many leading bytes matched.
+    let mut diff = 0u8;
+    for (a, b) in actual.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0 && actual.len() == expected.len()
+}
+
+fn parse_folder_password_hash(stored: &str) -> Option<(u32, Vec<u8>, Vec<u8>)> {
+    let mut parts = stored.split('$');
+    if parts.next()? != "pbkdf2:sha256" {
+        return None;
+    }
+    let iterations: u32 = parts.next()?.parse().ok()?;
+    // Bounded above as well as below: a corrupt stored value naming billions of rounds would
+    // turn every unlock attempt into a hang. The cap leaves 5x headroom over the 200k this
+    // build writes, so raising the generated count later needs no format change.
+    if iterations == 0 || iterations > FOLDER_PASSWORD_MAX_ITERATIONS {
+        return None;
+    }
+    let salt = base64::engine::general_purpose::STANDARD
+        .decode(parts.next()?)
+        .ok()?;
+    let expected = base64::engine::general_purpose::STANDARD
+        .decode(parts.next()?)
+        .ok()?;
+    // The salt is exactly what `hash_folder_password` writes; anything else is not a hash this
+    // build produced and is rejected rather than honored at an attacker-chosen length.
+    if parts.next().is_some()
+        || expected.len() != FOLDER_PASSWORD_DK_LEN
+        || salt.len() != FOLDER_PASSWORD_SALT_LEN
+    {
+        return None;
+    }
+    Some((iterations, salt, expected))
+}
+
+/// PBKDF2 with HMAC-SHA256 as the PRF, one 32-byte block (the derived-key length is one block, so
+/// block counter 1 is the whole computation). Hand-rolled on the `hmac` + `sha2` crates already in
+/// the tree rather than a new dependency; the `U_1 = PRF(P, S || INT(1))` construction is the
+/// standard one.
+fn pbkdf2_hmac_sha256(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> [u8; FOLDER_PASSWORD_DK_LEN] {
+    // The HMAC key schedule is built once and cloned per round. Rebuilding it per iteration
+    // would re-hash the *password* on every round (HMAC hashes keys longer than its block
+    // size), making verification cost O(iterations × password length) — an anonymous
+    // CPU-exhaustion lever through the unlock endpoint. Cloning the initialized HMAC is
+    // output-identical with O(1) setup per round.
+    let template = Hmac::<Sha256>::new_from_slice(password).expect("hmac accepts any key length");
+    fn prf(template: &Hmac<Sha256>, message: &[u8]) -> [u8; 32] {
+        let mut mac = template.clone();
+        mac.update(message);
+        mac.finalize().into_bytes().into()
+    }
+    let mut block = Vec::with_capacity(salt.len() + 4);
+    block.extend_from_slice(salt);
+    block.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = prf(&template, &block);
+    let mut t = u;
+    for _ in 1..iterations {
+        u = prf(&template, &u);
+        for (acc, value) in t.iter_mut().zip(u.iter()) {
+            *acc ^= value;
+        }
+    }
+    t
+}
+
 /// serde is implemented for **persistence only**: Task 3 stores a whole pending `Settings` inside the
 /// enrollment record, so it can be committed in one sled batch alongside the TOTP secret. It must
 /// never be serialised into a response — the struct carries the site password and the Azure client
@@ -106,6 +259,18 @@ pub struct Settings {
     /// The folder the browser sees as its root, as a normalized drive path; "/" is the whole drive.
     #[serde(default = "default_root_path")]
     pub root_path: String,
+    /// Folders (virtual paths under `root_path`) guarded by the unified folder password. Empty
+    /// means nothing is locked.
+    #[serde(default)]
+    pub protected_folders: Vec<String>,
+    /// The PBKDF2 hash of the unified folder password ([`hash_folder_password`]); empty means no
+    /// password is set, in which case `protected_folders` locks nothing.
+    #[serde(default)]
+    pub folder_password_hash: String,
+    /// Monotonic counter bumped on every folder-password change, so unlock cookies minted against
+    /// an older password stop working at once.
+    #[serde(default)]
+    pub folder_password_version: u64,
     pub tenant: String,
     pub client_id: String,
     pub client_secret: String,
@@ -131,6 +296,12 @@ impl fmt::Debug for Settings {
             .field("stream_mode", &self.stream_mode)
             .field("site_logo", &self.site_logo)
             .field("root_path", &self.root_path)
+            .field("protected_folders", &self.protected_folders)
+            .field(
+                "folder_password_hash",
+                &format_args!("<set:{}>", !self.folder_password_hash.is_empty()),
+            )
+            .field("folder_password_version", &self.folder_password_version)
             .field("tenant", &self.tenant)
             .field("client_id", &self.client_id)
             .field(
@@ -151,6 +322,9 @@ impl Default for Settings {
             stream_mode: StreamMode::Redirect,
             site_logo: String::new(),
             root_path: "/".to_string(),
+            protected_folders: Vec::new(),
+            folder_password_hash: String::new(),
+            folder_password_version: 0,
             tenant: "organizations".to_string(),
             client_id: String::new(),
             client_secret: String::new(),
@@ -198,6 +372,14 @@ impl Settings {
                 }
                 None => default.root_path.clone(),
             },
+            protected_folders: load_protected_folders(store),
+            folder_password_hash: store
+                .get_str(FOLDER_PASSWORD_HASH_KEY)?
+                .unwrap_or(default.folder_password_hash),
+            folder_password_version: store
+                .get_str(FOLDER_PASSWORD_VERSION_KEY)?
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default.folder_password_version),
             tenant: store
                 .get_str("meta:azure_tenant")?
                 .unwrap_or(default.tenant),
@@ -213,7 +395,7 @@ impl Settings {
         })
     }
 
-    /// The ten settings keys, as one sled batch.
+    /// The thirteen settings keys, as one sled batch.
     ///
     /// Callers pass the batch they are already filling — Task 3 commits settings together with the
     /// enrollment record — so the whole set lands in a single write. `save` is the plain case.
@@ -227,6 +409,22 @@ impl Settings {
         batch.insert(b"meta:stream_mode", self.stream_mode.as_str().as_bytes());
         batch.insert(b"meta:site_logo", self.site_logo.as_bytes());
         batch.insert(ROOT_PATH_KEY.as_bytes(), self.root_path.as_bytes());
+        // The list is a single JSON value so it lands in the same batch as everything else: a
+        // reader can never observe new folders guarded by the old password hash (or vice versa).
+        batch.insert(
+            PROTECTED_FOLDERS_KEY.as_bytes(),
+            serde_json::to_vec(&self.protected_folders)
+                .expect("a list of strings always serializes")
+                .as_slice(),
+        );
+        batch.insert(
+            FOLDER_PASSWORD_HASH_KEY.as_bytes(),
+            self.folder_password_hash.as_bytes(),
+        );
+        batch.insert(
+            FOLDER_PASSWORD_VERSION_KEY.as_bytes(),
+            self.folder_password_version.to_string().as_bytes(),
+        );
         batch.insert(b"meta:azure_tenant", self.tenant.as_bytes());
         batch.insert(b"meta:azure_client_id", self.client_id.as_bytes());
         batch.insert(b"meta:azure_client_secret", self.client_secret.as_bytes());
@@ -329,7 +527,7 @@ impl Store {
         self.read_counter(ADMIN_LAST_TOTP_STEP_KEY)
     }
 
-    /// The recovery ticket `one-go admin recovery` wrote, if one is still on file.
+    /// The recovery ticket `nubeshelf admin recovery` wrote, if one is still on file.
     ///
     /// The rules match the pending-enrollment record, because the two are the same kind of object: a
     /// single JSON value, never the raw token, and a value that does not decode reads as **absent**
@@ -475,12 +673,21 @@ mod tests {
             site_password: "hunter2".to_string(),
             client_secret: "azure-secret".to_string(),
             client_id: "client-id-visible".to_string(),
+            folder_password_hash: "folder-hash-marker".to_string(),
             ..Settings::default()
         };
         let printed = format!("{settings:?}");
         assert!(
             !printed.contains("hunter2"),
             "the site password leaked: {printed}"
+        );
+        assert!(
+            !printed.contains("folder-hash-marker"),
+            "the folder password hash leaked: {printed}"
+        );
+        assert!(
+            printed.contains("folder_password_hash: <set:true>"),
+            "the folder password set-ness flag missing: {printed}"
         );
         assert!(
             !printed.contains("azure-secret"),
@@ -525,23 +732,23 @@ mod tests {
     /// survive a JSON round trip.
     #[test]
     fn settings_round_trip_through_json() {
-        let settings = Settings {
+        let saved = Settings {
             site_title: "我的云".into(),
             site_password: "pw".into(),
             public_access: false,
             stream_mode: StreamMode::Proxy,
             site_logo: "/logo.png".into(),
             root_path: "/".into(),
+            protected_folders: vec!["/photos".into(), "/私密/文档".into()],
+            folder_password_hash: hash_folder_password("folder-pw"),
+            folder_password_version: 2,
             tenant: "consumers".into(),
             client_id: "cid".into(),
             client_secret: "secret".into(),
             redirect_uri: "https://drive.example/callback".into(),
         };
-        let encoded = serde_json::to_string(&settings).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Settings>(&encoded).unwrap(),
-            settings
-        );
+        let encoded = serde_json::to_string(&saved).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&encoded).unwrap(), saved);
     }
 
     #[test]
@@ -553,6 +760,9 @@ mod tests {
         assert_eq!(st.tenant, "organizations");
         assert!(matches!(st.stream_mode, StreamMode::Redirect));
         assert_eq!(st.site_password, "");
+        assert!(st.protected_folders.is_empty());
+        assert_eq!(st.folder_password_hash, "");
+        assert_eq!(st.folder_password_version, 0);
         assert_eq!(st.site_logo, "");
         assert_eq!(st.client_id, "");
         assert_eq!(st.client_secret, "");
@@ -570,6 +780,9 @@ mod tests {
             stream_mode: StreamMode::Proxy,
             site_logo: "/logo.png".into(),
             root_path: "/".into(),
+            protected_folders: vec!["/photos".into(), "/私密/文档".into()],
+            folder_password_hash: hash_folder_password("folder-pw"),
+            folder_password_version: 2,
             tenant: "consumers".into(),
             client_id: "cid".into(),
             client_secret: "secret".into(),
@@ -618,6 +831,139 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.root_path, "/");
+        // The folder-password fields did not exist in that JSON either: they take their defaults,
+        // so an in-flight enrollment record from before the upgrade stays locked-by-nothing.
+        assert!(legacy.protected_folders.is_empty());
+        assert_eq!(legacy.folder_password_hash, "");
+        assert_eq!(legacy.folder_password_version, 0);
+    }
+
+    /// The hand-rolled PBKDF2 must be the real PBKDF2: a self-consistent-but-wrong construction
+    /// would still round-trip hash->verify, so pin it to the published known-answer vector
+    /// (password "password", salt "salt", 1 iteration).
+    #[test]
+    fn pbkdf2_hmac_sha256_matches_the_known_answer_vector() {
+        let dk = pbkdf2_hmac_sha256(b"password", b"salt", 1);
+        let hex: String = dk.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+    }
+
+    #[test]
+    fn folder_password_hash_verifies_only_the_exact_password() {
+        let stored = hash_folder_password("folder-pw");
+        assert!(stored.starts_with("pbkdf2:sha256$200000$"), "{stored}");
+        assert!(verify_folder_password("folder-pw", &stored));
+        // Trailing whitespace is part of the password: near-misses must not verify.
+        assert!(!verify_folder_password("folder-pw ", &stored));
+        assert!(!verify_folder_password(" folder-pw", &stored));
+        assert!(!verify_folder_password("", &stored));
+        assert!(!verify_folder_password("wrong", &stored));
+        // A fresh random salt per hash: the same password never stores the same value twice.
+        assert_ne!(stored, hash_folder_password("folder-pw"));
+    }
+
+    #[test]
+    fn folder_password_verify_rejects_corrupt_hashes() {
+        let stored = hash_folder_password("folder-pw");
+        for corrupt in [
+            "",
+            "garbage",
+            "pbkdf2:sha1$200000$AAAA$AAAA",
+            "pbkdf2:sha256$0$AAAA$AAAA",
+            "pbkdf2:sha256$NaN$AAAA$AAAA",
+            "pbkdf2:sha256$200000$not-base64!$AAAA",
+            "pbkdf2:sha256$200000$AAAA$AAAA",
+            "pbkdf2:sha256$200000$AAAA$AAAA$extra",
+        ] {
+            assert!(
+                !verify_folder_password("folder-pw", corrupt),
+                "corrupt hash {corrupt:?} verified"
+            );
+        }
+        // A well-formed hash with one character flipped is a wrong password, not a match.
+        let mut tampered = stored.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(!verify_folder_password("folder-pw", &tampered));
+    }
+
+    /// The 1-iteration vector cannot catch a broken accumulation loop (there is no second round
+    /// to XOR), so pin a published multi-iteration vector too (c=2, same inputs).
+    #[test]
+    fn pbkdf2_hmac_sha256_matches_a_multi_iteration_vector() {
+        let dk = pbkdf2_hmac_sha256(b"password", b"salt", 2);
+        let hex: String = dk.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
+    }
+
+    /// A stored hash is data, and corrupt data must not be able to turn verification into
+    /// unbounded work: iteration counts past the cap and non-standard salt lengths do not parse.
+    #[test]
+    fn folder_password_parse_bounds_iterations_and_salt() {
+        let stored = hash_folder_password("folder-pw");
+        let mut parts: Vec<&str> = stored.split('$').collect();
+        assert_eq!(parts.len(), 4);
+
+        parts[1] = "1000001";
+        let huge_iterations = parts.join("$");
+        assert!(parse_folder_password_hash(&huge_iterations).is_none());
+
+        let mut parts: Vec<&str> = stored.split('$').collect();
+        parts[2] = "";
+        let empty_salt = parts.join("$");
+        assert!(parse_folder_password_hash(&empty_salt).is_none());
+        assert!(!verify_folder_password("folder-pw", &empty_salt));
+
+        // And a hash this build writes still parses.
+        assert!(parse_folder_password_hash(&stored).is_some());
+    }
+
+    /// Past [`MAX_FOLDER_PASSWORD_LEN`] a password can never verify, whatever hash it is
+    /// checked against — the length cap is a work bound on the anonymous unlock endpoint, and
+    /// `PUT /api/settings` refuses to set anything longer, so no legitimate password is lost.
+    #[test]
+    fn folder_password_verify_rejects_passwords_over_the_length_cap() {
+        let too_long = "a".repeat(MAX_FOLDER_PASSWORD_LEN + 1);
+        let stored = hash_folder_password(&too_long);
+        assert!(!verify_folder_password(&too_long, &stored));
+        // Exactly at the cap still verifies.
+        let at_cap = "a".repeat(MAX_FOLDER_PASSWORD_LEN);
+        let stored = hash_folder_password(&at_cap);
+        assert!(verify_folder_password(&at_cap, &stored));
+    }
+
+    #[test]
+    fn protected_folders_load_leniently_and_normalize() {
+        let d = tempfile::tempdir().unwrap();
+        let s = store(d.path());
+        // Entries are normalized (case, trailing slash), invalid ones dropped, dupes removed,
+        // and the list comes back sorted.
+        s.set_str(
+            "meta:protected_folders",
+            r#"["/私密/文档/","/Photos","../escape","/photos","","  "]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Settings::load(&s).unwrap().protected_folders,
+            vec!["/photos".to_string(), "/私密/文档".to_string()]
+        );
+        // An explicit "/" entry is deliberate (protect the whole drive) and survives the load.
+        s.set_str("meta:protected_folders", r#"["/"]"#).unwrap();
+        assert_eq!(Settings::load(&s).unwrap().protected_folders, vec!["/"]);
+        // A wholly corrupt value locks nothing rather than failing the load.
+        s.set_str("meta:protected_folders", "not json").unwrap();
+        assert!(Settings::load(&s).unwrap().protected_folders.is_empty());
+        s.set_str("meta:protected_folders", r#"{"a":1}"#).unwrap();
+        assert!(Settings::load(&s).unwrap().protected_folders.is_empty());
+        // A corrupt version counter reads as the default 0, like every other lenient reader here.
+        s.set_str("meta:folder_password_version", "NaN").unwrap();
+        assert_eq!(Settings::load(&s).unwrap().folder_password_version, 0);
     }
 
     #[test]
@@ -794,7 +1140,7 @@ mod tests {
     /// The point of the batch: one `save` lands as a single write, so a reader can never observe a
     /// settings set made of some old keys and some new ones.
     #[test]
-    fn save_writes_all_ten_settings_keys() {
+    fn save_writes_all_thirteen_settings_keys() {
         let d = tempfile::tempdir().unwrap();
         let s = store(d.path());
         Settings::default().save(&s).unwrap();
@@ -812,6 +1158,9 @@ mod tests {
                 "meta:azure_client_secret",
                 "meta:azure_redirect_uri",
                 "meta:azure_tenant",
+                "meta:folder_password_hash",
+                "meta:folder_password_version",
+                "meta:protected_folders",
                 "meta:public_access",
                 "meta:root_path",
                 "meta:site_logo",

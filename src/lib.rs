@@ -20,7 +20,6 @@ use crate::graph::{Graph, OAuthEndpoints, TokenManager, DEFAULT_MAX_ITEMS, GRAPH
 use crate::search_index::SearchIndex;
 use crate::store::{Settings, Store};
 use crate::web::api::ApiError;
-use crate::web::guard::Guard;
 
 /// Everything the HTTP handlers share: local state, the OAuth client and the in-process caches.
 pub struct AppState {
@@ -29,7 +28,7 @@ pub struct AppState {
     /// snapshot, write sled, publish the in-memory copy — so two concurrent callers cannot
     /// interleave.
     ///
-    /// `Settings::save` applies its ten keys as one sled batch, so a reader can no longer see a
+    /// `Settings::save` applies its thirteen keys as one sled batch, so a reader can no longer see a
     /// title from this write next to credentials from the last one. The lock is still needed because
     /// the writer computes `credentials_changed` from a snapshot taken *before* it writes: two writes
     /// that overlap can still decide the refresh-token delete from a stale view — the worst failure
@@ -47,7 +46,6 @@ pub struct AppState {
     pub stream_http: reqwest::Client,
     pub tokens: Arc<TokenManager>,
     pub graph: Arc<Graph>,
-    pub guard: Arc<Guard>,
     pub caches: Arc<Caches>,
     /// The whole-drive search index, rebuilt by a background loop every
     /// ten minutes and answered from memory by `/api/search`.
@@ -154,7 +152,6 @@ pub fn build_app_state_with(
         graph_base,
         max_items,
     ));
-    let guard = Arc::new(Guard::new(Arc::clone(&graph)));
     let caches = Arc::new(Caches::new());
     let search_index = Arc::new(SearchIndex::new());
     // The ten-minute search-index refresh loop. Outside a runtime (plain
@@ -174,7 +171,6 @@ pub fn build_app_state_with(
         stream_http,
         tokens,
         graph,
-        guard,
         caches,
         search_index,
         auth_rate_limiter: web::rate_limit::RateLimiter::new(),

@@ -12,13 +12,13 @@ use wasm_bindgen::JsCast;
 use yew::prelude::*;
 use yew_router::prelude::*;
 
-use one_go_frontend::api::AUTH_START_PATH;
-use one_go_frontend::components::enrollment_form::{EnrollmentForm, EnrollmentFormProps};
-use one_go_frontend::state::site::use_site_store;
-use one_go_frontend::state::SiteStore;
-use one_go_frontend::types::{Config, Enrollment};
-use one_go_frontend::views::authorize_view::AuthorizeView;
-use one_go_frontend::views::setup_view::SetupView;
+use nubeshelf_frontend::api::AUTH_START_PATH;
+use nubeshelf_frontend::components::enrollment_form::{EnrollmentForm, EnrollmentFormProps};
+use nubeshelf_frontend::state::site::use_site_store;
+use nubeshelf_frontend::state::SiteStore;
+use nubeshelf_frontend::types::{Config, Enrollment};
+use nubeshelf_frontend::views::authorize_view::AuthorizeView;
+use nubeshelf_frontend::views::setup_view::SetupView;
 
 /// Yields one microtask turn, letting Yew's scheduled render run.
 async fn tick() {

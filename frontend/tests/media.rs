@@ -11,10 +11,10 @@ use wasm_bindgen::JsCast;
 
 use yew::prelude::*;
 
-use one_go_frontend::components::viewer::audio_bar::AudioBar;
-use one_go_frontend::components::viewer::video_player::VideoPlayer;
-use one_go_frontend::components::viewer::viewer_overlay::ViewerOverlay;
-use one_go_frontend::types::{Item, ItemKind, Progress};
+use nubeshelf_frontend::components::viewer::audio_bar::AudioBar;
+use nubeshelf_frontend::components::viewer::video_player::VideoPlayer;
+use nubeshelf_frontend::components::viewer::viewer_overlay::ViewerOverlay;
+use nubeshelf_frontend::types::{Item, ItemKind, Progress};
 
 /// Yields one macrotask turn, letting Yew's scheduled render run.
 ///

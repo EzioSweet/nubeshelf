@@ -2,9 +2,10 @@ use actix_web::cookie::Cookie;
 use actix_web::http::{header, StatusCode};
 use actix_web::web::Data;
 use actix_web::{test, App};
-use one_go::store::Settings;
-use one_go::util::graph_escape;
-use one_go::{build_app_state_with, AppState};
+use nubeshelf::graph::OAuthEndpoints;
+use nubeshelf::store::{hash_folder_password, Settings};
+use nubeshelf::util::graph_escape;
+use nubeshelf::{build_app_state_with, AppState};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path as request_path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -12,6 +13,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const TENANT: &str = "contoso-tenant";
 const TOKEN_PATH: &str = "/contoso-tenant/oauth2/v2.0/token";
 const LIST_SELECT: &str = "id,name,size,folder,file,image,video,audio,lastModifiedDateTime";
+/// The folder-password version every `protect` fixture seeds, so cookie payloads are predictable.
+const SEEDED_VERSION: u64 = 1;
 
 struct Fixture {
     state: Data<AppState>,
@@ -25,7 +28,7 @@ impl Fixture {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = build_app_state_with(
             dir.path(),
-            one_go::graph::OAuthEndpoints { base: server.uri() },
+            OAuthEndpoints { base: server.uri() },
             format!("{}/v1.0", server.uri()),
             100,
         )
@@ -80,40 +83,47 @@ impl Fixture {
         self.state.tokens.update_settings(&settings);
     }
 
-    async fn mount_locked(&self, dir: &str, password: &str) {
-        self.mount_probe(
-            dir,
-            ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})),
+    /// Seeds folder protection directly in the in-memory settings: the given (already
+    /// normalized) virtual folders guarded by `password`, at `SEEDED_VERSION`. This mirrors the
+    /// state `PUT /api/settings` publishes; the PUT path itself has its own test below.
+    async fn protect(&self, folders: &[&str], password: &str) {
+        let mut settings = self.state.settings.read().await.clone();
+        settings.protected_folders = folders.iter().map(|folder| folder.to_string()).collect();
+        settings.folder_password_hash = hash_folder_password(password);
+        settings.folder_password_version = SEEDED_VERSION;
+        *self.state.settings.write().await = settings.clone();
+        self.state.tokens.update_settings(&settings);
+    }
+
+    /// Seeds a protected list with *no* password set: protection must stay inactive.
+    async fn protect_list_only(&self, folders: &[&str]) {
+        let mut settings = self.state.settings.read().await.clone();
+        settings.protected_folders = folders.iter().map(|folder| folder.to_string()).collect();
+        settings.folder_password_hash = String::new();
+        settings.folder_password_version = 0;
+        *self.state.settings.write().await = settings.clone();
+        self.state.tokens.update_settings(&settings);
+    }
+
+    /// Mints an admin session cookie directly, the way `tests/api_auth.rs` does.
+    fn session(&self) -> String {
+        let ver = self.state.store.session_version().expect("session version");
+        nubeshelf::web::cookies::sign_session(
+            &self.state.secret,
+            nubeshelf::web::api::unix_now() + 60,
+            ver,
         )
-        .await;
-        self.mount_content(dir, ResponseTemplate::new(200).set_body_string(password))
-            .await;
     }
 
-    /// The `.password` download alone, so a test can answer it differently from the probe.
-    async fn mount_content(&self, dir: &str, template: ResponseTemplate) {
-        Mock::given(method("GET"))
-            .and(request_path(content_path(dir)))
-            .respond_with(template)
-            .mount(&self.server)
-            .await;
-    }
-
-    async fn mount_probe(&self, dir: &str, template: ResponseTemplate) {
-        Mock::given(method("GET"))
-            .and(request_path(probe_path(dir)))
-            .and(query_param("$select", "id"))
-            .respond_with(template)
-            .mount(&self.server)
-            .await;
-    }
-
-    async fn mount_unlocked_probe(&self, dir: &str) {
-        self.mount_probe(
-            dir,
-            ResponseTemplate::new(404).set_body_json(json!({"error": {"code": "itemNotFound"}})),
+    async fn put_settings(&self, body: Value) -> Res {
+        send(
+            &self.state,
+            test::TestRequest::put()
+                .uri("/api/settings")
+                .cookie(Cookie::new("session", self.session()))
+                .set_json(body),
         )
-        .await;
+        .await
     }
 
     async fn mount_children(&self, dir: &str, body: Value, times: u64) {
@@ -157,6 +167,14 @@ impl Fixture {
         .await
     }
 
+    async fn list(&self, path: &str) -> Res {
+        send(
+            &self.state,
+            test::TestRequest::get().uri(&format!("/api/list?path={path}")),
+        )
+        .await
+    }
+
     async fn list_with_cookie(&self, path: &str, cookie: &str) -> Res {
         send(
             &self.state,
@@ -165,6 +183,16 @@ impl Fixture {
                 .cookie(Cookie::new("unlocked", cookie.to_string())),
         )
         .await
+    }
+
+    /// The payload of a response's unlock cookie, verified the way the server verifies it.
+    fn unlock_payload(&self, res: &Res) -> nubeshelf::web::cookies::UnlockPayload {
+        nubeshelf::web::cookies::verify_unlock(
+            &self.state.secret,
+            &res.unlock_token(),
+            nubeshelf::web::api::unix_now(),
+        )
+        .expect("valid unlock cookie")
     }
 }
 
@@ -198,7 +226,7 @@ impl Res {
     fn unlock_cookie(&self) -> Option<&Cookie<'static>> {
         self.cookies
             .iter()
-            .find(|cookie| cookie.name() == one_go::web::cookies::UNLOCK_COOKIE)
+            .find(|cookie| cookie.name() == nubeshelf::web::cookies::UNLOCK_COOKIE)
     }
 
     fn unlock_token(&self) -> String {
@@ -213,7 +241,7 @@ impl Res {
 async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
     let state = state.clone();
     let app = test::init_service(
-        App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+        App::new().configure(move |cfg| nubeshelf::configure_app(cfg, state.clone())),
     )
     .await;
     let resp = test::call_service(&app, req.to_request()).await;
@@ -235,24 +263,6 @@ async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
     }
 }
 
-fn probe_path(dir: &str) -> String {
-    if dir == "/" {
-        "/v1.0/me/drive/root:/.password".to_string()
-    } else {
-        format!("/v1.0/me/drive/root:{}/.password", graph_escape(dir))
-    }
-}
-
-/// `fetch_content` addresses the whole file path at once, so the colons wrap `{dir}/.password`.
-fn content_path(dir: &str) -> String {
-    let file = if dir == "/" {
-        "/.password".to_string()
-    } else {
-        format!("{dir}/.password")
-    };
-    format!("/v1.0/me/drive/root:{}:/content", graph_escape(&file))
-}
-
 fn children_path(dir: &str) -> String {
     if dir == "/" {
         "/v1.0/me/drive/root/children".to_string()
@@ -269,7 +279,7 @@ fn file(id: &str, name: &str) -> Value {
 async fn a_wrong_password_is_403_and_sets_no_unlock_cookie() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_locked("/a", "pw").await;
+    f.protect(&["/a"], "pw").await;
 
     let res = f.unlock("/a", "wrong").await;
 
@@ -283,9 +293,14 @@ async fn a_wrong_password_is_403_and_sets_no_unlock_cookie() {
 async fn a_correct_password_unlocks_the_directory_for_the_next_listing() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_locked("/a", "pw").await;
+    f.protect(&["/a"], "pw").await;
     f.mount_children("/a", json!({"value": [file("1", "a.txt")]}), 1)
         .await;
+
+    // Before unlocking, the listing is the locked envelope and Graph is never asked.
+    let locked = f.list("/a").await;
+    assert_eq!(locked.json()["locked"], true);
+    assert_eq!(locked.json()["lockedAt"], "/a");
 
     let unlocked = f.unlock("/a", "pw").await;
 
@@ -298,9 +313,12 @@ async fn a_correct_password_unlocks_the_directory_for_the_next_listing() {
     assert_eq!(
         cookie.max_age(),
         Some(actix_web::cookie::time::Duration::seconds(
-            one_go::web::cookies::COOKIE_TTL_SECS
+            nubeshelf::web::cookies::COOKIE_TTL_SECS
         ))
     );
+    let payload = f.unlock_payload(&unlocked);
+    assert_eq!(payload.ver, SEEDED_VERSION);
+    assert!(payload.exp > nubeshelf::web::api::unix_now() + 6 * 24 * 3600);
 
     let listed = f.list_with_cookie("/a", &unlocked.unlock_token()).await;
     assert_eq!(listed.status, StatusCode::OK);
@@ -309,148 +327,44 @@ async fn a_correct_password_unlocks_the_directory_for_the_next_listing() {
     assert_eq!(listed.names(), ["a.txt".to_string()]);
 }
 
+/// The unlock is global: one correct password opens every protected folder, not just the one
+/// named in the unlock request.
 #[actix_web::test]
-async fn unlocking_a_child_does_not_unlock_its_parent() {
+async fn one_unlock_opens_every_protected_folder() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_locked("/a/b", "pw").await;
-    // `/a` is locked by its own `.password`, which the `/a/b` unlock says nothing about.
-    f.mount_probe(
-        "/a",
-        ResponseTemplate::new(200).set_body_json(json!({"id": "parent-pwd"})),
-    )
-    .await;
-    f.forbid_children("/a").await;
+    f.protect(&["/a", "/b"], "pw").await;
+    f.mount_children("/b", json!({"value": [file("1", "b.txt")]}), 1)
+        .await;
 
-    let unlocked = f.unlock("/a/b", "pw").await;
+    let unlocked = f.unlock("/a", "pw").await;
     assert_eq!(unlocked.status, StatusCode::OK);
-    assert_eq!(unlocked.json(), json!({"path": "/a/b"}));
 
-    let listed = f.list_with_cookie("/a", &unlocked.unlock_token()).await;
+    let listed = f.list_with_cookie("/b", &unlocked.unlock_token()).await;
     assert_eq!(listed.status, StatusCode::OK);
-    assert_eq!(listed.json()["locked"], true);
-    assert_eq!(listed.json()["lockedAt"], "/a");
+    assert_eq!(listed.json()["locked"], false);
+    assert_eq!(listed.names(), ["b.txt".to_string()]);
 }
 
 #[actix_web::test]
-async fn a_password_file_with_trailing_line_endings_still_matches() {
-    for content in ["pw\n", "pw\r\n"] {
-        let f = Fixture::new().await;
-        f.authorized(true).await;
-        f.mount_locked("/a", content).await;
-
-        let res = f.unlock("/a", "pw").await;
-
-        assert_eq!(res.status, StatusCode::OK, "content: {content:?}");
-        assert_eq!(res.json(), json!({"path": "/a"}));
-    }
-}
-
-#[actix_web::test]
-async fn a_non_utf8_password_file_is_an_upstream_error() {
+async fn a_deep_path_unlocks_its_nearest_protected_ancestor() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_probe(
-        "/a",
-        ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})),
-    )
-    .await;
-    f.mount_content(
-        "/a",
-        ResponseTemplate::new(200).set_body_bytes(vec![0xff, 0xfe, b'\n']),
-    )
-    .await;
+    f.protect(&["/a"], "pw").await;
 
-    let res = f.unlock("/a", "pw").await;
+    let res = f.unlock("/a/b/c", "pw").await;
 
-    // A corrupt file is a data fault, not a wrong password: 502, never 403.
-    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
-    assert_eq!(res.error_code(), "upstream");
-    assert_eq!(res.json()["error"]["message"], "口令文件编码无效");
-    assert!(res.unlock_cookie().is_none());
-
-    // U+FFFD is what a lossy decode would have produced; that must never be accepted either.
-    let lossy = f.unlock("/a", "\u{fffd}").await;
-    assert_eq!(lossy.status, StatusCode::BAD_GATEWAY);
-    assert!(lossy.unlock_cookie().is_none());
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json(), json!({"path": "/a"}));
 }
 
 #[actix_web::test]
-async fn an_empty_password_file_is_never_satisfiable() {
-    for content in [Vec::new(), b"\n\n".to_vec(), b"\r\n".to_vec()] {
-        let f = Fixture::new().await;
-        f.authorized(true).await;
-        f.mount_content(
-            "/a",
-            ResponseTemplate::new(200).set_body_bytes(content.clone()),
-        )
-        .await;
-        f.mount_probe(
-            "/a",
-            ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})),
-        )
-        .await;
-        f.forbid_children("/a").await;
-
-        // The default `password` is `""`, so an empty lock file would otherwise be a fail-open.
-        let res = f.unlock("/a", "").await;
-
-        assert_eq!(res.status, StatusCode::BAD_GATEWAY, "content: {content:?}");
-        assert_eq!(res.error_code(), "upstream");
-        assert_eq!(res.json()["error"]["message"], "口令文件为空");
-        assert!(res.unlock_cookie().is_none(), "content: {content:?}");
-    }
-}
-
-#[actix_web::test]
-async fn an_oversized_password_file_says_so_in_chinese() {
+async fn unlocking_a_path_without_protection_is_404() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_probe(
-        "/a",
-        ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})),
-    )
-    .await;
-    // One byte past the 4096 limit, so `fetch_content` refuses with its internal `too_large` marker.
-    f.mount_content(
-        "/a",
-        ResponseTemplate::new(200).set_body_bytes(vec![b'p'; 4097]),
-    )
-    .await;
+    f.protect(&["/a"], "pw").await;
 
-    let res = f.unlock("/a", "pw").await;
-
-    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
-    assert_eq!(res.error_code(), "upstream");
-    // The internal sentinel must never reach the user: it is the one place a marker string used to leak
-    // into Chinese copy as `上游请求失败：too_large`.
-    let body = res.json();
-    let message = body["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        !message.contains("too_large"),
-        "the internal sentinel leaked into the message: {message}"
-    );
-    assert_eq!(message, "口令文件过大，无法读取");
-    assert!(res.unlock_cookie().is_none());
-}
-
-#[actix_web::test]
-async fn a_missing_password_file_after_a_locked_probe_is_404() {
-    let f = Fixture::new().await;
-    f.authorized(true).await;
-    // The probe says the directory is locked, but the file is gone by the time it is fetched.
-    f.mount_content(
-        "/a",
-        ResponseTemplate::new(404).set_body_json(json!({"error": {"code": "itemNotFound"}})),
-    )
-    .await;
-    f.mount_probe(
-        "/a",
-        ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})),
-    )
-    .await;
-
-    let res = f.unlock("/a", "pw").await;
+    let res = f.unlock("/z", "pw").await;
 
     assert_eq!(res.status, StatusCode::NOT_FOUND);
     assert_eq!(res.error_code(), "not_found");
@@ -458,11 +372,29 @@ async fn a_missing_password_file_after_a_locked_probe_is_404() {
     assert!(res.unlock_cookie().is_none());
 }
 
+/// A list with no password set locks nothing: there is no credential anyone could unlock with.
 #[actix_web::test]
-async fn trailing_spaces_in_the_password_file_are_significant() {
+async fn a_protected_list_without_a_password_is_inactive() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_locked("/a", "pw ").await;
+    f.protect_list_only(&["/a"]).await;
+    f.mount_children("/a", json!({"value": [file("1", "a.txt")]}), 1)
+        .await;
+
+    let res = f.unlock("/a", "pw").await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+    assert!(res.unlock_cookie().is_none());
+
+    let listed = f.list("/a").await;
+    assert_eq!(listed.json()["locked"], false);
+    assert_eq!(listed.names(), ["a.txt".to_string()]);
+}
+
+#[actix_web::test]
+async fn trailing_spaces_in_the_password_are_significant() {
+    let f = Fixture::new().await;
+    f.authorized(true).await;
+    f.protect(&["/a"], "pw ").await;
 
     let trimmed = f.unlock("/a", "pw").await;
     assert_eq!(trimmed.status, StatusCode::FORBIDDEN);
@@ -473,162 +405,33 @@ async fn trailing_spaces_in_the_password_file_are_significant() {
     assert_eq!(exact.json(), json!({"path": "/a"}));
 }
 
+/// Five wrong passwords exhaust the per-peer budget: the sixth attempt is 429 even with the
+/// correct password, because the credential is not checked at all once the budget is spent.
 #[actix_web::test]
-async fn a_deep_path_unlocks_its_nearest_locked_ancestor() {
+async fn five_wrong_passwords_rate_limit_the_sixth_attempt() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_locked("/a", "pw").await;
-    f.mount_probe(
-        "/a/b",
-        ResponseTemplate::new(404).set_body_json(json!({"error": {"code": "itemNotFound"}})),
-    )
-    .await;
-    f.mount_probe(
-        "/a/b/c",
-        ResponseTemplate::new(404).set_body_json(json!({"error": {"code": "itemNotFound"}})),
-    )
-    .await;
+    f.protect(&["/a"], "pw").await;
 
-    let res = f.unlock("/a/b/c", "pw").await;
+    for attempt in 1..=5 {
+        let res = f.unlock("/a", "wrong").await;
+        assert_eq!(res.status, StatusCode::FORBIDDEN, "attempt {attempt}");
+        assert!(res.unlock_cookie().is_none());
+    }
 
-    assert_eq!(res.status, StatusCode::OK);
-    assert_eq!(res.json(), json!({"path": "/a"}));
-    let payload = one_go::web::cookies::verify_unlock(
-        &f.state.secret,
-        &res.unlock_token(),
-        one_go::web::api::unix_now(),
-    )
-    .expect("valid unlock cookie");
-    assert_eq!(payload.paths, vec!["/a".to_string()]);
+    let sixth = f.unlock("/a", "pw").await;
+    assert_eq!(sixth.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(sixth.error_code(), "rate_limited");
+    assert!(sixth.unlock_cookie().is_none());
 }
 
-#[actix_web::test]
-async fn unlocking_a_path_without_a_lock_is_404() {
-    let f = Fixture::new().await;
-    f.authorized(true).await;
-    f.mount_unlocked_probe("/").await;
-    f.mount_unlocked_probe("/a").await;
-    f.mount_unlocked_probe("/a/b").await;
-
-    let res = f.unlock("/a/b", "pw").await;
-
-    assert_eq!(res.status, StatusCode::NOT_FOUND);
-    assert_eq!(res.error_code(), "not_found");
-    assert_eq!(res.json()["error"]["message"], "该目录没有设置密码");
-    assert!(res.unlock_cookie().is_none());
-}
-
-#[actix_web::test]
-async fn sequential_unlocks_keep_every_directory_in_the_cookie() {
-    let f = Fixture::new().await;
-    f.authorized(true).await;
-    f.mount_locked("/a", "pw-a").await;
-    f.mount_locked("/b", "pw-b").await;
-
-    let first = f.unlock("/a", "pw-a").await;
-    assert_eq!(first.status, StatusCode::OK);
-    let second = f
-        .unlock_with_cookie("/b", "pw-b", &first.unlock_token())
-        .await;
-    assert_eq!(second.status, StatusCode::OK);
-
-    let payload = one_go::web::cookies::verify_unlock(
-        &f.state.secret,
-        &second.unlock_token(),
-        one_go::web::api::unix_now(),
-    )
-    .expect("valid unlock cookie");
-    assert_eq!(payload.paths, vec!["/a".to_string(), "/b".to_string()]);
-
-    let again = f
-        .unlock_with_cookie("/a", "pw-a", &second.unlock_token())
-        .await;
-    assert_eq!(again.status, StatusCode::OK);
-    let payload = one_go::web::cookies::verify_unlock(
-        &f.state.secret,
-        &again.unlock_token(),
-        one_go::web::api::unix_now(),
-    )
-    .expect("valid unlock cookie");
-    // Both directories stay listed, and the one just unlocked moves to the end of the list — the
-    // order is recency, which is what `merged_unlocks` evicts from when the list hits its cap.
-    assert_eq!(payload.paths, vec!["/b".to_string(), "/a".to_string()]);
-    assert!(payload.exp > one_go::web::api::unix_now() + 6 * 24 * 3600);
-}
-
-#[actix_web::test]
-async fn an_unlock_beyond_the_cap_drops_the_oldest_entries() {
-    let f = Fixture::new().await;
-    f.authorized(true).await;
-    f.mount_locked("/new", "pw").await;
-
-    // A cookie already at the cap: the newest unlock must not push it past the limit, and the entry
-    // that goes is the one unlocked longest ago.
-    let existing: Vec<String> = (1..=one_go::web::api::UNLOCK_LIST_LIMIT)
-        .map(|index| format!("/d{index:02}"))
-        .collect();
-    let token = one_go::web::cookies::sign_unlock(
-        &f.state.secret,
-        one_go::web::api::unix_now() + 60,
-        &existing,
-    );
-
-    let res = f.unlock_with_cookie("/new", "pw", &token).await;
-
-    assert_eq!(res.status, StatusCode::OK);
-    let payload = one_go::web::cookies::verify_unlock(
-        &f.state.secret,
-        &res.unlock_token(),
-        one_go::web::api::unix_now(),
-    )
-    .expect("valid unlock cookie");
-    assert_eq!(
-        payload.paths.len(),
-        one_go::web::api::UNLOCK_LIST_LIMIT,
-        "the list stays bounded, so the cookie cannot grow past the browser's ~4 KB ceiling"
-    );
-    assert!(
-        payload.paths.contains(&"/new".to_string()),
-        "the directory just unlocked is always kept: {:?}",
-        payload.paths
-    );
-    assert!(
-        payload.paths.contains(&"/d64".to_string()),
-        "the newest of the previous entries is kept"
-    );
-    assert!(
-        !payload.paths.contains(&"/d01".to_string()),
-        "the oldest entry is evicted, not the newest: {:?}",
-        payload.paths
-    );
-}
-
-#[actix_web::test]
-async fn unlocking_a_corrupt_cookie_path_list_still_succeeds() {
-    let f = Fixture::new().await;
-    f.authorized(true).await;
-    f.mount_locked("/a", "pw").await;
-
-    let res = f.unlock_with_cookie("/a", "pw", "garbage").await;
-
-    assert_eq!(res.status, StatusCode::OK);
-    let payload = one_go::web::cookies::verify_unlock(
-        &f.state.secret,
-        &res.unlock_token(),
-        one_go::web::api::unix_now(),
-    )
-    .expect("valid unlock cookie");
-    assert_eq!(payload.paths, vec!["/a".to_string()]);
-}
-
-/// Unlocking is a *read* (`require_read`): the lock probe and the `.password` compare must be
-/// reachable to whoever may read, and refused to whoever may not. Public access never bypasses a
-/// lock — it only decides who is allowed to answer one.
+/// Unlocking is a *read* (`require_read`): reachable to whoever may read, refused to whoever may
+/// not. Public access never bypasses a lock — it only decides who is allowed to answer one.
 #[actix_web::test]
 async fn unlocking_follows_the_public_access_switch() {
     let f = Fixture::new().await;
     f.authorized(false).await;
-    f.mount_locked("/a", "pw").await;
+    f.protect(&["/a"], "pw").await;
 
     let res = f.unlock("/a", "pw").await;
 
@@ -640,13 +443,7 @@ async fn unlocking_follows_the_public_access_switch() {
     f.state.settings.write().await.public_access = true;
     let res = f.unlock("/a", "pw").await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.json());
-    let payload = one_go::web::cookies::verify_unlock(
-        &f.state.secret,
-        &res.unlock_token(),
-        one_go::web::api::unix_now(),
-    )
-    .expect("valid unlock cookie");
-    assert_eq!(payload.paths, vec!["/a".to_string()]);
+    assert_eq!(f.unlock_payload(&res).ver, SEEDED_VERSION);
 
     // A wrong password is still a wrong password: opening reads does not disable the lock.
     let wrong = f.unlock("/a", "nope").await;
@@ -667,11 +464,55 @@ async fn an_invalid_path_is_400() {
     assert!(res.unlock_cookie().is_none());
 }
 
+/// A pre-upgrade `{exp, paths}` cookie (signed the old way) and a cookie minted for a different
+/// password version both fail closed: the directory stays locked.
 #[actix_web::test]
-async fn the_root_password_file_unlocks_the_root() {
+async fn stale_unlock_cookies_do_not_open_protected_folders() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    f.mount_locked("/", "pw").await;
+    f.protect(&["/a"], "pw").await;
+    f.forbid_children("/a").await;
+
+    let legacy = nubeshelf::web::cookies::sign(
+        &f.state.secret,
+        &format!(
+            "{{\"exp\":{},\"paths\":[\"/a\"]}}",
+            nubeshelf::web::api::unix_now() + 3600
+        ),
+    );
+    let listed = f.list_with_cookie("/a", &legacy).await;
+    assert_eq!(listed.json()["locked"], true);
+    assert_eq!(listed.json()["lockedAt"], "/a");
+
+    let wrong_version = nubeshelf::web::cookies::sign_unlock(
+        &f.state.secret,
+        nubeshelf::web::api::unix_now() + 3600,
+        SEEDED_VERSION + 99,
+    );
+    let listed = f.list_with_cookie("/a", &wrong_version).await;
+    assert_eq!(listed.json()["locked"], true);
+    assert_eq!(listed.json()["lockedAt"], "/a");
+}
+
+/// A garbage cookie presented alongside an unlock is irrelevant: the unlock mints a fresh one.
+#[actix_web::test]
+async fn unlocking_with_a_corrupt_existing_cookie_still_succeeds() {
+    let f = Fixture::new().await;
+    f.authorized(true).await;
+    f.protect(&["/a"], "pw").await;
+
+    let res = f.unlock_with_cookie("/a", "pw", "garbage").await;
+
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(f.unlock_payload(&res).ver, SEEDED_VERSION);
+}
+
+/// Protecting `/` locks the whole virtual drive behind the one password.
+#[actix_web::test]
+async fn protecting_the_root_unlocks_the_root() {
+    let f = Fixture::new().await;
+    f.authorized(true).await;
+    f.protect(&["/"], "pw").await;
     f.mount_children("/", json!({"value": [file("1", "a.txt")]}), 1)
         .await;
 
@@ -679,60 +520,159 @@ async fn the_root_password_file_unlocks_the_root() {
 
     assert_eq!(res.status, StatusCode::OK);
     assert_eq!(res.json(), json!({"path": "/"}));
-    let payload = one_go::web::cookies::verify_unlock(
-        &f.state.secret,
-        &res.unlock_token(),
-        one_go::web::api::unix_now(),
-    )
-    .expect("valid unlock cookie");
-    assert_eq!(payload.paths, vec!["/".to_string()]);
+    assert_eq!(f.unlock_payload(&res).ver, SEEDED_VERSION);
 
     let listed = f.list_with_cookie("/", &res.unlock_token()).await;
     assert_eq!(listed.json()["locked"], false);
     assert_eq!(listed.names(), ["a.txt".to_string()]);
 }
 
+/// The list is in the virtual (browser) view: under a configured root of `/media`, protecting
+/// `/sub` locks the real `/media/sub`, and responses keep speaking virtual paths.
 #[actix_web::test]
-async fn unlocking_under_a_root_stores_the_real_locked_dir_in_the_cookie() {
+async fn protection_is_in_the_virtual_view_under_a_root() {
     let f = Fixture::new().await;
     f.authorized_rooted("/media").await;
-    f.mount_locked("/media/sub", "pw").await;
+    f.protect(&["/sub"], "pw").await;
     f.mount_children("/media/sub", json!({"value": [file("1", "a.txt")]}), 1)
         .await;
 
     let unlocked = f.unlock("/sub/x.mp4", "pw").await;
     assert_eq!(unlocked.status, StatusCode::OK);
-    // 响应给前端的仍是虚拟目录
     assert_eq!(unlocked.json(), json!({"path": "/sub"}));
-    // Cookie 载荷是真实路径
-    let payload = one_go::web::cookies::verify_unlock(
-        &f.state.secret,
-        &unlocked.unlock_token(),
-        one_go::web::api::unix_now(),
-    )
-    .expect("unlock cookie verifies");
-    assert_eq!(payload.paths, ["/media/sub".to_string()]);
 
     let listed = f.list_with_cookie("/sub", &unlocked.unlock_token()).await;
     assert_eq!(listed.json()["locked"], false);
     assert_eq!(listed.names(), ["a.txt".to_string()]);
 }
 
+/// The global cookie proves knowledge of the password, not of any path: it survives a root
+/// change (which does not bump the password version) and opens the new root's protected folders.
 #[actix_web::test]
-async fn old_unlock_cookie_does_not_open_the_new_root_lock() {
+async fn an_unlock_survives_a_root_change() {
     let f = Fixture::new().await;
-    f.authorized_rooted("/media").await;
-    f.mount_locked("/media", "pw").await;
-    f.forbid_children("/media").await;
-    // 换根前（根为 "/" 时代）签发的 Cookie：条目是旧虚拟路径 "/"。按真实路径解释时
-    // 它命中的是盘根 "/"，绝不能放行新根 "/media" 自身的锁（Review Focus #1）。
-    let legacy = one_go::web::cookies::sign_unlock(
-        &f.state.secret,
-        one_go::web::api::unix_now() + 3600,
-        &["/".to_string()],
+    f.authorized(true).await;
+    f.protect(&["/sub"], "pw").await;
+
+    let unlocked = f.unlock("/sub", "pw").await;
+    assert_eq!(unlocked.status, StatusCode::OK);
+
+    // The admin moves the root: the same cookie, the same password version.
+    f.state.settings.write().await.root_path = "/media".to_string();
+    f.mount_children("/media/sub", json!({"value": [file("1", "a.txt")]}), 1)
+        .await;
+
+    let listed = f.list_with_cookie("/sub", &unlocked.unlock_token()).await;
+    assert_eq!(listed.json()["locked"], false);
+    assert_eq!(listed.names(), ["a.txt".to_string()]);
+}
+
+/// The real settings path: `PUT /api/settings` validates and normalizes the list, hashes the
+/// password, and only then does unlocking work — with the version the PUT bumped to.
+#[actix_web::test]
+async fn put_settings_configures_protection_that_then_unlocks() {
+    let f = Fixture::new().await;
+    f.authorized(true).await;
+
+    // One invalid entry rejects the whole body and writes nothing.
+    let bad = f
+        .put_settings(json!({
+            "protectedFolders": ["/ok", "/a/../b"],
+            "folderPassword": "pw",
+        }))
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad.error_code(), "bad_request");
+    assert!(
+        bad.json()["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("/a/../b"),
+        "the bad entry is named: {}",
+        bad.json()
     );
-    let res = f.list_with_cookie("/", &legacy).await;
-    assert_eq!(res.status, StatusCode::OK);
-    assert_eq!(res.json()["locked"], true);
-    assert_eq!(res.json()["lockedAt"], "/");
+    let res = f.unlock("/ok", "pw").await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND, "nothing was configured");
+
+    let saved = f
+        .put_settings(json!({
+            "protectedFolders": ["/Photos/", "/a", "/A"],
+            "folderPassword": "pw",
+        }))
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.json());
+    // Normalized, deduped and sorted on the way in; the hash itself is never on the wire.
+    assert_eq!(saved.json()["protectedFolders"], json!(["/a", "/photos"]));
+    assert_eq!(saved.json()["hasFolderPassword"], true);
+    assert_eq!(f.state.settings.read().await.folder_password_version, 1);
+
+    let unlocked = f.unlock("/photos/holiday", "pw").await;
+    assert_eq!(unlocked.status, StatusCode::OK);
+    assert_eq!(unlocked.json(), json!({"path": "/photos"}));
+    assert_eq!(f.unlock_payload(&unlocked).ver, 1);
+}
+
+/// The folder password has a length cap at both doors: setting an over-long one is a 400 (so a
+/// password that could be set can always be unlocked), a blank protected-folder entry is a 400
+/// naming it (it would otherwise normalize to `/` and lock the whole drive), and unlocking with
+/// an over-long guess is simply a wrong password.
+#[actix_web::test]
+async fn put_settings_rejects_oversized_password_and_blank_folder_entries() {
+    let f = Fixture::new().await;
+    f.authorized(true).await;
+
+    let oversized = f
+        .put_settings(json!({"folderPassword": "a".repeat(1025)}))
+        .await;
+    assert_eq!(oversized.status, StatusCode::BAD_REQUEST);
+    assert_eq!(oversized.error_code(), "bad_request");
+
+    let blank = f
+        .put_settings(json!({"protectedFolders": ["/ok", ""]}))
+        .await;
+    assert_eq!(blank.status, StatusCode::BAD_REQUEST);
+    assert_eq!(blank.error_code(), "bad_request");
+
+    // Neither attempt configured anything.
+    let res = f.unlock("/ok", "pw").await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+
+    f.protect(&["/a"], "pw").await;
+    let res = f.unlock("/a", &"a".repeat(5000)).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.error_code(), "unauthorized");
+    assert!(res.unlock_cookie().is_none());
+}
+
+/// Changing the password bumps the version: cookies minted under the old password stop working
+/// at once, the old password is refused, and the new one unlocks.
+#[actix_web::test]
+async fn changing_the_password_revokes_outstanding_unlocks() {
+    let f = Fixture::new().await;
+    f.authorized(true).await;
+    f.protect(&["/a"], "pw").await;
+    f.mount_children("/a", json!({"value": [file("1", "a.txt")]}), 1)
+        .await;
+
+    let first = f.unlock("/a", "pw").await;
+    assert_eq!(first.status, StatusCode::OK);
+    let old_token = first.unlock_token();
+
+    let saved = f.put_settings(json!({"folderPassword": "new-pw"})).await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.json());
+    assert_eq!(f.state.settings.read().await.folder_password_version, 2);
+
+    // The old cookie is dead and the old password no longer verifies.
+    let listed = f.list_with_cookie("/a", &old_token).await;
+    assert_eq!(listed.json()["locked"], true);
+    let stale = f.unlock("/a", "pw").await;
+    assert_eq!(stale.status, StatusCode::FORBIDDEN);
+
+    let second = f.unlock("/a", "new-pw").await;
+    assert_eq!(second.status, StatusCode::OK);
+    assert_eq!(f.unlock_payload(&second).ver, 2);
+
+    let listed = f.list_with_cookie("/a", &second.unlock_token()).await;
+    assert_eq!(listed.json()["locked"], false);
+    assert_eq!(listed.names(), ["a.txt".to_string()]);
 }

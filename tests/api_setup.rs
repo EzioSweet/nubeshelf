@@ -2,7 +2,7 @@
 //! back a QR code, and *nothing* is committed until `POST /api/setup/confirm` accepts a 6-digit code.
 //!
 //! Every test here therefore distinguishes two states that the old password-based setup conflated:
-//! "an enrollment is pending" (a record in sled plus an `onego_setup` cookie) and "the instance is
+//! "an enrollment is pending" (a record in sled plus an `nubeshelf_setup` cookie) and "the instance is
 //! configured" (settings, TOTP secret and session version written in one batch).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -12,11 +12,11 @@ use actix_web::http::header::{self, HeaderMap};
 use actix_web::http::StatusCode;
 use actix_web::web::Data;
 use actix_web::{test, App};
-use one_go::admin::PendingEnrollment;
-use one_go::store::{Settings, StreamMode};
-use one_go::web::api::unix_now;
-use one_go::web::cookies::verify_session;
-use one_go::{build_app_state_with, AppState};
+use nubeshelf::admin::PendingEnrollment;
+use nubeshelf::store::{Settings, StreamMode};
+use nubeshelf::web::api::unix_now;
+use nubeshelf::web::cookies::verify_session;
+use nubeshelf::{build_app_state_with, AppState};
 use serde_json::{json, Value};
 use wiremock::MockServer;
 
@@ -24,7 +24,7 @@ const CLIENT_ID: &str = "client-id-123";
 const CLIENT_SECRET: &str = "client-secret-456";
 const REDIRECT_URI: &str = "https://drive.example/api/auth/callback";
 const SESSION_COOKIE: &str = "session";
-const SETUP_COOKIE: &str = "onego_setup";
+const SETUP_COOKIE: &str = "nubeshelf_setup";
 /// The single pending-enrollment key (spec §5.1).
 const PENDING_KEY: &str = "meta:pending_enrollment";
 const QR_PREFIX: &str = "data:image/svg+xml;base64,";
@@ -52,7 +52,7 @@ impl Fixture {
         let server = MockServer::start().await;
         let state = build_app_state_with(
             dir.path(),
-            one_go::graph::OAuthEndpoints { base: server.uri() },
+            nubeshelf::graph::OAuthEndpoints { base: server.uri() },
             server.uri(),
             100,
         )
@@ -85,7 +85,7 @@ impl Fixture {
     async fn send(&self, req: test::TestRequest) -> Res {
         let state = self.state.clone();
         let app = test::init_service(
-            App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+            App::new().configure(move |cfg| nubeshelf::configure_app(cfg, state.clone())),
         )
         .await;
         let resp = test::call_service(&app, req.to_request()).await;
@@ -236,7 +236,7 @@ fn code_for(secret: &str) -> String {
 
 /// The code a correct authenticator shows during `step`, i.e. at `step * 30` seconds.
 fn code_at(step: u64, secret: &str) -> String {
-    let totp = one_go::admin::totp_for_secret(secret).expect("staged secret is usable");
+    let totp = nubeshelf::admin::totp_for_secret(secret).expect("staged secret is usable");
     totp.generate(step * 30)
 }
 
@@ -363,7 +363,7 @@ async fn setup_start_returns_a_qr_and_commits_nothing() {
     );
 
     // The enrollment cookie: HttpOnly, Lax, path=/, and it dies with the pending record.
-    let cookie = res.cookie(SETUP_COOKIE).expect("onego_setup cookie");
+    let cookie = res.cookie(SETUP_COOKIE).expect("nubeshelf_setup cookie");
     assert_eq!(cookie.http_only(), Some(true));
     assert_eq!(cookie.same_site(), Some(SameSite::Lax));
     assert_eq!(cookie.path(), Some("/"));
@@ -401,7 +401,7 @@ async fn setup_start_returns_a_qr_and_commits_nothing() {
 
     // The staged settings, however, are already in the pending record — that is what confirm commits.
     let pending = f.pending();
-    assert_eq!(pending.kind, one_go::admin::EnrollmentKind::Setup);
+    assert_eq!(pending.kind, nubeshelf::admin::EnrollmentKind::Setup);
     assert_eq!(pending.session_version, 0);
     assert!(pending.expires_at > unix_now());
     let staged = pending.settings.clone().expect("setup stages its settings");
@@ -421,7 +421,7 @@ async fn setup_start_returns_a_qr_and_commits_nothing() {
     assert_ne!(pending.token_hash, token);
     assert_eq!(
         pending.token_hash,
-        one_go::admin::hash_token(&f.state.secret, &token)
+        nubeshelf::admin::hash_token(&f.state.secret, &token)
     );
     assert!(!f
         .state
@@ -592,7 +592,7 @@ async fn a_wrong_code_commits_nothing_and_keeps_the_enrollment() {
 /// The commit itself: one batch writes settings, secret, session version and last step, removes the
 /// pending record and the legacy site password, and only then mints a session at the committed version.
 #[actix_web::test]
-async fn confirm_commits_settings_secret_and_version_in_one_go() {
+async fn confirm_commits_settings_secret_and_version_in_nubeshelf() {
     let f = Fixture::new().await;
     let started = f.setup(setup_body()).await;
     let token = started.cookie_value(SETUP_COOKIE);
@@ -742,13 +742,13 @@ async fn a_spent_step_is_refused_as_a_replay_and_commits_nothing() {
 async fn an_enrollment_of_another_kind_is_not_the_setup_one() {
     let f = Fixture::new().await;
     let token = "a-token-nobody-else-holds";
-    let secret = one_go::admin::new_secret();
-    one_go::admin::store_pending(
+    let secret = nubeshelf::admin::new_secret();
+    nubeshelf::admin::store_pending(
         &f.state.store,
-        &one_go::admin::PendingEnrollment {
-            kind: one_go::admin::EnrollmentKind::Migration,
+        &nubeshelf::admin::PendingEnrollment {
+            kind: nubeshelf::admin::EnrollmentKind::Migration,
             secret: secret.clone(),
-            token_hash: one_go::admin::hash_token(&f.state.secret, token),
+            token_hash: nubeshelf::admin::hash_token(&f.state.secret, token),
             expires_at: unix_now() + ENROLLMENT_TTL,
             session_version: 0,
             settings: None,
@@ -1303,7 +1303,7 @@ async fn setup_is_closed_once_the_instance_is_configured() {
     assert_eq!(f.stored_settings().client_id, CLIENT_ID);
 
     // A session cookie alone does not reopen it either: setup is a first-run route.
-    let session = one_go::web::cookies::sign_session(&f.state.secret, unix_now() + 60, 0);
+    let session = nubeshelf::web::cookies::sign_session(&f.state.secret, unix_now() + 60, 0);
     let with_session = f
         .send(with_session(
             test::TestRequest::post()
@@ -1331,7 +1331,7 @@ async fn a_start_blocked_on_the_settings_lock_sees_the_commit_that_beat_it() {
     let f = Fixture::new().await;
     let state = f.state.clone();
     let app = test::init_service(
-        App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+        App::new().configure(move |cfg| nubeshelf::configure_app(cfg, state.clone())),
     )
     .await;
 
@@ -1400,13 +1400,13 @@ async fn a_pending_enrollment_on_a_configured_instance_cannot_be_confirmed() {
         .expect("age the spent step");
 
     let token = "an-enrollment-nobody-committed";
-    let secret = one_go::admin::new_secret();
-    one_go::admin::store_pending(
+    let secret = nubeshelf::admin::new_secret();
+    nubeshelf::admin::store_pending(
         &f.state.store,
         &PendingEnrollment {
-            kind: one_go::admin::EnrollmentKind::Setup,
+            kind: nubeshelf::admin::EnrollmentKind::Setup,
             secret: secret.clone(),
-            token_hash: one_go::admin::hash_token(&f.state.secret, token),
+            token_hash: nubeshelf::admin::hash_token(&f.state.secret, token),
             expires_at: unix_now() + ENROLLMENT_TTL,
             session_version: 0,
             settings: Some(Settings {

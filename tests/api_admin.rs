@@ -18,13 +18,13 @@ use actix_web::http::header::{self, HeaderMap};
 use actix_web::http::StatusCode;
 use actix_web::web::Data;
 use actix_web::{test as web_test, App};
-use one_go::admin::{
+use nubeshelf::admin::{
     clear_expired_pending, delete_pending, hash_token, load_pending, store_pending, EnrollmentKind,
     PendingEnrollment, ENROLLMENT_TTL_SECS, PENDING_ENROLLMENT_KEY,
 };
-use one_go::store::Settings;
-use one_go::web::cookies::verify_session;
-use one_go::{build_app_state_with, AppState};
+use nubeshelf::store::Settings;
+use nubeshelf::web::cookies::verify_session;
+use nubeshelf::{build_app_state_with, AppState};
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use wiremock::matchers::{method, path as request_path, query_param};
@@ -42,7 +42,7 @@ impl Fixture {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = build_app_state_with(
             dir.path(),
-            one_go::graph::OAuthEndpoints { base: server.uri() },
+            nubeshelf::graph::OAuthEndpoints { base: server.uri() },
             format!("{}/v1.0", server.uri()),
             100,
         )
@@ -59,8 +59,8 @@ impl Fixture {
 fn setup_record(now: i64) -> PendingEnrollment {
     PendingEnrollment {
         kind: EnrollmentKind::Setup,
-        secret: one_go::admin::new_secret(),
-        token_hash: one_go::admin::hash_token(b"secret", "token"),
+        secret: nubeshelf::admin::new_secret(),
+        token_hash: nubeshelf::admin::hash_token(b"secret", "token"),
         expires_at: now + ENROLLMENT_TTL_SECS,
         session_version: 0,
         settings: Some(Settings {
@@ -123,7 +123,7 @@ async fn a_pending_record_round_trips_through_the_store() {
     let f = Fixture::new().await;
     assert_eq!(load_pending(&f.state.store).unwrap(), None);
 
-    let record = setup_record(one_go::web::api::unix_now());
+    let record = setup_record(nubeshelf::web::api::unix_now());
     store_pending(&f.state.store, &record).expect("store the record");
     assert_eq!(load_pending(&f.state.store).unwrap(), Some(record.clone()));
 
@@ -149,8 +149,8 @@ async fn a_pending_record_round_trips_through_the_store() {
 async fn an_expired_record_is_removed_when_it_is_read() {
     let f = Fixture::new().await;
     let record = PendingEnrollment {
-        expires_at: one_go::web::api::unix_now() - 1,
-        ..setup_record(one_go::web::api::unix_now())
+        expires_at: nubeshelf::web::api::unix_now() - 1,
+        ..setup_record(nubeshelf::web::api::unix_now())
     };
     store_pending(&f.state.store, &record).expect("store an expired record");
     assert!(f
@@ -198,7 +198,7 @@ async fn a_corrupt_record_is_absent_not_fatal() {
 #[actix_web::test]
 async fn clear_expired_pending_removes_only_expired_records() {
     let f = Fixture::new().await;
-    let live = setup_record(one_go::web::api::unix_now());
+    let live = setup_record(nubeshelf::web::api::unix_now());
     store_pending(&f.state.store, &live).unwrap();
     assert!(!clear_expired_pending(&f.state.store).unwrap());
     assert_eq!(load_pending(&f.state.store).unwrap(), Some(live));
@@ -206,8 +206,8 @@ async fn clear_expired_pending_removes_only_expired_records() {
     store_pending(
         &f.state.store,
         &PendingEnrollment {
-            expires_at: one_go::web::api::unix_now() - 1,
-            ..setup_record(one_go::web::api::unix_now())
+            expires_at: nubeshelf::web::api::unix_now() - 1,
+            ..setup_record(nubeshelf::web::api::unix_now())
         },
     )
     .unwrap();
@@ -240,13 +240,13 @@ fn peer(n: u8) -> SocketAddr {
 
 /// The code a correct authenticator shows during `step`.
 fn code_at(step: i64, secret: &str) -> String {
-    one_go::admin::totp_for_secret(secret)
+    nubeshelf::admin::totp_for_secret(secret)
         .expect("the fixture secret is usable")
         .generate((step * 30) as u64)
 }
 
 fn current_step() -> i64 {
-    one_go::web::api::unix_now().max(0) / 30
+    nubeshelf::web::api::unix_now().max(0) / 30
 }
 
 /// The code a correct authenticator shows right now.
@@ -279,6 +279,16 @@ impl Fixture {
             .expect("seed the admin secret");
     }
 
+    /// Seeds folder protection in the in-memory settings: `folders` guarded by one password.
+    async fn protect(&self, folders: &[&str]) {
+        let mut settings = self.state.settings.read().await.clone();
+        settings.protected_folders = folders.iter().map(|folder| folder.to_string()).collect();
+        settings.folder_password_hash = nubeshelf::store::hash_folder_password("pw");
+        settings.folder_password_version = 1;
+        *self.state.settings.write().await = settings.clone();
+        self.state.tokens.update_settings(&settings);
+    }
+
     /// Answers the token endpoint with a usable access token, so a read that passes the gate really
     /// reaches Graph instead of failing 502 upstream: the *gate* must be what a refused-read
     /// assertion observes.
@@ -296,9 +306,9 @@ impl Fixture {
     /// A session cookie minted at the version the instance is currently on — i.e. an admin's.
     fn session(&self) -> String {
         let ver = self.state.store.session_version().expect("session version");
-        one_go::web::cookies::sign_session(
+        nubeshelf::web::cookies::sign_session(
             &self.state.secret,
-            one_go::web::api::unix_now() + 60,
+            nubeshelf::web::api::unix_now() + 60,
             ver,
         )
     }
@@ -350,19 +360,6 @@ impl Fixture {
             .and(request_path(children_path(dir)))
             .and(query_param("$select", CHILDREN_SELECT))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .mount(&self.server)
-            .await;
-    }
-
-    /// The root carries no `.password`, so the lock walk is answered without a second mock.
-    async fn mount_unlocked_probe(&self, dir: &str) {
-        Mock::given(method("GET"))
-            .and(request_path(probe_path(dir)))
-            .and(query_param("$select", "id"))
-            .respond_with(
-                ResponseTemplate::new(404)
-                    .set_body_json(json!({"error": {"code": "itemNotFound"}})),
-            )
             .mount(&self.server)
             .await;
     }
@@ -436,7 +433,7 @@ fn with_session(req: web_test::TestRequest, session: Option<&str>) -> web_test::
 async fn send(state: &Data<AppState>, req: web_test::TestRequest) -> Res {
     let state = state.clone();
     let app = web_test::init_service(
-        App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+        App::new().configure(move |cfg| nubeshelf::configure_app(cfg, state.clone())),
     )
     .await;
     let resp = web_test::call_service(&app, req.to_request()).await;
@@ -462,18 +459,7 @@ fn children_path(dir: &str) -> String {
     } else {
         format!(
             "/v1.0/me/drive/root:{}:/children",
-            one_go::util::graph_escape(dir)
-        )
-    }
-}
-
-fn probe_path(dir: &str) -> String {
-    if dir == "/" {
-        "/v1.0/me/drive/root:/.password".to_string()
-    } else {
-        format!(
-            "/v1.0/me/drive/root:{}/.password",
-            one_go::util::graph_escape(dir)
+            nubeshelf::util::graph_escape(dir)
         )
     }
 }
@@ -509,7 +495,6 @@ const PRIVATE_REQUESTS: &[(&str, RequestBuilder)] = &[
 /// than failing upstream: a 502 would pass a "not 401" assertion for the wrong reason.
 async fn mount_read_endpoints(f: &Fixture) {
     f.mount_token_endpoint().await;
-    f.mount_unlocked_probe("/").await;
     f.mount_children("/", json!({"value": [media("vid", "v.mp4")]}))
         .await;
     // `/api/unlock` resolves the nearest lock first, so a directory with no lock is a 404 — still
@@ -596,12 +581,7 @@ async fn a_private_instance_requires_an_admin_session_for_reads() {
     assert_eq!(listed.json()["items"][0]["name"], "v.mp4");
 
     // A directory lock still hides its contents in both modes: public access is not "no locks".
-    Mock::given(method("GET"))
-        .and(request_path(probe_path("/secret")))
-        .and(query_param("$select", "id"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "pwd"})))
-        .mount(&f.server)
-        .await;
+    f.protect(&["/secret"]).await;
     f.forbid_children("/secret").await;
     let locked = f.get_as_admin("/api/list?path=/secret").await;
     assert_eq!(locked.status, StatusCode::OK, "{}", locked.text());
@@ -1036,12 +1016,12 @@ async fn a_successful_login_restarts_its_own_failure_count_from_zero() {
 
 /// The environment variable that turns [`login_crash_child`] into the child of
 /// [`the_login_step_survives_an_unclean_exit`], carrying the data dir to use.
-const CRASH_CHILD_ENV: &str = "ONEGO_LOGIN_CRASH_CHILD";
+const CRASH_CHILD_ENV: &str = "NUBESHELF_LOGIN_CRASH_CHILD";
 
 /// The child half of [`the_login_step_survives_an_unclean_exit`]: log in, then die the way a power
 /// cut would — no drop, no flush of the harness's own, nothing that could stand in for the handler's.
 ///
-/// A no-op unless `ONEGO_LOGIN_CRASH_CHILD` is set, so a normal run of this file runs nothing here.
+/// A no-op unless `NUBESHELF_LOGIN_CRASH_CHILD` is set, so a normal run of this file runs nothing here.
 #[actix_web::test]
 async fn login_crash_child() {
     let Some(dir) = std::env::var_os(CRASH_CHILD_ENV) else {
@@ -1050,7 +1030,7 @@ async fn login_crash_child() {
     let state = Data::new(
         build_app_state_with(
             std::path::Path::new(&dir),
-            one_go::graph::OAuthEndpoints {
+            nubeshelf::graph::OAuthEndpoints {
                 base: "http://127.0.0.1:1".to_string(),
             },
             "http://127.0.0.1:1/v1.0".to_string(),
@@ -1099,7 +1079,7 @@ async fn the_login_step_survives_an_unclean_exit() {
         "the child was supposed to abort, not exit cleanly"
     );
 
-    let store = one_go::store::Store::open(dir.path()).expect("reopen the data dir");
+    let store = nubeshelf::store::Store::open(dir.path()).expect("reopen the data dir");
     assert_ne!(
         store.last_totp_step().expect("read the step"),
         0,
@@ -1205,7 +1185,6 @@ async fn a_public_listing_carries_no_progress_even_from_a_cached_body() {
     let f = Fixture::new().await;
     f.configured(true).await;
     f.mount_token_endpoint().await;
-    f.mount_unlocked_probe("/").await;
     f.mount_children("/", json!({"value": [media("vid", "v.mp4")]}))
         .await;
 
@@ -1323,6 +1302,10 @@ async fn only_azure_credentials_revoke_the_refresh_token() {
         json!({"siteLogo": "/new.png"}),
         json!({"streamMode": "proxy"}),
         json!({"publicAccess": false}),
+        // Folder protection is not an Azure credential either: changing the list or the unified
+        // folder password must not drop the stored authorization.
+        json!({"protectedFolders": ["/a"]}),
+        json!({"folderPassword": "pw"}),
     ] {
         let res = f.put_settings(Some(&session), body.clone()).await;
         assert_eq!(res.status, StatusCode::OK, "body: {body}");
@@ -1362,6 +1345,8 @@ async fn the_settings_view_carries_the_switch_and_no_secret() {
         vec![
             "clientId",
             "hasClientSecret",
+            "hasFolderPassword",
+            "protectedFolders",
             "publicAccess",
             "redirectUri",
             "rootPath",
@@ -1373,6 +1358,9 @@ async fn the_settings_view_carries_the_switch_and_no_secret() {
     );
     assert_eq!(res.json()["publicAccess"], true);
     assert_eq!(res.json()["rootPath"], "/");
+    // Folder protection is list-plus-flag on the wire: the hash itself never leaves the store.
+    assert_eq!(res.json()["protectedFolders"], json!([]));
+    assert_eq!(res.json()["hasFolderPassword"], false);
 
     let text = res.text();
     for leak in [
@@ -1395,16 +1383,16 @@ async fn the_settings_view_carries_the_switch_and_no_secret() {
 // that is missing, wrong, spent, or too old.
 
 /// The enrollment cookie the migration/reset/recovery flows share (spec §5.3).
-const ENROLL_COOKIE: &str = "onego_enroll";
+const ENROLL_COOKIE: &str = "nubeshelf_enroll";
 const QR_PREFIX: &str = "data:image/svg+xml;base64,";
 const SESSION_VERSION_KEY: &str = "meta:admin_session_version";
 
 impl Fixture {
     /// A session cookie minted at `ver`, so a test can hold a cookie from *before* a revocation.
     fn session_at(&self, ver: u64) -> String {
-        one_go::web::cookies::sign_session(
+        nubeshelf::web::cookies::sign_session(
             &self.state.secret,
-            one_go::web::api::unix_now() + 60,
+            nubeshelf::web::api::unix_now() + 60,
             ver,
         )
     }
@@ -1467,7 +1455,7 @@ impl Fixture {
     /// Ages the pending record past its deadline — the only way to reach the expired state in a test.
     fn expire_pending(&self) {
         let mut record = self.pending();
-        record.expires_at = one_go::web::api::unix_now() - 1;
+        record.expires_at = nubeshelf::web::api::unix_now() - 1;
         self.state
             .store
             .set_str(
@@ -1598,7 +1586,7 @@ async fn reset_start_requires_both_an_admin_session_and_the_current_code() {
     assert_eq!(f.stored_step(), 0);
 }
 
-/// The happy start: the current code buys a new QR behind the `onego_enroll` cookie, the spent step
+/// The happy start: the current code buys a new QR behind the `nubeshelf_enroll` cookie, the spent step
 /// is persisted, and — crucially — the **old secret and version are still what the instance runs on**
 /// until the new code is confirmed.
 #[actix_web::test]
@@ -1614,19 +1602,19 @@ async fn reset_start_returns_a_new_qr_and_spends_the_current_code() {
     let (qr, expires_at) = res.enrollment();
     assert_ne!(
         qr,
-        one_go::admin::qr_data_url(ADMIN_SECRET).expect("the old secret's QR"),
+        nubeshelf::admin::qr_data_url(ADMIN_SECRET).expect("the old secret's QR"),
         "the reset must show a QR for a NEW secret, not the lost authenticator's"
     );
     assert!(
-        (one_go::web::api::unix_now() + ENROLLMENT_TTL_SECS - 5
-            ..=one_go::web::api::unix_now() + ENROLLMENT_TTL_SECS)
+        (nubeshelf::web::api::unix_now() + ENROLLMENT_TTL_SECS - 5
+            ..=nubeshelf::web::api::unix_now() + ENROLLMENT_TTL_SECS)
             .contains(&expires_at),
         "expiresAt {expires_at} is not the pending deadline"
     );
     assert!(!res.text().contains(ADMIN_SECRET), "the old secret leaked");
 
     // The cookie: HttpOnly, Lax, path=/, dying with the record.
-    let cookie = res.cookie(ENROLL_COOKIE).expect("onego_enroll cookie");
+    let cookie = res.cookie(ENROLL_COOKIE).expect("nubeshelf_enroll cookie");
     assert_eq!(cookie.http_only(), Some(true));
     assert_eq!(cookie.same_site(), Some(SameSite::Lax));
     assert_eq!(cookie.path(), Some("/"));
@@ -1793,7 +1781,13 @@ async fn reset_confirm_rotates_the_secret_and_returns_a_new_version_session() {
     // The response's session is minted at the committed version, and works.
     let renewed = res.cookie_value(SESSION_COOKIE);
     assert!(
-        verify_session(&f.state.secret, &renewed, one_go::web::api::unix_now(), 1).is_some(),
+        verify_session(
+            &f.state.secret,
+            &renewed,
+            nubeshelf::web::api::unix_now(),
+            1
+        )
+        .is_some(),
         "the minted session must carry the committed version"
     );
     assert_eq!(f.settings_as(&renewed).await.status, StatusCode::OK);
@@ -1867,7 +1861,7 @@ async fn a_reset_revokes_sessions_minted_before_it() {
     );
 }
 
-/// A valid `onego_enroll` cookie is not a substitute for the admin session. The reset confirm replaces
+/// A valid `nubeshelf_enroll` cookie is not a substitute for the admin session. The reset confirm replaces
 /// a live second factor, so it demands the session that started it — and the *version* it demands is
 /// the one the start captured, not whatever is current.
 #[actix_web::test]
@@ -2181,14 +2175,14 @@ async fn reset_start_refuses_while_another_enrollment_is_live() {
     let session = f.session();
 
     // A recovery record staged by some other browser, so the slot is taken by a *different* flow.
-    let staged_secret = one_go::admin::new_secret();
+    let staged_secret = nubeshelf::admin::new_secret();
     store_pending(
         &f.state.store,
         &PendingEnrollment {
             kind: EnrollmentKind::Recovery,
             secret: staged_secret.clone(),
             token_hash: hash_token(&f.state.secret, "some-other-browsers-token"),
-            expires_at: one_go::web::api::unix_now() + ENROLLMENT_TTL_SECS,
+            expires_at: nubeshelf::web::api::unix_now() + ENROLLMENT_TTL_SECS,
             session_version: 0,
             settings: None,
         },
@@ -2271,13 +2265,13 @@ async fn a_reset_leaves_the_configuration_untouched() {
 
 /// The environment variable that turns [`reset_start_crash_child`] into the child of
 /// [`the_reset_start_step_survives_an_unclean_exit`], carrying the data dir to use.
-const RESET_CRASH_CHILD_ENV: &str = "ONEGO_RESET_CRASH_CHILD";
+const RESET_CRASH_CHILD_ENV: &str = "NUBESHELF_RESET_CRASH_CHILD";
 
 /// The child half of [`the_reset_start_step_survives_an_unclean_exit`]: start a reset with a valid
 /// session and current code, then die the way a power cut would — no drop, no flush of the harness's
 /// own, nothing that could stand in for the handler's.
 ///
-/// A no-op unless `ONEGO_RESET_CRASH_CHILD` is set, so a normal run of this file runs nothing here.
+/// A no-op unless `NUBESHELF_RESET_CRASH_CHILD` is set, so a normal run of this file runs nothing here.
 #[actix_web::test]
 async fn reset_start_crash_child() {
     let Some(dir) = std::env::var_os(RESET_CRASH_CHILD_ENV) else {
@@ -2286,7 +2280,7 @@ async fn reset_start_crash_child() {
     let state = Data::new(
         build_app_state_with(
             std::path::Path::new(&dir),
-            one_go::graph::OAuthEndpoints {
+            nubeshelf::graph::OAuthEndpoints {
                 base: "http://127.0.0.1:1".to_string(),
             },
             "http://127.0.0.1:1/v1.0".to_string(),
@@ -2299,8 +2293,11 @@ async fn reset_start_crash_child() {
         .set_str("meta:admin_totp_secret", ADMIN_SECRET)
         .expect("seed the admin secret");
     // The session the reset is administered with, minted over this instance's own secret.
-    let session =
-        one_go::web::cookies::sign_session(&state.secret, one_go::web::api::unix_now() + 60, 0);
+    let session = nubeshelf::web::cookies::sign_session(
+        &state.secret,
+        nubeshelf::web::api::unix_now() + 60,
+        0,
+    );
 
     let res = send(
         &state,
@@ -2339,7 +2336,7 @@ async fn the_reset_start_step_survives_an_unclean_exit() {
         "the child was supposed to abort, not exit cleanly"
     );
 
-    let store = one_go::store::Store::open(dir.path()).expect("reopen the data dir");
+    let store = nubeshelf::store::Store::open(dir.path()).expect("reopen the data dir");
     assert_ne!(
         store.last_totp_step().expect("read the step"),
         0,

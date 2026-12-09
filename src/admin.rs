@@ -39,8 +39,8 @@ const TOKEN_BYTES: usize = 32;
 
 /// The `otpauth://` issuer. Fixed, never the site title: a colon in the label breaks authenticator
 /// apps, and the title is user-editable.
-const ISSUER: &str = "one-go";
-/// The `otpauth://` account name, so the label is always `one-go:admin`.
+const ISSUER: &str = "nubeshelf";
+/// The `otpauth://` account name, so the label is always `nubeshelf:admin`.
 const ACCOUNT_NAME: &str = "admin";
 /// Side length in pixels the QR SVG is rendered at.
 const QR_MIN_PX: u32 = 240;
@@ -288,7 +288,7 @@ pub fn random_token() -> String {
 
 /// Mints a one-time recovery token and stores only its hash, returning the token and its deadline.
 ///
-/// The caller — `one-go admin recovery` — prints the token and nothing else. This function writes
+/// The caller — `nubeshelf admin recovery` — prints the token and nothing else. This function writes
 /// the ticket but deliberately does **not** bump the session version and does not flush: issuing a
 /// ticket is not a revocation (nothing about the instance's credentials has changed yet, and the
 /// admin may never redeem the token), and the durability point belongs to the one caller that
@@ -391,10 +391,10 @@ mod tests {
     fn otpauth_uri_uses_the_fixed_label() {
         let url = totp_for_secret(SECRET).unwrap().get_url();
         assert!(
-            url.starts_with("otpauth://totp/one-go:admin?secret="),
+            url.starts_with("otpauth://totp/nubeshelf:admin?secret="),
             "{url}"
         );
-        assert!(url.contains("issuer=one-go"), "{url}");
+        assert!(url.contains("issuer=nubeshelf"), "{url}");
         assert!(url.contains(&format!("secret={SECRET}")), "{url}");
     }
 

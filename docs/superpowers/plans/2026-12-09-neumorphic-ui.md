@@ -15,7 +15,7 @@
 - 前端 MSRV 1.84，不加新 crate 依赖（Markdown 手写子集；剪贴板用 web-sys 已有 crate 的 feature）。
 - 双主题 token 集必须逐一同名（`styles.rs` 对称性测试）；文本级色对基色对比 ≥4.5，填充/描边 ≥3.0。
 - 禁：`transition: all`、`outline: none` 无替代、边框与实色面层（例外仅：二维码白盒、进度填充、原生控件 `accent-color`、媒体黑底、模态遮罩）。
-- DOM 契约：卡片打开 `<button>` 须仍是卡内首个交互元素；`?preview=` 路由、localStorage 键 `one-go:theme`/视图模式不变。
+- DOM 契约：卡片打开 `<button>` 须仍是卡内首个交互元素；`?preview=` 路由、localStorage 键 `nubeshelf:theme`/视图模式不变。
 
 ## Review Focus
 

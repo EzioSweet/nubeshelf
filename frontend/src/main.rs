@@ -17,8 +17,8 @@
 
 use wasm_bindgen::{closure::Closure, JsCast};
 
-use one_go_frontend::app::App;
-use one_go_frontend::lib::path::canonical_pathname;
+use nubeshelf_frontend::app::App;
+use nubeshelf_frontend::lib::path::canonical_pathname;
 
 fn canonicalize_location() {
     let Some(window) = web_sys::window() else {
@@ -50,10 +50,8 @@ fn main() {
     canonicalize_location();
     if let Some(window) = web_sys::window() {
         let repair = Closure::wrap(Box::new(canonicalize_location) as Box<dyn FnMut()>);
-        let _ = window.add_event_listener_with_callback(
-            "popstate",
-            repair.as_ref().unchecked_ref(),
-        );
+        let _ =
+            window.add_event_listener_with_callback("popstate", repair.as_ref().unchecked_ref());
         // This listener must outlive `main` for the page's whole lifetime.
         repair.forget();
     }

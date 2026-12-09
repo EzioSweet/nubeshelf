@@ -5,7 +5,7 @@
 //!
 //! - an unknown `/api/…` path stays a JSON `not_found`, because a browser tab is not the only client
 //!   and an API caller must never receive an HTML document where it parses an error envelope;
-//! - a real bundle file (`/static/one_go_frontend-<hash>.js`, its `<hash>_bg.wasm` sibling) is
+//! - a real bundle file (`/static/nubeshelf_frontend-<hash>.js`, its `<hash>_bg.wasm` sibling) is
 //!   served from the embed, cached forever because its name changes with its content;
 //! - anything else is a client-side route, so the shell (`index.html`) is served and the router in
 //!   the browser decides what the path means.
@@ -196,8 +196,8 @@ mod tests {
     fn built() -> Fixed {
         Fixed(vec![
             (INDEX, SHELL),
-            ("static/one_go_frontend-abc12345.js", BUNDLE),
-            ("static/one_go_frontend-def67890_bg.wasm", BUNDLE),
+            ("static/nubeshelf_frontend-abc12345.js", BUNDLE),
+            ("static/nubeshelf_frontend-def67890_bg.wasm", BUNDLE),
             (".gitkeep", b""),
         ])
     }
@@ -222,12 +222,12 @@ mod tests {
     #[test]
     fn a_plain_path_names_its_asset() {
         assert_eq!(
-            asset_key("/static/one_go_frontend-abc12345.js"),
-            Some("static/one_go_frontend-abc12345.js")
+            asset_key("/static/nubeshelf_frontend-abc12345.js"),
+            Some("static/nubeshelf_frontend-abc12345.js")
         );
         assert_eq!(
-            asset_key("/static/one_go_frontend-def67890_bg.wasm"),
-            Some("static/one_go_frontend-def67890_bg.wasm")
+            asset_key("/static/nubeshelf_frontend-def67890_bg.wasm"),
+            Some("static/nubeshelf_frontend-def67890_bg.wasm")
         );
         assert_eq!(asset_key("/logo.png"), Some("logo.png"));
     }
@@ -297,7 +297,10 @@ mod tests {
 
     #[test]
     fn an_empty_bundle_serves_no_asset_even_when_one_is_asked_for() {
-        let response = page_response(Some("static/one_go_frontend-abc12345.js"), &Fixed(vec![]));
+        let response = page_response(
+            Some("static/nubeshelf_frontend-abc12345.js"),
+            &Fixed(vec![]),
+        );
 
         assert_eq!(
             response.status(),
@@ -324,7 +327,7 @@ mod tests {
     async fn hashed_assets_are_immutable_and_the_shell_is_not() {
         let built = built();
 
-        let asset = page_response(Some("static/one_go_frontend-abc12345.js"), &built);
+        let asset = page_response(Some("static/nubeshelf_frontend-abc12345.js"), &built);
         assert_eq!(
             header_of(&asset, header::CACHE_CONTROL.as_str()).as_deref(),
             Some(IMMUTABLE)
@@ -337,7 +340,7 @@ mod tests {
         );
         assert_eq!(body_of(asset).await, "console.log(1)");
 
-        let wasm = page_response(Some("static/one_go_frontend-def67890_bg.wasm"), &built);
+        let wasm = page_response(Some("static/nubeshelf_frontend-def67890_bg.wasm"), &built);
         assert_eq!(
             header_of(&wasm, header::CACHE_CONTROL.as_str()).as_deref(),
             Some(IMMUTABLE)
@@ -366,11 +369,11 @@ mod tests {
     #[test]
     fn only_the_hashed_prefix_is_immutable() {
         assert_eq!(
-            cache_control("static/one_go_frontend-abc12345.js"),
+            cache_control("static/nubeshelf_frontend-abc12345.js"),
             IMMUTABLE
         );
         assert_eq!(
-            cache_control("static/one_go_frontend-def67890_bg.wasm"),
+            cache_control("static/nubeshelf_frontend-def67890_bg.wasm"),
             IMMUTABLE
         );
         assert_eq!(cache_control("index.html"), NO_CACHE);

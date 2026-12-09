@@ -119,7 +119,13 @@ pub fn confirm_text(changed: &[CredentialField]) -> String {
 pub fn patch_resets_confirm(field: &str) -> bool {
     !matches!(
         field,
-        "siteTitle" | "siteLogo" | "publicAccess" | "streamMode" | "rootPath"
+        "siteTitle"
+            | "siteLogo"
+            | "publicAccess"
+            | "streamMode"
+            | "rootPath"
+            | "protectedFolders"
+            | "folderPassword"
     )
 }
 
@@ -795,12 +801,17 @@ fn origin() -> String {
         .unwrap_or_default()
 }
 
-/// Reads an input's current value out of an event target.
+/// Reads an input's current value out of an event target. A `<textarea>` target is
+/// `HtmlTextAreaElement`, not `HtmlInputElement`, so both are tried (`dyn_ref` does not
+/// consume the target).
 fn input_value(event: &InputEvent) -> Option<String> {
-    event
-        .target()
-        .and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok())
-        .map(|input| input.value())
+    let target = event.target()?;
+    if let Some(input) = target.dyn_ref::<web_sys::HtmlInputElement>() {
+        return Some(input.value());
+    }
+    target
+        .dyn_ref::<web_sys::HtmlTextAreaElement>()
+        .map(|area| area.value())
 }
 
 fn select_value(event: &Event) -> Option<String> {
@@ -898,6 +909,12 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
     let on_client_id = patch_text(|form, value| form.client_id = value, "clientId");
     let on_client_secret = patch_text(|form, value| form.client_secret = value, "clientSecret");
     let on_redirect_uri = patch_text(|form, value| form.redirect_uri = value, "redirectUri");
+    let on_protected_folders = patch_text(
+        |form, value| form.protected_folders_text = value,
+        "protectedFolders",
+    );
+    let on_folder_password =
+        patch_text(|form, value| form.folder_password = value, "folderPassword");
 
     let on_stream_mode = {
         let loaded = loaded.clone();
@@ -1296,6 +1313,11 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
             } else {
                 ""
             };
+            let folder_password_placeholder = if current.view.has_folder_password {
+                "留空保持不变"
+            } else {
+                ""
+            };
             let redirect_hint = format!(
                 "留空表示按访问域名推断为 {}。该地址必须已在 Azure 应用注册里登记。",
                 derived_redirect_uri
@@ -1514,6 +1536,48 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                         </section>
 
                         <section class="section">
+                            <h2 class="section-title">{ "目录保护" }</h2>
+                            <p class="hint">
+                                {
+                                    "列入清单的目录及其子目录需要输入统一口令；输一次，7 天内所有受保护目录都打开。清单与口令都要填才生效，改口令后已解锁的浏览器需要重新输入。"
+                                }
+                            </p>
+                            { field(
+                                "protectedFolders",
+                                "受保护的文件夹",
+                                Some("相对根文件夹填写，一行一个路径，按浏览器地址栏里看到的路径填，如 /相册；留空行会忽略，填 / 表示保护整个根目录。".to_string()),
+                                html! {
+                                    <textarea
+                                        id="protectedFolders"
+                                        class="input mono"
+                                        rows="4"
+                                        value={current.form.protected_folders_text.clone()}
+                                        oninput={on_protected_folders.clone()}
+                                        placeholder="/相册\n/私密/文档"
+                                        autocomplete="off"
+                                        spellcheck="false"
+                                    />
+                                },
+                            ) }
+                            { field(
+                                "folderPassword",
+                                "口令",
+                                Some("留空表示保持不变；填入新值则替换。".to_string()),
+                                html! {
+                                    <input
+                                        id="folderPassword"
+                                        class="input mono"
+                                        type="password"
+                                        value={current.form.folder_password.clone()}
+                                        oninput={on_folder_password.clone()}
+                                        autocomplete="off"
+                                        placeholder={folder_password_placeholder}
+                                    />
+                                },
+                            ) }
+                        </section>
+
+                        <section class="section">
                             <h2 class="section-title">{ "Azure 应用凭据" }</h2>
                             <p class="hint">
                                 {
@@ -1658,6 +1722,8 @@ mod tests {
             client_id: "client-id".to_string(),
             has_client_secret: true,
             redirect_uri: "https://old.example/api/auth/callback".to_string(),
+            protected_folders: Vec::new(),
+            has_folder_password: false,
         }
     }
 
@@ -1712,6 +1778,8 @@ mod tests {
             "publicAccess",
             "streamMode",
             "rootPath",
+            "protectedFolders",
+            "folderPassword",
         ] {
             assert!(!patch_resets_confirm(field), "{field} must keep the tick");
         }

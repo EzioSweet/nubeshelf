@@ -705,6 +705,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "nubeshelf_frontend"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "gloo-net 0.7.0",
+ "js-sys",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "stylist",
+ "time",
+ "unicode-normalization",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+ "web-sys",
+ "yew",
+ "yew-router",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -735,28 +757,6 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-
-[[package]]
-name = "one_go_frontend"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "gloo-net 0.7.0",
- "js-sys",
- "percent-encoding",
- "serde",
- "serde_json",
- "stylist",
- "time",
- "unicode-normalization",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm-bindgen-test",
- "web-sys",
- "yew",
- "yew-router",
-]
 
 [[package]]
 name = "oorandom"

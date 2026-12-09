@@ -1,4 +1,4 @@
-# one-go：单 OneDrive 个人在线网盘 — 设计文档
+# nubeshelf：单 OneDrive 个人在线网盘 — 设计文档
 
 日期：2026-12-01
 状态：待审批
@@ -97,7 +97,7 @@ Microsoft Graph API → OneDrive
 ### 6.1 目录结构
 
 ```
-one-go/
+nubeshelf/
 ├── Cargo.toml
 ├── src/
 │   ├── main.rs        # 启动、CLI 参数、embed 服务
@@ -333,9 +333,9 @@ frontend/src/
 ## 8. 构建与部署
 
 - 开发：`cargo run -- --listen 127.0.0.1:8080`（后端）+ `npm run dev`（Rsbuild dev server，代理 /api）。
-- 生产：`npm run build` → `cargo build --release`（`rust-embed` 读入 `frontend/dist`）→ 单二进制 `one-go`，运行 `one-go --listen 0.0.0.0:8080 --data-dir /data`。
+- 生产：`npm run build` → `cargo build --release`（`rust-embed` 读入 `frontend/dist`）→ 单二进制 `nubeshelf`，运行 `nubeshelf --listen 0.0.0.0:8080 --data-dir /data`。
   若 `dist` 不存在，二进制正常启动但页面返回 503 并提示先构建前端。
-- Dockerfile 多阶段：node 构建前端 → rust 构建后端 → 精简运行时镜像（debian-slim 或 distroless），暴露 8080，`/data` 为卷；`docker run -p 8080:8080 -v onego:/data one-go`。
+- Dockerfile 多阶段：node 构建前端 → rust 构建后端 → 精简运行时镜像（debian-slim 或 distroless），暴露 8080，`/data` 为卷；`docker run -p 8080:8080 -v nubeshelf:/data nubeshelf`。
 - README 提供：Azure 应用注册步骤（含回调地址）、初始化向导说明（启动 → 打开页面 → 设置 → 登录 Microsoft）、Docker 与反代示例。
 
 ## 9. 风险与已知限制

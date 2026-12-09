@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use one_go::graph::{GraphError, OAuthEndpoints, TokenManager};
-use one_go::store::{Settings, Store};
+use nubeshelf::graph::{GraphError, OAuthEndpoints, TokenManager};
+use nubeshelf::store::{Settings, Store};
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 use url::Url;

@@ -23,8 +23,15 @@ pub struct SessionPayload {
 #[serde(deny_unknown_fields)]
 pub struct UnlockPayload {
     pub exp: i64,
-    pub paths: Vec<String>,
+    pub ver: u64,
 }
+
+/// Domain separator inside the signed unlock payload. The payload shape `{exp, ver}` is now
+/// identical to `SessionPayload`'s, and both cookies are signed with the same secret, so without
+/// a separator an unlock cookie whose folder-password version happens to equal the admin session
+/// version (both are small counters starting near zero) would verify as an admin session. The
+/// prefix keeps the two cookie kinds disjoint regardless of version values.
+const UNLOCK_DOMAIN: &str = "unlock:";
 
 fn mac(secret: &[u8], message: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("hmac accepts any key length");
@@ -77,17 +84,15 @@ pub fn verify_session(
     (payload.exp > now && payload.ver == expected_ver).then_some(payload)
 }
 
-pub fn sign_unlock(secret: &[u8], exp: i64, paths: &[String]) -> String {
-    let json = serde_json::to_string(&UnlockPayload {
-        exp,
-        paths: paths.to_vec(),
-    })
-    .expect("payload serializes");
-    sign(secret, &json)
+pub fn sign_unlock(secret: &[u8], exp: i64, ver: u64) -> String {
+    let json = serde_json::to_string(&UnlockPayload { exp, ver }).expect("payload serializes");
+    sign(secret, &format!("{UNLOCK_DOMAIN}{json}"))
 }
 
 pub fn verify_unlock(secret: &[u8], token: &str, now: i64) -> Option<UnlockPayload> {
-    let payload: UnlockPayload = verify_json(secret, token)?;
+    let raw = verify(secret, token)?;
+    let json = raw.strip_prefix(UNLOCK_DOMAIN)?;
+    let payload: UnlockPayload = serde_json::from_str(json).ok()?;
     (payload.exp > now).then_some(payload)
 }
 
@@ -130,11 +135,31 @@ mod tests {
 
     #[test]
     fn unlock_roundtrip() {
-        let t = sign_unlock(b"k", 1000, &["/a".into(), "/b".into()]);
-        assert_eq!(
-            verify_unlock(b"k", &t, 999).unwrap().paths,
-            vec!["/a", "/b"]
-        );
+        let t = sign_unlock(b"k", 1000, 3);
+        let payload = verify_unlock(b"k", &t, 999).unwrap();
+        assert_eq!(payload.exp, 1000);
+        assert_eq!(payload.ver, 3);
+        assert!(verify_unlock(b"other", &t, 999).is_none());
+    }
+
+    /// Cookies minted by the pre-upgrade payload shape `{exp, paths}` must not decode as the new
+    /// `{exp, ver}` shape: they fail closed and the visitor simply unlocks again.
+    #[test]
+    fn unlock_rejects_the_old_paths_payload_shape() {
+        // The exact bytes an old issuer signed (no domain prefix, `paths` field).
+        let old = sign(b"k", r#"{"exp":1000,"paths":["/a"]}"#);
+        assert!(verify_unlock(b"k", &old, 999).is_none());
+        // Even a correctly domain-separated old-shape payload is rejected by the shape itself.
+        let old_shape = sign(b"k", r#"unlock:{"exp":1000,"paths":["/a"]}"#);
+        assert!(verify_unlock(b"k", &old_shape, 999).is_none());
+        // Missing `ver`, and unknown extra fields, are likewise rejected.
+        assert!(verify_unlock(b"k", &sign(b"k", r#"unlock:{"exp":1000}"#), 999).is_none());
+        assert!(verify_unlock(
+            b"k",
+            &sign(b"k", r#"unlock:{"exp":1000,"ver":1,"x":2}"#),
+            999
+        )
+        .is_none());
     }
 
     #[test]
@@ -144,24 +169,10 @@ mod tests {
         assert!(verify_session(b"k", &t, 1001, 0).is_none());
         assert!(verify_session(b"k", &t, 999, 0).is_some());
 
-        let u = sign_unlock(b"k", 1000, &[]);
+        let u = sign_unlock(b"k", 1000, 0);
         assert!(verify_unlock(b"k", &u, 1000).is_none());
         assert!(verify_unlock(b"k", &u, 1001).is_none());
         assert!(verify_unlock(b"k", &u, 999).is_some());
-    }
-
-    #[test]
-    fn unlock_paths_preserve_order_and_emptiness() {
-        let paths = vec!["/docs".to_string(), "/temp/a b".to_string()];
-        let t = sign_unlock(b"secret", 2000, &paths);
-        assert_eq!(verify_unlock(b"secret", &t, 100).unwrap().paths, paths);
-        assert!(verify_unlock(b"other", &t, 100).is_none());
-        assert!(
-            verify_unlock(b"secret", &sign_unlock(b"secret", 2000, &[]), 100)
-                .unwrap()
-                .paths
-                .is_empty()
-        );
     }
 
     #[test]
@@ -237,8 +248,13 @@ mod tests {
 
     #[test]
     fn unlock_token_cannot_be_replayed_as_session() {
-        let unlock = sign_unlock(b"k", 1000, &["/secret".into()]);
+        // The payloads now have the same `{exp, ver}` shape and share a signing secret, so the
+        // domain separator is the only thing keeping cookie kinds apart — even when the
+        // folder-password version equals the expected admin session version.
+        let unlock = sign_unlock(b"k", 1000, 0);
         assert!(verify_session(b"k", &unlock, 0, 0).is_none());
+        let session = sign_session(b"k", 1000, 0);
+        assert!(verify_unlock(b"k", &session, 0).is_none());
     }
 
     #[test]

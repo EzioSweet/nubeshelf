@@ -20,7 +20,7 @@
 
 - 深色 `:root` 和亮色 `[data-theme="light"]` 的 token 集合保持一致。
 - `_listing.scss` 的共享几何变成 CSS 自定义属性；组件 scoped style 使用编译期 stylist 宏。
-- 保留 index.html 提前读取 `one-go:theme` 的 inline script，避免 WASM 启动前闪烁。
+- 保留 index.html 提前读取 `nubeshelf:theme` 的 inline script，避免 WASM 启动前闪烁。
 - 原 SCSS 文本扫描改为 computed-style、响应式和真实交互测试。
 
 ### 媒体约束

@@ -1,5 +1,5 @@
 [package]
-name = "one_go_frontend"
+name = "nubeshelf_frontend"
 version = "0.1.0"
 edition = "2021"
 # Frontend MSRV is 1.84 (Yew 0.23 / yew-router 0.20 / stylist 0.15.1 all declare

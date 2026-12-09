@@ -1,7 +1,7 @@
 use actix_web::{web::Data, App, HttpServer};
 use anyhow::{Context, Result};
-use one_go::cli::{self, AdminCommand, Command};
-use one_go::{build_app_state, configure_app};
+use nubeshelf::cli::{self, AdminCommand, Command};
+use nubeshelf::{build_app_state, configure_app};
 
 #[actix_web::main]
 async fn main() -> Result<()> {

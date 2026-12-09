@@ -11,15 +11,15 @@ use std::rc::Rc;
 use yew::prelude::*;
 use yew_router::prelude::*;
 
-use one_go_frontend::components::breadcrumb::Breadcrumb;
-use one_go_frontend::components::file_list::FileList;
-use one_go_frontend::components::lock_modal::LockModal;
-use one_go_frontend::lib::view_mode::ViewMode;
-use one_go_frontend::route::preview_path_from_query;
-use one_go_frontend::state::site::use_site_store;
-use one_go_frontend::state::SiteStore;
-use one_go_frontend::types::{Item, ItemKind};
-use one_go_frontend::views::browser_view::{BrowserView, ViewModeToggle, ViewModeToggleProps};
+use nubeshelf_frontend::components::breadcrumb::Breadcrumb;
+use nubeshelf_frontend::components::file_list::FileList;
+use nubeshelf_frontend::components::lock_modal::LockModal;
+use nubeshelf_frontend::lib::view_mode::ViewMode;
+use nubeshelf_frontend::route::preview_path_from_query;
+use nubeshelf_frontend::state::site::use_site_store;
+use nubeshelf_frontend::state::SiteStore;
+use nubeshelf_frontend::types::{Item, ItemKind};
+use nubeshelf_frontend::views::browser_view::{BrowserView, ViewModeToggle, ViewModeToggleProps};
 
 /// Yields one microtask turn, letting Yew's scheduled render run.
 async fn tick() {
@@ -803,23 +803,33 @@ return Promise.resolve(new Response(JSON.stringify({ error: { code: 'not_found',
 fn install_search_stub() {
     let window = web_sys::window().unwrap();
     let global = js_sys::global();
-    let ctor: js_sys::Function = js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from("Function"))
-        .unwrap()
-        .dyn_into()
-        .unwrap();
+    let ctor: js_sys::Function =
+        js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from("Function"))
+            .unwrap()
+            .dyn_into()
+            .unwrap();
     let args = js_sys::Array::new();
     args.push(&wasm_bindgen::JsValue::from("input"));
     args.push(&wasm_bindgen::JsValue::from("init"));
     args.push(&wasm_bindgen::JsValue::from(SEARCH_STUB_BODY));
     let fetch_fn = js_sys::Reflect::construct(&ctor, &args).unwrap();
-    let original = js_sys::Reflect::get(window.unchecked_ref(), &wasm_bindgen::JsValue::from("fetch")).unwrap();
+    let original = js_sys::Reflect::get(
+        window.unchecked_ref(),
+        &wasm_bindgen::JsValue::from("fetch"),
+    )
+    .unwrap();
     js_sys::Reflect::set(
         window.unchecked_ref(),
         &wasm_bindgen::JsValue::from("__origFetch"),
         &original,
     )
     .unwrap();
-    js_sys::Reflect::set(window.unchecked_ref(), &wasm_bindgen::JsValue::from("fetch"), &fetch_fn).unwrap();
+    js_sys::Reflect::set(
+        window.unchecked_ref(),
+        &wasm_bindgen::JsValue::from("fetch"),
+        &fetch_fn,
+    )
+    .unwrap();
 }
 
 #[wasm_bindgen_test]

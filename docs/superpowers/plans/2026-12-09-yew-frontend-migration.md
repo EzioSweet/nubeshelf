@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 将 one-go 前端完整迁移到 Yew + stylist + 原生媒体元素，移除 Node/npm、SolidJS、SCSS 和 xgplayer，同时保留现有 API、页面行为与单二进制部署。
+**Goal:** 将 nubeshelf 前端完整迁移到 Yew + stylist + 原生媒体元素，移除 Node/npm、SolidJS、SCSS 和 xgplayer，同时保留现有 API、页面行为与单二进制部署。
 
 **Architecture:** `frontend/` 成为独立 Rust crate，Yew 提供 SPA 组件和路由，stylist 在编译期生成 scoped CSS，Trunk 构建 WASM 到 `frontend/dist/`。后端 Actix API 与 `rust-embed` 边界保持不变；纯逻辑在 host Rust 测试中验证，DOM/WASM 与真实浏览器验证组件和完整流程。
 
@@ -53,7 +53,7 @@
 
 **Interfaces:**
 - Consumes: 附录 A 的已批准设计；现有 `frontend/dist/.gitkeep`。
-- Produces: crate 名 `one_go_frontend`；`App` 函数组件；Trunk release/debug 构建入口；后续任务共享的 manifest 与测试目录。
+- Produces: crate 名 `nubeshelf_frontend`；`App` 函数组件；Trunk release/debug 构建入口；后续任务共享的 manifest 与测试目录。
 
 - [ ] **Step 1: 写构建契约失败测试**
 
@@ -70,7 +70,7 @@ fn trunk_preserves_embed_contract() {
     let html = std::fs::read_to_string(format!("{root}/index.html")).expect("index.html");
     assert!(html.contains("data-trunk"));
     assert!(html.contains("data-target-path=\"static\""));
-    assert!(html.contains("one-go:theme"));
+    assert!(html.contains("nubeshelf:theme"));
 }
 ```
 
@@ -798,7 +798,7 @@ wasm-pack test --headless --chrome frontend
 (cd frontend && trunk build --release --locked)
 cargo test
 cargo test --release --test api_static
-docker build -t one-go .
+docker build -t nubeshelf .
 ```
 
 Expected: 全部退出 0；Dockerfile 无 Node stage，运行时页面来自嵌入的 Yew/WASM 产物。
@@ -858,7 +858,7 @@ git commit -m "test: verify yew frontend migration"
 
 - 深色 `:root` 和亮色 `[data-theme="light"]` 的 token 集合保持一致。
 - `_listing.scss` 的共享几何变成 CSS 自定义属性；组件 scoped style 使用编译期 stylist 宏。
-- 保留 index.html 提前读取 `one-go:theme` 的 inline script，避免 WASM 启动前闪烁。
+- 保留 index.html 提前读取 `nubeshelf:theme` 的 inline script，避免 WASM 启动前闪烁。
 - 原 SCSS 文本扫描改为 computed-style、响应式和真实交互测试。
 
 ### 媒体约束

@@ -70,6 +70,10 @@ pub struct SettingsView {
     /// The secret itself is never sent down; this is the only trace of it on the wire.
     pub has_client_secret: bool,
     pub redirect_uri: String,
+    /// Virtual paths guarded by the unified folder password, in the same view as `root_path`.
+    pub protected_folders: Vec<String>,
+    /// Whether a folder password is set; the hash itself is never sent down.
+    pub has_folder_password: bool,
 }
 
 /// `GET /api/config` — the landing state machine's whole input, and public.
@@ -228,7 +232,7 @@ mod tests {
     #[test]
     fn settings_view_matches_wire_shape() {
         let view: SettingsView = serde_json::from_str(
-            r#"{"siteTitle":"t","siteLogo":"","rootPath":"/photos","publicAccess":false,"streamMode":"proxy","tenant":"tenant-id","clientId":"client-id","hasClientSecret":true,"redirectUri":"https://example/cb"}"#,
+            r#"{"siteTitle":"t","siteLogo":"","rootPath":"/photos","publicAccess":false,"streamMode":"proxy","tenant":"tenant-id","clientId":"client-id","hasClientSecret":true,"redirectUri":"https://example/cb","protectedFolders":["/photos/2024"],"hasFolderPassword":true}"#,
         )
         .unwrap();
         assert_eq!(view.site_title, "t");
@@ -238,10 +242,17 @@ mod tests {
         assert_eq!(view.client_id, "client-id");
         assert!(view.has_client_secret);
         assert_eq!(view.redirect_uri, "https://example/cb");
+        assert_eq!(view.protected_folders, vec!["/photos/2024".to_string()]);
+        assert!(view.has_folder_password);
         let wire = serde_json::to_string(&view).unwrap();
         assert!(wire.contains("\"streamMode\":\"proxy\""), "{wire}");
         assert!(wire.contains("\"hasClientSecret\":true"), "{wire}");
         assert!(wire.contains("\"redirectUri\""), "{wire}");
+        assert!(
+            wire.contains("\"protectedFolders\":[\"/photos/2024\"]"),
+            "{wire}"
+        );
+        assert!(wire.contains("\"hasFolderPassword\":true"), "{wire}");
     }
 
     #[test]

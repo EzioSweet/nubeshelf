@@ -5,8 +5,8 @@ use wasm_bindgen_test::wasm_bindgen_test;
 
 wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
 
-use one_go_frontend::components::theme_toggle::ThemeToggle;
-use one_go_frontend::styles::GlobalTheme;
+use nubeshelf_frontend::components::theme_toggle::ThemeToggle;
+use nubeshelf_frontend::styles::GlobalTheme;
 
 const TOKENS: [&str; 17] = [
     "--bg",
@@ -177,15 +177,15 @@ fn stored_theme() -> Option<String> {
         .local_storage()
         .unwrap()
         .unwrap()
-        .get_item("one-go:theme")
+        .get_item("nubeshelf:theme")
         .unwrap()
 }
 
 fn set_stored_theme(value: Option<&str>) {
     let storage = web_sys::window().unwrap().local_storage().unwrap().unwrap();
     match value {
-        Some(value) => storage.set_item("one-go:theme", value).unwrap(),
-        None => storage.remove_item("one-go:theme").unwrap(),
+        Some(value) => storage.set_item("nubeshelf:theme", value).unwrap(),
+        None => storage.remove_item("nubeshelf:theme").unwrap(),
     }
 }
 

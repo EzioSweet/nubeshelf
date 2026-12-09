@@ -2,7 +2,7 @@
 //!
 //! Two flows share the enrollment state machine Task 3 built: `POST /api/admin/migrate` proves
 //! ownership with the old site password, and `POST /api/admin/recover` redeems a one-time token
-//! minted on the machine itself. Both stage a `PendingEnrollment` behind the `onego_enroll` cookie
+//! minted on the machine itself. Both stage a `PendingEnrollment` behind the `nubeshelf_enroll` cookie
 //! and commit *nothing* until `POST /api/admin/enrollment/confirm` accepts a code from the newly
 //! generated secret — the same two-phase shape the first-run wizard uses.
 //!
@@ -15,14 +15,14 @@ use actix_web::http::header::{self, HeaderMap};
 use actix_web::http::StatusCode;
 use actix_web::web::Data;
 use actix_web::{test as web_test, App};
-use one_go::admin::{
+use nubeshelf::admin::{
     hash_token, issue_recovery_token, store_pending, totp_for_secret, EnrollmentKind,
     PendingEnrollment, ENROLLMENT_TTL_SECS, RECOVERY_TTL_SECS,
 };
-use one_go::store::{Settings, Store};
-use one_go::web::api::unix_now;
-use one_go::web::cookies::{sign_session, verify_session};
-use one_go::{build_app_state_with, AppState};
+use nubeshelf::store::{Settings, Store};
+use nubeshelf::web::api::unix_now;
+use nubeshelf::web::cookies::{sign_session, verify_session};
+use nubeshelf::{build_app_state_with, AppState};
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use wiremock::MockServer;
@@ -41,9 +41,9 @@ const PENDING_KEY: &str = "meta:pending_enrollment";
 const TICKET_KEY: &str = "meta:admin_recovery_ticket";
 const SESSION_COOKIE: &str = "session";
 /// The cookie name the migration/reset/recovery flows use (spec §5.3).
-const ENROLL_COOKIE: &str = "onego_enroll";
+const ENROLL_COOKIE: &str = "nubeshelf_enroll";
 /// The first-run wizard's cookie, which must never unlock these flows.
-const SETUP_COOKIE: &str = "onego_setup";
+const SETUP_COOKIE: &str = "nubeshelf_setup";
 const QR_PREFIX: &str = "data:image/svg+xml;base64,";
 
 /// A distinct directly-connected peer per use, so one test's failure budget is never another's.
@@ -79,7 +79,7 @@ impl Fixture {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = build_app_state_with(
             dir.path(),
-            one_go::graph::OAuthEndpoints { base: server.uri() },
+            nubeshelf::graph::OAuthEndpoints { base: server.uri() },
             format!("{}/v1.0", server.uri()),
             100,
         )
@@ -144,10 +144,11 @@ impl Fixture {
     fn run_cli_recovery(self) -> (Self, String) {
         let Self { state, server, dir } = self;
         drop(state);
-        let token = one_go::cli::recovery(dir.path()).expect("the recovery command issues a token");
+        let token =
+            nubeshelf::cli::recovery(dir.path()).expect("the recovery command issues a token");
         let state = build_app_state_with(
             dir.path(),
-            one_go::graph::OAuthEndpoints { base: server.uri() },
+            nubeshelf::graph::OAuthEndpoints { base: server.uri() },
             format!("{}/v1.0", server.uri()),
             100,
         )
@@ -389,7 +390,7 @@ fn with_cookie(
 async fn send(state: &Data<AppState>, req: web_test::TestRequest) -> Res {
     let state = state.clone();
     let app = web_test::init_service(
-        App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+        App::new().configure(move |cfg| nubeshelf::configure_app(cfg, state.clone())),
     )
     .await;
     let resp = web_test::call_service(&app, req.to_request()).await;
@@ -499,7 +500,7 @@ async fn migrate_refuses_a_wrong_password_and_stages_nothing() {
 }
 
 /// The correct legacy password stages a migration enrollment and hands back a QR behind the
-/// `onego_enroll` cookie. Nothing is committed yet: the instance still has its old password and no
+/// `nubeshelf_enroll` cookie. Nothing is committed yet: the instance still has its old password and no
 /// secret at all.
 #[actix_web::test]
 async fn migrate_stages_a_qr_and_an_enroll_cookie() {
@@ -517,7 +518,7 @@ async fn migrate_stages_a_qr_and_an_enroll_cookie() {
     );
 
     // The cookie: HttpOnly, Lax, path=/, and it dies with the pending record.
-    let cookie = res.cookie(ENROLL_COOKIE).expect("onego_enroll cookie");
+    let cookie = res.cookie(ENROLL_COOKIE).expect("nubeshelf_enroll cookie");
     assert_eq!(cookie.http_only(), Some(true));
     assert_eq!(cookie.same_site(), Some(actix_web::cookie::SameSite::Lax));
     assert_eq!(cookie.path(), Some("/"));
@@ -800,7 +801,7 @@ async fn migrate_is_closed_on_an_enrolled_instance() {
 }
 
 // ============================================================================================
-// The CLI: `one-go admin recovery`
+// The CLI: `nubeshelf admin recovery`
 // ============================================================================================
 
 /// The ticket the CLI leaves behind: the hash and a fifteen-minute deadline, never the token — and
@@ -811,7 +812,7 @@ fn the_cli_stores_only_a_hash_and_bumps_nothing() {
     let dir = tempfile::tempdir().expect("temp dir");
     let before = unix_now();
 
-    let token = one_go::cli::recovery(dir.path()).expect("the recovery command issues a token");
+    let token = nubeshelf::cli::recovery(dir.path()).expect("the recovery command issues a token");
     let after = unix_now();
 
     // The token is a 32-byte base64url value and nothing else was printed with it.
@@ -847,7 +848,7 @@ fn the_cli_stores_only_a_hash_and_bumps_nothing() {
 
     // A second run replaces the first ticket: one ticket at a time, and the newest is the one the
     // operator is still holding.
-    let second = one_go::cli::recovery(dir.path()).expect("a second token");
+    let second = nubeshelf::cli::recovery(dir.path()).expect("a second token");
     assert_ne!(second, token);
     let store = Store::open(dir.path()).expect("reopen again");
     let raw = store.get_str(TICKET_KEY).unwrap().unwrap();
@@ -920,7 +921,7 @@ async fn recover_redeems_a_token_exactly_once() {
         "the staged secret leaked"
     );
     assert!(!text.contains("otpauth"), "the otpauth URI leaked");
-    let cookie = res.cookie(ENROLL_COOKIE).expect("onego_enroll cookie");
+    let cookie = res.cookie(ENROLL_COOKIE).expect("nubeshelf_enroll cookie");
     assert_eq!(cookie.http_only(), Some(true));
     assert_eq!(cookie.path(), Some("/"));
     assert_eq!(
@@ -954,13 +955,13 @@ async fn recover_redeems_a_token_exactly_once() {
 
 /// The environment variable that turns [`recover_crash_child`] into the child of
 /// [`the_redemption_survives_an_unclean_exit`], carrying the data dir to use.
-const RECOVER_CRASH_CHILD_ENV: &str = "ONEGO_RECOVER_CRASH_CHILD";
+const RECOVER_CRASH_CHILD_ENV: &str = "NUBESHELF_RECOVER_CRASH_CHILD";
 
 /// The child half of [`the_redemption_survives_an_unclean_exit`]: issue a token the way the CLI
 /// does, redeem it, then die the way a power cut would — no drop, no flush of the harness's own,
 /// nothing that could stand in for the handler's.
 ///
-/// A no-op unless `ONEGO_RECOVER_CRASH_CHILD` is set, so a normal run of this file runs nothing here.
+/// A no-op unless `NUBESHELF_RECOVER_CRASH_CHILD` is set, so a normal run of this file runs nothing here.
 #[actix_web::test]
 async fn recover_crash_child() {
     let Some(dir) = std::env::var_os(RECOVER_CRASH_CHILD_ENV) else {
@@ -970,11 +971,11 @@ async fn recover_crash_child() {
     // The operator's own order: the CLI writes the ticket while the service is stopped, and the
     // service then starts over the same directory and redeems it. `cli::recovery` opens and closes
     // its store, so sled's exclusive lock is free again by the time the app state is built.
-    let token = one_go::cli::recovery(dir).expect("the recovery command issues a token");
+    let token = nubeshelf::cli::recovery(dir).expect("the recovery command issues a token");
     let state = Data::new(
         build_app_state_with(
             dir,
-            one_go::graph::OAuthEndpoints {
+            nubeshelf::graph::OAuthEndpoints {
                 base: "http://127.0.0.1:1".to_string(),
             },
             "http://127.0.0.1:1/v1.0".to_string(),
@@ -1247,7 +1248,7 @@ async fn a_forged_reset_record_cannot_be_read_or_confirmed() {
     let f = Fixture::new().await;
     f.seed_enrolled().await;
     let token = "a-reset-token-only-a-test-holds";
-    let secret = one_go::admin::new_secret();
+    let secret = nubeshelf::admin::new_secret();
     store_pending(
         &f.state.store,
         &PendingEnrollment {

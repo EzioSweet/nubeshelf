@@ -55,10 +55,11 @@ fn unlock_payload(path: &str, password: &str) -> UnlockPayload {
 
 /// `POST /api/unlock {path, password}` → `{path}`.
 ///
-/// The server resolves the nearest locked ancestor itself and answers with the directory it
-/// actually unlocked, so a caller cannot unlock a directory that carries no `.password`. A
-/// wrong password is 403 `unauthorized`, a path with no lock ancestor is 404 `not_found`, and a
-/// broken `.password` is 502 — all `ApiError`s with the backend's own message.
+/// The server resolves the nearest protected ancestor itself and answers with the directory it
+/// actually unlocked, so a caller cannot unlock a directory that is not protected. A wrong
+/// password is 403 `unauthorized`, and a path under no protected folder (or with no folder
+/// password set) is 404 `not_found`. Unlocking is global: one correct password opens every
+/// protected folder for 7 days — all `ApiError`s carry the backend's own message.
 pub async fn post_unlock(path: &str, password: &str) -> Result<UnlockResponse, ApiError> {
     let body = json_body(&unlock_payload(path, password))?;
     request(Method::Post, "/api/unlock", Some(body)).await

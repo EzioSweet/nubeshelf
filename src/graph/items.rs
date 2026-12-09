@@ -9,13 +9,6 @@ use url::Url;
 
 use crate::util::graph_escape;
 
-/// The `.password` marker file that locks `dir`, as an unescaped path.
-///
-/// The root's marker sits *at* the root, so this yields `/.password`, not `//.password`.
-fn password_of(dir: &str) -> String {
-    format!("{}/.password", dir.trim_end_matches('/'))
-}
-
 use super::{GraphError, TokenManager};
 
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
@@ -254,21 +247,12 @@ impl Graph {
         }))
     }
 
-    pub async fn has_password_file(&self, dir: &str) -> Result<bool, GraphError> {
-        let url = format!("{}?$select=id", self.item_path(&password_of(dir)));
-        match self.get(&url).await {
-            Ok(_) => Ok(true),
-            Err(GraphError::NotFound) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
     /// `{base}/me/drive/root:{escaped}` — a path expression that addresses the item at `path` itself.
     ///
     /// Distinct from [`Graph::drive_path`], whose trailing colon makes the URL address the folder and
-    /// then follow a *navigation property* (`children`, `content`, `thumbnails`). A sibling file such as
-    /// `.password` is not a navigation property: `root:/a/b:/.password` and `root/.password` are both
-    /// rejected by the live service with `invalidRequest`, so anything naming a file must go through here.
+    /// then follow a *navigation property* (`children`, `content`, `thumbnails`). A sibling file is
+    /// not a navigation property: `root:/a/b:/file.txt` and `root/file.txt` are both rejected by the
+    /// live service with `invalidRequest`, so anything naming a file must go through here.
     fn item_path(&self, path: &str) -> String {
         let trimmed = path.trim_end_matches('/');
         if trimmed.is_empty() {

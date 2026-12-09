@@ -18,7 +18,7 @@ pub enum ViewMode {
 pub const DEFAULT_VIEW_MODE: ViewMode = ViewMode::Grid;
 
 /// Namespaced like the theme key, so a shared origin cannot collide.
-pub const VIEW_MODE_STORAGE_KEY: &str = "one-go:viewMode";
+pub const VIEW_MODE_STORAGE_KEY: &str = "nubeshelf:viewMode";
 
 /// True for exactly the two layouts the view renders.
 pub fn is_view_mode(value: Option<&str>) -> bool {
@@ -158,8 +158,8 @@ mod tests {
 
     #[test]
     fn storage_key_is_namespaced_and_distinct() {
-        assert!(VIEW_MODE_STORAGE_KEY.starts_with("one-go:"));
+        assert!(VIEW_MODE_STORAGE_KEY.starts_with("nubeshelf:"));
         assert_ne!(VIEW_MODE_STORAGE_KEY, THEME_STORAGE_KEY);
-        assert_eq!(VIEW_MODE_STORAGE_KEY, "one-go:viewMode");
+        assert_eq!(VIEW_MODE_STORAGE_KEY, "nubeshelf:viewMode");
     }
 }

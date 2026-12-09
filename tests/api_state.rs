@@ -2,8 +2,8 @@ use actix_web::cookie::Cookie;
 use actix_web::http::StatusCode;
 use actix_web::web::Data;
 use actix_web::{test, App};
-use one_go::store::Settings;
-use one_go::{build_app_state_with, AppState};
+use nubeshelf::store::Settings;
+use nubeshelf::{build_app_state_with, AppState};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path as request_path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -23,7 +23,7 @@ impl Fixture {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = build_app_state_with(
             dir.path(),
-            one_go::graph::OAuthEndpoints { base: server.uri() },
+            nubeshelf::graph::OAuthEndpoints { base: server.uri() },
             format!("{}/v1.0", server.uri()),
             100,
         )
@@ -65,9 +65,9 @@ impl Fixture {
 
     fn session(&self) -> String {
         let ver = self.state.store.session_version().expect("session version");
-        one_go::web::cookies::sign_session(
+        nubeshelf::web::cookies::sign_session(
             &self.state.secret,
-            one_go::web::api::unix_now() + 60,
+            nubeshelf::web::api::unix_now() + 60,
             ver,
         )
     }
@@ -123,7 +123,7 @@ impl Res {
 async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
     let state = state.clone();
     let app = test::init_service(
-        App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+        App::new().configure(move |cfg| nubeshelf::configure_app(cfg, state.clone())),
     )
     .await;
     let resp = test::call_service(&app, req.to_request()).await;
@@ -138,12 +138,10 @@ fn children_path(dir: &str) -> String {
     } else {
         format!(
             "/v1.0/me/drive/root:{}:/children",
-            one_go::util::graph_escape(dir)
+            nubeshelf::util::graph_escape(dir)
         )
     }
 }
-
-/// The `.password` existence probe for `dir`, i.e. what `Guard::locked_at` asks the drive.
 
 fn media(id: &str, name: &str, facet: &str) -> Value {
     let mut value = json!({"id": id, "name": name, "file": {"mimeType": "video/mp4"}, "size": 10});

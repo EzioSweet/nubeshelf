@@ -683,19 +683,20 @@ fn admin_settings_style() -> Style {
             cursor: not-allowed;
         }
 
+        /* A plain in-flow row, deliberately not sticky and not
+           full-bleed: the previous sticky strip (negative margins to
+           the card edges, bottom corners rounded) always read as
+           overlapping the 重置认证器 section below it, at rest and
+           while scrolling alike. In-flow with the form's own gap, it
+           cannot overlap anything. */
         & .actions {
             display: flex;
             align-items: center;
             gap: var(--space-3);
-            position: sticky;
-            bottom: 0;
-            /* Negative side margins only: a negative bottom margin would
-               pull the following 重置认证器 section up under this bar. */
-            margin: 0 calc(-1 * var(--space-5));
-            padding: var(--space-3) var(--space-5);
+            padding: var(--space-3) var(--space-4);
+            border-radius: var(--radius-lg);
             background: var(--bg);
             box-shadow: var(--neu-raised-sm);
-            border-radius: 0 0 var(--radius-lg) var(--radius-lg);
         }
 
         & .submit {

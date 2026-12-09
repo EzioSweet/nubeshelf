@@ -608,7 +608,9 @@ mod tests {
         // Untouched: the rebuilt textarea parses back to exactly the stored list.
         let form = settings_form_from_view(&view);
         assert_eq!(form.protected_folders_text, "/a\n/b");
-        assert!(build_settings_payload(&form, &view).protected_folders.is_none());
+        assert!(build_settings_payload(&form, &view)
+            .protected_folders
+            .is_none());
         // Lines are trimmed and blank lines dropped before comparing and sending.
         let mut form = settings_form_from_view(&view);
         form.protected_folders_text = "  /a  \n\n/b\n/c\n".to_string();
@@ -635,14 +637,18 @@ mod tests {
             let mut form = blank_form();
             form.folder_password = blank.to_string();
             assert!(
-                build_settings_payload(&form, &stored()).folder_password.is_none(),
+                build_settings_payload(&form, &stored())
+                    .folder_password
+                    .is_none(),
                 "blank {blank:?} must keep"
             );
         }
         let mut form = blank_form();
         form.folder_password = " pw ".to_string();
         assert_eq!(
-            build_settings_payload(&form, &stored()).folder_password.as_deref(),
+            build_settings_payload(&form, &stored())
+                .folder_password
+                .as_deref(),
             Some(" pw ")
         );
     }

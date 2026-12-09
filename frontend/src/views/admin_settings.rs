@@ -909,8 +909,10 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
     let on_client_id = patch_text(|form, value| form.client_id = value, "clientId");
     let on_client_secret = patch_text(|form, value| form.client_secret = value, "clientSecret");
     let on_redirect_uri = patch_text(|form, value| form.redirect_uri = value, "redirectUri");
-    let on_protected_folders =
-        patch_text(|form, value| form.protected_folders_text = value, "protectedFolders");
+    let on_protected_folders = patch_text(
+        |form, value| form.protected_folders_text = value,
+        "protectedFolders",
+    );
     let on_folder_password =
         patch_text(|form, value| form.folder_password = value, "folderPassword");
 

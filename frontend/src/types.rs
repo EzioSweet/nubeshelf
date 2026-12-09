@@ -248,7 +248,10 @@ mod tests {
         assert!(wire.contains("\"streamMode\":\"proxy\""), "{wire}");
         assert!(wire.contains("\"hasClientSecret\":true"), "{wire}");
         assert!(wire.contains("\"redirectUri\""), "{wire}");
-        assert!(wire.contains("\"protectedFolders\":[\"/photos/2024\"]"), "{wire}");
+        assert!(
+            wire.contains("\"protectedFolders\":[\"/photos/2024\"]"),
+            "{wire}"
+        );
         assert!(wire.contains("\"hasFolderPassword\":true"), "{wire}");
     }
 

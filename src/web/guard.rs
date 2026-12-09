@@ -36,7 +36,10 @@ fn first_protected_ancestor(path: &str, protected: &[String]) -> Option<String> 
     let path = normalized(path);
     // `parent_dirs` lists ancestors shallow-first; reversed, the walk is deepest-first with
     // `path` itself (checked first, above) and `/` last.
-    let mut candidates = parent_dirs(&path).into_iter().rev().collect::<Vec<String>>();
+    let mut candidates = parent_dirs(&path)
+        .into_iter()
+        .rev()
+        .collect::<Vec<String>>();
     candidates.insert(0, path);
     candidates
         .into_iter()

@@ -171,8 +171,7 @@ impl Fixture {
     /// at version 1 (the version the minted unlock cookie below carries).
     async fn protect(&self, folders: &[&str]) {
         let mut settings = self.state.settings.read().await.clone();
-        settings.protected_folders =
-            folders.iter().map(|folder| folder.to_string()).collect();
+        settings.protected_folders = folders.iter().map(|folder| folder.to_string()).collect();
         settings.folder_password_hash = nubeshelf::store::hash_folder_password("pw");
         settings.folder_password_version = 1;
         *self.state.settings.write().await = settings.clone();

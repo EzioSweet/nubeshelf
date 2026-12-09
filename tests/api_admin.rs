@@ -282,8 +282,7 @@ impl Fixture {
     /// Seeds folder protection in the in-memory settings: `folders` guarded by one password.
     async fn protect(&self, folders: &[&str]) {
         let mut settings = self.state.settings.read().await.clone();
-        settings.protected_folders =
-            folders.iter().map(|folder| folder.to_string()).collect();
+        settings.protected_folders = folders.iter().map(|folder| folder.to_string()).collect();
         settings.folder_password_hash = nubeshelf::store::hash_folder_password("pw");
         settings.folder_password_version = 1;
         *self.state.settings.write().await = settings.clone();

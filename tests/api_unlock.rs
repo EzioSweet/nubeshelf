@@ -28,9 +28,7 @@ impl Fixture {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = build_app_state_with(
             dir.path(),
-            OAuthEndpoints {
-                base: server.uri(),
-            },
+            OAuthEndpoints { base: server.uri() },
             format!("{}/v1.0", server.uri()),
             100,
         )
@@ -90,8 +88,7 @@ impl Fixture {
     /// state `PUT /api/settings` publishes; the PUT path itself has its own test below.
     async fn protect(&self, folders: &[&str], password: &str) {
         let mut settings = self.state.settings.read().await.clone();
-        settings.protected_folders =
-            folders.iter().map(|folder| folder.to_string()).collect();
+        settings.protected_folders = folders.iter().map(|folder| folder.to_string()).collect();
         settings.folder_password_hash = hash_folder_password(password);
         settings.folder_password_version = SEEDED_VERSION;
         *self.state.settings.write().await = settings.clone();
@@ -101,8 +98,7 @@ impl Fixture {
     /// Seeds a protected list with *no* password set: protection must stay inactive.
     async fn protect_list_only(&self, folders: &[&str]) {
         let mut settings = self.state.settings.read().await.clone();
-        settings.protected_folders =
-            folders.iter().map(|folder| folder.to_string()).collect();
+        settings.protected_folders = folders.iter().map(|folder| folder.to_string()).collect();
         settings.folder_password_hash = String::new();
         settings.folder_password_version = 0;
         *self.state.settings.write().await = settings.clone();
@@ -606,10 +602,7 @@ async fn put_settings_configures_protection_that_then_unlocks() {
         .await;
     assert_eq!(saved.status, StatusCode::OK, "{}", saved.json());
     // Normalized, deduped and sorted on the way in; the hash itself is never on the wire.
-    assert_eq!(
-        saved.json()["protectedFolders"],
-        json!(["/a", "/photos"])
-    );
+    assert_eq!(saved.json()["protectedFolders"], json!(["/a", "/photos"]));
     assert_eq!(saved.json()["hasFolderPassword"], true);
     assert_eq!(f.state.settings.read().await.folder_password_version, 1);
 

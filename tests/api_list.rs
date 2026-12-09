@@ -89,8 +89,7 @@ impl Fixture {
     /// `sign_unlock` call sites below mint cookies for.
     async fn protect(&self, folders: &[&str]) {
         let mut settings = self.state.settings.read().await.clone();
-        settings.protected_folders =
-            folders.iter().map(|folder| folder.to_string()).collect();
+        settings.protected_folders = folders.iter().map(|folder| folder.to_string()).collect();
         settings.folder_password_hash = hash_folder_password("pw");
         settings.folder_password_version = 1;
         *self.state.settings.write().await = settings.clone();

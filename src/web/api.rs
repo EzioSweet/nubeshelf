@@ -317,7 +317,11 @@ fn cleared_session_cookie(req: &HttpRequest) -> Cookie<'static> {
 fn unlock_cookie(state: &AppState, req: &HttpRequest, ver: u64) -> Cookie<'static> {
     cookie_builder(
         UNLOCK_COOKIE,
-        sign_unlock(&state.secret, unix_now().saturating_add(COOKIE_TTL_SECS), ver),
+        sign_unlock(
+            &state.secret,
+            unix_now().saturating_add(COOKIE_TTL_SECS),
+            ver,
+        ),
         req,
         COOKIE_TTL_SECS,
     )
@@ -2148,7 +2152,11 @@ pub async fn unlock(
 
     state.auth_rate_limiter.record_success(&scope);
     Ok(HttpResponse::Ok()
-        .cookie(unlock_cookie(&state, &req, settings.folder_password_version))
+        .cookie(unlock_cookie(
+            &state,
+            &req,
+            settings.folder_password_version,
+        ))
         .json(json!({ "path": locked })))
 }
 
@@ -2493,12 +2501,8 @@ pub async fn search(
             Some(locked) => *locked,
             None => {
                 let locked = active
-                    && crate::web::guard::locked_at(
-                        &parent,
-                        &settings.protected_folders,
-                        unlocked,
-                    )
-                    .is_some();
+                    && crate::web::guard::locked_at(&parent, &settings.protected_folders, unlocked)
+                        .is_some();
                 locked_by_parent.insert(parent, locked);
                 locked
             }

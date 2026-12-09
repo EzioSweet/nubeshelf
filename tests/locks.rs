@@ -16,7 +16,10 @@ fn list(paths: &[&str]) -> Vec<String> {
 /// Spec case 1: the only protection sits on an ancestor, so every path below it is locked by it.
 #[test]
 fn locked_at_reports_the_locking_ancestor() {
-    assert_eq!(locked_at("/a/b", &list(&["/a"]), false), Some("/a".to_string()));
+    assert_eq!(
+        locked_at("/a/b", &list(&["/a"]), false),
+        Some("/a".to_string())
+    );
     assert_eq!(
         nearest_protected("/a/b", &list(&["/a"])),
         Some("/a".to_string())
@@ -26,7 +29,10 @@ fn locked_at_reports_the_locking_ancestor() {
 /// A protected folder locks itself, not only its contents.
 #[test]
 fn dir_with_its_own_protection_is_locked() {
-    assert_eq!(locked_at("/a", &list(&["/a"]), false), Some("/a".to_string()));
+    assert_eq!(
+        locked_at("/a", &list(&["/a"]), false),
+        Some("/a".to_string())
+    );
 }
 
 /// A `.password`-era root lock becomes a `/` list entry, which protects the whole drive.

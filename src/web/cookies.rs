@@ -154,10 +154,12 @@ mod tests {
         assert!(verify_unlock(b"k", &old_shape, 999).is_none());
         // Missing `ver`, and unknown extra fields, are likewise rejected.
         assert!(verify_unlock(b"k", &sign(b"k", r#"unlock:{"exp":1000}"#), 999).is_none());
-        assert!(
-            verify_unlock(b"k", &sign(b"k", r#"unlock:{"exp":1000,"ver":1,"x":2}"#), 999)
-                .is_none()
-        );
+        assert!(verify_unlock(
+            b"k",
+            &sign(b"k", r#"unlock:{"exp":1000,"ver":1,"x":2}"#),
+            999
+        )
+        .is_none());
     }
 
     #[test]

@@ -176,8 +176,12 @@ fn parse_folder_password_hash(stored: &str) -> Option<(u32, Vec<u8>, Vec<u8>)> {
     if iterations == 0 {
         return None;
     }
-    let salt = base64::engine::general_purpose::STANDARD.decode(parts.next()?).ok()?;
-    let expected = base64::engine::general_purpose::STANDARD.decode(parts.next()?).ok()?;
+    let salt = base64::engine::general_purpose::STANDARD
+        .decode(parts.next()?)
+        .ok()?;
+    let expected = base64::engine::general_purpose::STANDARD
+        .decode(parts.next()?)
+        .ok()?;
     if parts.next().is_some() || expected.len() != FOLDER_PASSWORD_DK_LEN {
         return None;
     }
@@ -188,9 +192,14 @@ fn parse_folder_password_hash(stored: &str) -> Option<(u32, Vec<u8>, Vec<u8>)> {
 /// block counter 1 is the whole computation). Hand-rolled on the `hmac` + `sha2` crates already in
 /// the tree rather than a new dependency; the `U_1 = PRF(P, S || INT(1))` construction is the
 /// standard one.
-fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; FOLDER_PASSWORD_DK_LEN] {
+fn pbkdf2_hmac_sha256(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> [u8; FOLDER_PASSWORD_DK_LEN] {
     fn prf(password: &[u8], message: &[u8]) -> [u8; 32] {
-        let mut mac = Hmac::<Sha256>::new_from_slice(password).expect("hmac accepts any key length");
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(password).expect("hmac accepts any key length");
         mac.update(message);
         mac.finalize().into_bytes().into()
     }
@@ -714,10 +723,7 @@ mod tests {
             redirect_uri: "https://drive.example/callback".into(),
         };
         let encoded = serde_json::to_string(&saved).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Settings>(&encoded).unwrap(),
-            saved
-        );
+        assert_eq!(serde_json::from_str::<Settings>(&encoded).unwrap(), saved);
     }
 
     #[test]

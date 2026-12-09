@@ -269,8 +269,8 @@ async fn image_buttons_and_keyboard_replace_through_same_sequence() {
 
     let src = img_src(&root);
     assert!(
-        src.contains("/api/preview") && src.contains("a.jpg"),
-        "image must come from /api/preview: {src}"
+        src.contains("/api/stream") && src.contains("a.jpg"),
+        "image must come from /api/stream: {src}"
     );
     let text = root.text_content().unwrap_or_default();
     assert!(text.contains("1 / 3"), "position caption missing: {text}");
@@ -442,7 +442,7 @@ async fn heart_disabled_when_listing_has_no_item_id() {
 }
 
 #[wasm_bindgen_test]
-async fn escape_closes_preview_not_panel_underneath() {
+async fn escape_closes_panel_not_preview() {
     let (root, _nav, closes, panels_slot, handle) =
         mount_harness("viewer-esc-layer-root", image_items(), "/相册/a.jpg", false);
     ticks(20).await;
@@ -451,10 +451,11 @@ async fn escape_closes_preview_not_panel_underneath() {
         .unwrap()
         .is_some());
 
-    // Open the panel *after* the preview: the preview's capture listener was
-    // bound first, and the overlay (z 20) sits above the panel (z 15), so
-    // Escape belongs to the preview; the panel underneath stays open for the
-    // next press.
+    // Open the panel while the preview is up (the audio-bar flow reaches
+    // the same coexistence with no scrim in the way). The old product's
+    // rule — kept here — is explicit deferral: the panel owns Escape even
+    // though the overlay's z-index is higher, so the first press closes
+    // only the panel and the preview stays.
     let panels = panels_slot
         .borrow()
         .as_ref()
@@ -470,34 +471,31 @@ async fn escape_closes_preview_not_panel_underneath() {
 
     dispatch_keydown("Escape");
     ticks(20).await;
-    assert_eq!(closes.get(), 1, "first Escape must close the preview");
+    assert_eq!(closes.get(), 0, "first Escape must not close the preview");
     assert!(
         root.query_selector("section[aria-label=\"a.jpg\"]")
             .unwrap()
-            .is_none(),
-        "preview must be gone after Escape"
-    );
-    assert_eq!(
-        panels.current(),
-        Some(PanelKind::Favorites),
-        "Escape must not also close the panel underneath"
-    );
-    assert!(root
-        .query_selector("section[aria-label=\"收藏\"]")
-        .unwrap()
-        .is_some());
-
-    dispatch_keydown("Escape");
-    ticks(20).await;
-    assert_eq!(
-        closes.get(),
-        1,
-        "second Escape must not re-close the preview"
+            .is_some(),
+        "preview must stay open behind the panel"
     );
     assert_eq!(
         panels.current(),
         None,
-        "second Escape closes the panel now on top"
+        "first Escape closes the panel that owns the key"
+    );
+    assert!(root
+        .query_selector("section[aria-label=\"收藏\"]")
+        .unwrap()
+        .is_none());
+
+    dispatch_keydown("Escape");
+    ticks(20).await;
+    assert_eq!(closes.get(), 1, "second Escape closes the preview");
+    assert!(
+        root.query_selector("section[aria-label=\"a.jpg\"]")
+            .unwrap()
+            .is_none(),
+        "preview must be gone after the panel has closed"
     );
     handle.destroy();
     ticks(10).await;

@@ -26,21 +26,23 @@
 //!   which re-renders this component in place — cannot leave the page
 //!   scrollable under a full-screen frame, nor locked after the last close.
 //!   The audio bar is excluded: it leaves the page usable.
-//! - a **fullscreen check** on Escape: leaving element fullscreen comes
-//!   first, closing second, the convention every media control follows.
+//! - a **fullscreen check** on Escape (after the panel deferral below):
+//!   leaving element fullscreen comes first, closing second, the
+//!   convention every media control follows.
 //!
 //! ### Escape layering against the navbar panels
 //!
-//! The overlay sits at z-index 20, the panels at 15 (pinned by the layer
-//! test), so when both are mounted the preview is the topmost layer and
-//! Escape belongs to it: the handler closes the preview and calls
-//! `stopImmediatePropagation`, so a panel listener bound *after* this one
-//! (the panel opened later — the only coexistence the app's own flows
-//! produce, since a panel row click closes the panel before it navigates)
-//! never hears the press. One press closes the file; the next reaches the
-//! panel underneath. This reverses the old Solid defer-to-panel check,
-//! which rested on the panel being topmost — a premise its own z-indexes
-//! contradict.
+//! When a navbar panel is open, the panel owns Escape — by explicit
+//! deferral, exactly as the old `ViewerOverlay.tsx` did, NOT by z-index
+//! (the overlay's 20 sits *above* the panels' 15, pinned by the layer
+//! test, yet the panel still gets the key). The handler reads a
+//! `panel_open` flag refreshed from `PanelStore` every render; while a
+//! panel is open it returns on Escape without closing the preview and
+//! without stopping propagation, so the panel's own capture handler
+//! closes it and the file behind stays up — one press closes the panel,
+//! the next closes the preview. That coexistence is reachable today: the
+//! audio bar has no scrim, so an admin can open a track and a panel at
+//! once, and the track keeps playing while the panel closes.
 //!
 //! ### Side effects on open
 //!
@@ -67,6 +69,7 @@ use yew::prelude::*;
 use crate::api::download_url;
 use crate::components::favorite_button::FavoriteButton;
 use crate::lib::path::{child_path, display_name, same_name};
+use crate::state::panel::PanelStore;
 use crate::state::recent::touch_recent;
 use crate::types::Item;
 
@@ -108,6 +111,9 @@ struct KeyHandler {
     path: String,
     dir: String,
     items: Vec<Item>,
+    /// A navbar panel is open: Escape belongs to it (explicit deferral —
+    /// see the module docs). Refreshed from `PanelStore` every render.
+    panel_open: bool,
     on_navigate: Callback<String>,
     on_close: Callback<()>,
 }
@@ -332,6 +338,11 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
     let name = display_name(&props.path).to_string();
     let is_bar = kind == ViewerKind::Audio;
 
+    // Whether a navbar panel is open, read through the context directly
+    // rather than requiring it: without a provider there are no panels,
+    // so "a panel is open" is simply no.
+    let panel_open = use_context::<PanelStore>().is_some_and(|panels| panels.current().is_some());
+
     // The keydown handler's inputs, refreshed below on every render.
     let handler = {
         let initial = KeyHandler {
@@ -339,6 +350,7 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
             path: props.path.clone(),
             dir: props.dir.clone(),
             items: props.items.clone(),
+            panel_open,
             on_navigate: props.on_navigate.clone(),
             on_close: props.on_close.clone(),
         };
@@ -351,6 +363,7 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
         slot.path = props.path.clone();
         slot.dir = props.dir.clone();
         slot.items = props.items.clone();
+        slot.panel_open = panel_open;
         slot.on_navigate = props.on_navigate.clone();
         slot.on_close = props.on_close.clone();
     }
@@ -363,11 +376,19 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
                 let handler = handler.borrow().clone();
                 match event.key().as_str() {
                     "Escape" => {
+                        // Panel first: while a navbar panel is open it owns
+                        // Escape (the old shell's explicit deferral). Return
+                        // without closing and without stopping propagation,
+                        // so the panel's own capture handler closes it and
+                        // the preview behind stays up. This check precedes
+                        // the fullscreen check, as it did in the old order.
+                        if handler.panel_open {
+                            return;
+                        }
                         // Fullscreen first, close second. Either way the
                         // press is consumed here: `stopImmediatePropagation`
-                        // keeps a later-bound panel listener on the same
-                        // target from hearing it (see the module docs on
-                        // layering), and `stopPropagation` keeps it from
+                        // keeps any later listener on the same target from
+                        // hearing it, and `stopPropagation` keeps it from
                         // reaching anything inside the stage.
                         let consumed = exit_fullscreen_if_active();
                         event.stop_immediate_propagation();

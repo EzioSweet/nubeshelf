@@ -2,8 +2,13 @@
 //! directory.
 //!
 //! A port of the old Solid `ImageLightbox.tsx`. The picture comes from
-//! `/api/preview` (the always-proxied, always-inline endpoint — the brief's
-//! Step 3 ruling for images; the PDF iframe uses the same URL builder). The
+//! `/api/stream` (`stream_url`, as the old lightbox used): in the default
+//! `redirect` mode the browser fetches it straight from Microsoft's CDN,
+//! and in `proxy` mode the server relays the bytes. `/api/preview` is
+//! deliberately NOT used here — it downgrades `image/svg+xml` to
+//! `text/plain` + nosniff, so a listing-tagged SVG could never render as
+//! a picture (and it always proxies). It stays the PDF iframe's endpoint.
+//! The
 //! arrows are the shell's business: this component is handed `on_prev` /
 //! `on_next` and knows nothing about the listing, so the sequence rule
 //! (`next_image`) lives in one place and the same buttons serve the keyboard.
@@ -16,7 +21,7 @@ use stylist::css;
 use stylist::Style;
 use yew::prelude::*;
 
-use crate::api::preview_url;
+use crate::api::stream_url;
 
 #[derive(Properties, PartialEq)]
 pub struct ImageLightboxProps {
@@ -119,7 +124,7 @@ pub fn image_lightbox(props: &ImageLightboxProps) -> Html {
         html! { <p class="error">{ "图片无法加载，可能是目录已加锁或文件已删除。" }</p> }
     } else {
         html! {
-            <img class="image" src={preview_url(&props.path)} alt={props.path.clone()} onerror={on_error} />
+            <img class="image" src={stream_url(&props.path)} alt={props.path.clone()} onerror={on_error} />
         }
     };
 

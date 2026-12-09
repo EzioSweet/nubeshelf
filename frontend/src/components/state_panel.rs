@@ -276,12 +276,14 @@ fn east_offset_minutes() -> i32 {
 /// the reason the preview overlay learned the same lesson: nothing inside a
 /// freshly opened panel has focus, so an element-scoped listener would miss
 /// every press. `stopPropagation` keeps the key from reaching anything
-/// under the panel. When a preview is also mounted, the preview is the
-/// topmost layer (z-index 20 against this panel's 15): its capture handler
-/// was bound first and closes the preview with `stopImmediatePropagation`,
-/// so one press closes the file and the next reaches this panel. (The old
-/// Solid overlay deferred to the panel instead, on the premise that the
-/// panel was topmost — its own z-indexes say otherwise.) The panel is only
+/// under the panel. When a preview is also mounted, the preview's own
+/// capture handler defers by design: it reads the shared panel state and,
+/// while a panel is open, returns on Escape without closing the preview
+/// or stopping propagation — so this handler, running after it, closes
+/// the panel and the file behind stays up. The deferral is explicit, not
+/// a z-index consequence (the overlay's 20 sits above this panel's 15);
+/// it is what lets an audio bar keep playing under an open panel. The
+/// panel is only
 /// ever mounted while open (every wrapper gates on `open`), so this
 /// component's existence is the condition.
 #[function_component(PanelShell)]

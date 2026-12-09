@@ -271,6 +271,52 @@ describe("the reset flow can be started, confirmed, and cannot pretend to be can
   });
 });
 
+describe("a failed confirm keeps the QR unless the record is genuinely gone", () => {
+  /**
+   * The defect this suite exists for: `AdminSettings.confirmReset` cleared `resetEnrollment` when
+   * `reason.code === "unauthorized"` — and `unauthorized` is exactly what the backend answers for a
+   * *wrong* code (`ApiError::unauthorized("动态码错误")`, `src/web/api.rs`). One mistyped digit in the
+   * most error-prone field on the page therefore unmounted the QR, and this page has no way to show it
+   * again (`GET /api/admin/enrollment` is deliberately not called from it). The admin was left with
+   * 动态码错误, no QR, and a `409` on every retry until the ~15-minute record expired.
+   *
+   * The rule now lives in `keepsQrOnFailure` (`api/admin.ts`), table-tested in `admin.test.ts` — wrong or
+   * replayed code keeps the QR, an expired record drops it, an unknown code keeps it. These assertions are
+   * about the *wiring*, because the bug was an error-code branch and no behavioural test in this
+   * DOM-less suite could see it: an inline `|| reason.code === "unauthorized"` reads perfectly.
+   *
+   * `AdminLogin` carried the identical arm for migration and recovery, where the asymmetry is even
+   * sharper — a recovery token is one-time, so a lost QR is not recoverable by retrying the proof.
+   */
+  const cases = [
+    ["AdminSettings", "./views/AdminSettings.tsx"],
+    ["AdminLogin", "./views/AdminLogin.tsx"],
+  ] as const;
+
+  for (const [name, path] of cases) {
+    it(`${name} asks the predicate instead of comparing the code inline`, () => {
+      const view = read(new URL(path, import.meta.url));
+      expect(view).toContain("keepsQrOnFailure(");
+      // Negated: the predicate answers "keep", the arm clears the QR. The polarity is half the rule — a
+      // dropped `!` would invert it while still calling the predicate.
+      expect(view).toContain("!keepsQrOnFailure(");
+      // Comments are stripped by `read`, so this is the code, not the prose explaining the codes.
+      expect(view).not.toContain('"unauthorized"');
+    });
+  }
+
+  it("keeps the two pages on one rule rather than two copies of it", () => {
+    // Both import it from `api/admin.ts` — the module that already documents these codes — so neither can
+    // grow a private version of the decision.
+    const adminApi = read(new URL("./api/admin.ts", import.meta.url));
+    expect(adminApi).toMatch(/export function keepsQrOnFailure\(/);
+    for (const [, path] of cases) {
+      const view = read(new URL(path, import.meta.url));
+      expect(view).toContain("keepsQrOnFailure,");
+    }
+  });
+});
+
 describe("the panel shell grew no settings-only shape", () => {
   /**
    * `PanelShell`'s `wide` prop and `StatePanel.module.scss`'s `.wide` / `.formBody` existed for one

@@ -112,3 +112,31 @@ export function startOtpReset(currentCode: string): Promise<Enrollment> {
     body: JSON.stringify({ currentCode }),
   });
 }
+
+/**
+ * Whether a failed enrollment confirm should leave its QR on screen.
+ *
+ * The QR is the only on-screen copy of the new secret, and no screen here can ask for it again: the reset
+ * page deliberately does not call `GET /api/admin/enrollment` (it cannot tell which flow's record it would
+ * receive), and a migration or recovery replaces its proof with a fresh, one-time one. So clearing the QR
+ * is the destructive answer, and only a code that *says* the record is unrecoverable may give it.
+ *
+ * There is exactly one such code:
+ *
+ * - `enrollment_expired` — the record timed out; every further confirm can only fail, so the start screen
+ *   is the honest place to be.
+ *
+ * Everything else keeps the QR: a wrong code (`unauthorized`), a correct code whose 30-second step was
+ * already spent (`otp_replayed`), a throttled attempt (`rate_limited`), and any code this build has never
+ * heard of — the default has to be the forgiving side, because being wrong in that direction costs one
+ * retry while being wrong in the other loses the enrollment for ~15 minutes.
+ *
+ * That forgiveness is a conscious trade for one ambiguous code. The backend answers a bare `401
+ * unauthorized` both for a *wrong* code on a live record (`ApiError::unauthorized("动态码错误")`) and for
+ * no live record at all, and nothing on the wire distinguishes the two. Keeping a QR whose record is gone
+ * costs a failed retry; dropping a QR whose record is alive costs the reset. The cheaper mistake wins, and
+ * `admin.test.ts` pins the table.
+ */
+export function keepsQrOnFailure(code: string): boolean {
+  return code !== "enrollment_expired";
+}

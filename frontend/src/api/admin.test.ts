@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   confirmAdminEnrollment,
   getAdminEnrollment,
+  keepsQrOnFailure,
   migrateLegacy,
   postAdminLogin,
   recoverAdmin,
@@ -238,5 +239,46 @@ describe("postAdminLogin", () => {
     };
     expect(error.code).toBe("bad_request");
     expect(error.message).toBe("实例尚未初始化，请先完成初始化");
+  });
+});
+
+describe("keepsQrOnFailure", () => {
+  /**
+   * The one decision a confirm failure makes: does the QR stay on screen?
+   *
+   * Getting it wrong in the `true` direction costs a failed retry and a `409` explanation. Getting it
+   * wrong in the `false` direction costs the *enrollment*: the QR is the only on-screen copy of the new
+   * secret, and neither `AdminSettings` (deliberately) nor a migration/recovery screen can ask the backend
+   * to show it again without the pending record. So every code keeps it except the one that says the
+   * record is already unrecoverable.
+   */
+  const cases: Array<[string, boolean, string]> = [
+    ["unauthorized", true, "a wrong code on a live record, and also what a missing record answers"],
+    ["otp_replayed", true, "the code was correct and its 30-second step was already spent"],
+    ["enrollment_expired", false, "the record is gone, and no confirm can rescue it"],
+    ["bad_request", true, "a code this page has no opinion about"],
+    ["rate_limited", true, "the credential was not even looked at, so the record is untouched"],
+    ["", true, "no code at all must still not destroy the only copy of the secret"],
+    ["enrollment_expired_and_then_some", true, "only the exact code counts, not a lookalike"],
+  ];
+
+  for (const [code, keeps, why] of cases) {
+    it(`${code === "" ? "(empty)" : code} → ${keeps ? "keep" : "drop"} — ${why}`, () => {
+      expect(keepsQrOnFailure(code)).toBe(keeps);
+    });
+  }
+
+  it("accepts the ambiguity in `unauthorized` and errs on the forgiving side", () => {
+    /**
+     * The backend answers a bare `401 unauthorized` for two different situations: a *wrong* code on a live
+     * record (`ApiError::unauthorized("动态码错误")`, `src/web/api.rs`) and no live record at all. Nothing
+     * on the wire separates them, so this predicate cannot either.
+     *
+     * The trade is not symmetric. Keeping the QR on a dead record costs one more failed confirm. Dropping
+     * it on a live record costs the enrollment: the admin is left with 动态码错误, no QR, and a `409` on
+     * every retry until the ~15-minute record expires. This test is the record of that choice, so a later
+     * "simplification" back to an inline comparison has to argue with it.
+     */
+    expect(keepsQrOnFailure("unauthorized")).toBe(true);
   });
 });

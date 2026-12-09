@@ -5,6 +5,7 @@ import { ApiError } from "../api/client";
 import {
   confirmAdminEnrollment,
   getAdminEnrollment,
+  keepsQrOnFailure,
   migrateLegacy,
   postAdminLogin,
   recoverAdmin,
@@ -166,7 +167,10 @@ export function AdminLogin(props: AdminLoginProps): JSX.Element {
    * Confirms the staged enrollment, then re-reads the config.
    *
    * A failed confirm keeps the QR on screen: the code was wrong, not the enrollment — except for an
-   * expired one, which no confirm can rescue, and whose message says so.
+   * expired one, which no confirm can rescue, and whose message says so. `keepsQrOnFailure` owns that
+   * rule, so this page and 管理员设置 cannot drift; here the stakes are at their highest, because a
+   * recovery's proof is a one-time token and a QR thrown away is one the owner may not be able to stage
+   * again at all.
    */
   async function confirm(enrollmentCode: string): Promise<void> {
     setBusy(true);
@@ -179,7 +183,7 @@ export function AdminLogin(props: AdminLoginProps): JSX.Element {
       setError(describe(reason, "确认失败，请重试"));
       // A record that is gone cannot be confirmed again, so the page goes back to a start screen rather
       // than leaving the owner in front of a QR whose confirm can only fail.
-      if (reason instanceof ApiError && (reason.code === "enrollment_expired" || reason.code === "unauthorized")) {
+      if (reason instanceof ApiError && !keepsQrOnFailure(reason.code)) {
         setEnrollment(null);
       }
     } finally {

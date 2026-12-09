@@ -1,7 +1,7 @@
 import { createMemo, createSignal, For, onMount, Show, type Accessor, type JSX } from "solid-js";
 import { A } from "@solidjs/router";
 
-import { confirmAdminEnrollment, startOtpReset } from "../api/admin";
+import { confirmAdminEnrollment, keepsQrOnFailure, startOtpReset } from "../api/admin";
 import { ApiError } from "../api/client";
 import {
   buildSettingsPayload,
@@ -273,7 +273,9 @@ export function AdminSettings(props: AdminSettingsProps): JSX.Element {
    * The commit bumps the session version, so every other browser's cookie dies at that moment — which is
    * why the notice says so rather than leaving the admin to discover it on their phone. A failed confirm
    * keeps the QR on screen (the code was wrong, not the enrollment) except for an expired record, which no
-   * confirm can rescue.
+   * confirm can rescue — and which is the *only* code that may clear it, because this page cannot show that
+   * QR again. `keepsQrOnFailure` owns that rule and `admin.test.ts` pins it, so a mistyped digit costs a
+   * retry rather than the enrollment.
    */
   async function confirmReset(code: string): Promise<void> {
     setResetBusy(true);
@@ -285,7 +287,7 @@ export function AdminSettings(props: AdminSettingsProps): JSX.Element {
       await props.refreshConfig();
     } catch (reason: unknown) {
       setResetError(describeReset(reason, "确认失败，请重试"));
-      if (reason instanceof ApiError && (reason.code === "enrollment_expired" || reason.code === "unauthorized")) {
+      if (reason instanceof ApiError && !keepsQrOnFailure(reason.code)) {
         setResetEnrollment(null);
       }
     } finally {

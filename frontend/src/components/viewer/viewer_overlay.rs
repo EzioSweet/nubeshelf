@@ -55,6 +55,8 @@ use crate::types::Item;
 
 use crate::state::progress::watched_label;
 
+use crate::components::flat_icon::{FlatIcon, FlatIconKind};
+
 use super::audio_bar::AudioBar;
 use super::image_lightbox::ImageLightbox;
 use super::image_nav::{image_sequence, next_image};
@@ -292,6 +294,32 @@ fn viewer_overlay_style() -> Style {
             box-shadow: var(--neu-recessed);
         }
 
+        & .unsupported {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: var(--space-3);
+            padding: var(--space-6);
+            color: var(--muted);
+            text-align: center;
+        }
+
+        & .unsupported p {
+            margin: 0;
+        }
+
+        & .unsupported-icon {
+            color: var(--text-faint);
+            font-size: 3rem;
+            line-height: 1;
+        }
+
+        & .unsupported-title {
+            color: var(--text);
+            font-size: 1rem;
+            font-weight: 500;
+        }
+
         "##
     ))
     .expect("built-in component stylesheet must parse")
@@ -304,12 +332,15 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
     // Everything the stage and caption say is derived from the listing
     // entry this path names — or, failing that, from the suffix.
     let entry = find_item(&props.items, &props.path);
-    let kind = match &entry {
-        // A folder entry the query somehow names: the old shell fell back
-        // to text rather than the suffix, and so does this one.
-        Some(entry) => viewer_for(entry).unwrap_or(ViewerKind::Text),
+    // `None` is a file with no viewer (an archive or an unrecognised
+    // suffix, by entry or by deep-link path): the stage below says so
+    // and offers the header's download instead of a text reading.
+    let kind_opt = match &entry {
+        Some(entry) => viewer_for(entry),
         None => viewer_for_path(&props.path),
     };
+    let supported = kind_opt.is_some();
+    let kind = kind_opt.unwrap_or(ViewerKind::Text);
     let name = display_name(&props.path).to_string();
     let is_bar = kind == ViewerKind::Audio;
 
@@ -494,47 +525,59 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
         };
     }
 
-    let stage = match kind {
-        ViewerKind::Image => {
-            let on_prev = if has_neighbours {
-                Some(step_callback(-1))
-            } else {
-                None
-            };
-            let on_next = if has_neighbours {
-                Some(step_callback(1))
-            } else {
-                None
-            };
-            html! {
-                <ImageLightbox
-                    path={props.path.clone()}
-                    {on_prev}
-                    {on_next}
-                />
+    let stage = if !supported {
+        html! {
+            <div class="unsupported">
+                <span class="unsupported-icon" aria-hidden="true">
+                    <FlatIcon kind={FlatIconKind::File} />
+                </span>
+                <p class="unsupported-title">{ "此文件类型暂不支持预览" }</p>
+                <p>{ "可以使用右上角的下载按钮保存到本地，用对应的程序打开。" }</p>
+            </div>
+        }
+    } else {
+        match kind {
+            ViewerKind::Image => {
+                let on_prev = if has_neighbours {
+                    Some(step_callback(-1))
+                } else {
+                    None
+                };
+                let on_next = if has_neighbours {
+                    Some(step_callback(1))
+                } else {
+                    None
+                };
+                html! {
+                    <ImageLightbox
+                        path={props.path.clone()}
+                        {on_prev}
+                        {on_next}
+                    />
+                }
             }
-        }
-        // The native player, keyed by path so a switch unmounts the old
-        // one (report → pause) before the new one mounts. No dynamic
-        // chunk is loaded here.
-        ViewerKind::Video => {
-            html! {
-                <VideoPlayer
-                    key={props.path.clone()}
-                    path={props.path.clone()}
-                    item_id={player_id.clone()}
-                    progress={saved_progress}
-                    admin_authenticated={props.admin_authenticated}
-                />
+            // The native player, keyed by path so a switch unmounts the old
+            // one (report → pause) before the new one mounts. No dynamic
+            // chunk is loaded here.
+            ViewerKind::Video => {
+                html! {
+                    <VideoPlayer
+                        key={props.path.clone()}
+                        path={props.path.clone()}
+                        item_id={player_id.clone()}
+                        progress={saved_progress}
+                        admin_authenticated={props.admin_authenticated}
+                    />
+                }
             }
+            ViewerKind::Pdf => {
+                html! { <PdfPreview path={props.path.clone()} /> }
+            }
+            ViewerKind::Text => {
+                html! { <TextPreview path={props.path.clone()} /> }
+            }
+            ViewerKind::Audio => Html::default(),
         }
-        ViewerKind::Pdf => {
-            html! { <PdfPreview path={props.path.clone()} /> }
-        }
-        ViewerKind::Text => {
-            html! { <TextPreview path={props.path.clone()} /> }
-        }
-        ViewerKind::Audio => Html::default(),
     };
 
     html! {
@@ -544,7 +587,9 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
             <div class="scrim" onclick={on_scrim} />
             <section class="frame" role="dialog" aria-modal="true" aria-label={name.clone()}>
                 <header class="bar">
-                    <span class="kind">{ viewer_label(kind) }</span>
+                    <span class="kind">
+                        { if supported { viewer_label(kind) } else { "不支持预览" } }
+                    </span>
                     <span class="name" title={props.path.clone()}>{ name.clone() }</span>
                     if !position.is_empty() {
                         <span class="position">{ position.clone() }</span>

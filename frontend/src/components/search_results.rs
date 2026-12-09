@@ -24,7 +24,8 @@ use yew::prelude::*;
 
 use crate::api::{refresh_search, search_path, ApiError};
 use crate::components::copy_link_button::CopyLinkButton;
-use crate::lib::format::{east_offset_minutes, format_date, format_size, kind_icon};
+use crate::components::flat_icon::{icon_for_entry, FlatIcon};
+use crate::lib::format::{east_offset_minutes, format_date, format_size};
 use crate::lib::path::parent_path;
 use crate::state::progress::progress_label;
 use crate::types::{ItemKind, SearchItem, SearchResponse};
@@ -362,7 +363,9 @@ fn result_row(props: &SearchResultsProps, item: &SearchItem, east_offset: i32) -
                 title={item.path.clone()}
                 onclick={open}
             >
-                <span class="icon" aria-hidden="true">{ kind_icon(item.kind) }</span>
+                <span class="icon" aria-hidden="true">
+                    <FlatIcon kind={icon_for_entry(item.kind, &item.name)} />
+                </span>
                 <span class="name-cell">
                     <span class="name">{ item.name.clone() }</span>
                     <span class="path">{ item.path.clone() }</span>

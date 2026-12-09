@@ -72,20 +72,120 @@ const VIEWER_BY_EXTENSION: &[(&[&str], ViewerKind)] = &[
     (&[".pdf"], ViewerKind::Pdf),
 ];
 
-fn viewer_by_extension(name: &str) -> ViewerKind {
+fn viewer_by_extension(name: &str) -> Option<ViewerKind> {
     let lower = name.to_lowercase();
     for (extensions, viewer) in VIEWER_BY_EXTENSION {
         if extensions
             .iter()
             .any(|extension| lower.ends_with(extension))
         {
-            return *viewer;
+            return Some(*viewer);
         }
     }
-    // No known media suffix: the text preview is the honest default, and it
-    // explains itself when the bytes turn out unreadable (文件过大).
-    ViewerKind::Text
+    // Compressed archives are binary containers, never text: reading one
+    // through the text preview only ever showed garbage (or a 413 past
+    // the size cap). They — and every other unrecognised suffix — have
+    // no viewer; the listing downloads them instead.
+    if ARCHIVE_EXTENSIONS
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+    {
+        return None;
+    }
+    if TEXT_EXTENSIONS
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+    {
+        return Some(ViewerKind::Text);
+    }
+    // No suffix at all (LICENSE, Makefile, Dockerfile…): plain text is
+    // still the honest reading, and the raw endpoint's own failure
+    // answers for the exceptions.
+    if !name.contains('.') {
+        return Some(ViewerKind::Text);
+    }
+    None
 }
+
+/// Archive suffixes with no preview, shared with the flat listing icons
+/// so the two never disagree about what a `.zip` is.
+pub const ARCHIVE_EXTENSIONS: &[&str] = &[
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".cab", ".iso", ".dmg",
+];
+
+/// Text suffixes the text preview honestly renders: prose, markup and
+/// the usual code/config zoo. Anything not listed here (and not a known
+/// media suffix above) has no viewer.
+const TEXT_EXTENSIONS: &[&str] = &[
+    ".txt",
+    ".text",
+    ".md",
+    ".markdown",
+    ".log",
+    ".json",
+    ".jsonc",
+    ".xml",
+    ".html",
+    ".htm",
+    ".css",
+    ".scss",
+    ".less",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".vue",
+    ".svelte",
+    ".rs",
+    ".py",
+    ".rb",
+    ".php",
+    ".java",
+    ".c",
+    ".h",
+    ".cpp",
+    ".hpp",
+    ".cc",
+    ".hh",
+    ".cs",
+    ".go",
+    ".swift",
+    ".kt",
+    ".kts",
+    ".scala",
+    ".pl",
+    ".pm",
+    ".lua",
+    ".r",
+    ".jl",
+    ".dart",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".fish",
+    ".ps1",
+    ".bat",
+    ".cmd",
+    ".yml",
+    ".yaml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".env",
+    ".sql",
+    ".csv",
+    ".tsv",
+    ".svg",
+    ".graphql",
+    ".proto",
+    ".gitignore",
+    ".dockerignore",
+    ".editorconfig",
+];
 
 /// The viewer for one entry, or `None` when there is nothing to preview.
 ///
@@ -98,14 +198,14 @@ pub fn viewer_for(item: &Item) -> Option<ViewerKind> {
         ItemKind::Image => Some(ViewerKind::Image),
         ItemKind::Video => Some(ViewerKind::Video),
         ItemKind::Audio => Some(ViewerKind::Audio),
-        ItemKind::File => Some(viewer_by_extension(&item.name)),
+        ItemKind::File => viewer_by_extension(&item.name),
     }
 }
 
-/// The viewer for a path with no listing entry behind it (a deep link).
-/// `folder` cannot be inferred from a path, so a bare path always gets a
-/// viewer.
-pub fn viewer_for_path(path: &str) -> ViewerKind {
+/// The viewer for a path with no listing entry behind it (a deep link):
+/// the suffix decides, and an unrecognised suffix (archives included)
+/// gets no viewer at all.
+pub fn viewer_for_path(path: &str) -> Option<ViewerKind> {
     viewer_by_extension(display_name(path))
 }
 
@@ -277,39 +377,78 @@ mod tests {
             viewer_for(&item("main.ts", ItemKind::File)),
             Some(ViewerKind::Text)
         );
-        assert_eq!(viewer_for_path("/code/main.ts"), ViewerKind::Text);
-        assert_eq!(viewer_for_path("/draw/logo.svg"), ViewerKind::Text);
-        assert_eq!(viewer_for_path("/draw/LOGO.SVG"), ViewerKind::Text);
+        assert_eq!(viewer_for_path("/code/main.ts"), Some(ViewerKind::Text));
+        assert_eq!(viewer_for_path("/draw/logo.svg"), Some(ViewerKind::Text));
+        assert_eq!(viewer_for_path("/draw/LOGO.SVG"), Some(ViewerKind::Text));
     }
 
     #[test]
     fn viewer_for_path_reads_suffix_and_defaults_to_text() {
-        assert_eq!(viewer_for_path("/相册/IMG_0042.JPG"), ViewerKind::Image);
-        assert_eq!(viewer_for_path("/相册/a.jpg"), ViewerKind::Image);
-        assert_eq!(viewer_for_path("/视频/b.mkv"), ViewerKind::Video);
-        assert_eq!(viewer_for_path("/音乐/c.flac"), ViewerKind::Audio);
-        assert_eq!(viewer_for_path("/文档/d.pdf"), ViewerKind::Pdf);
-        assert_eq!(viewer_for_path("/文档/D.PDF"), ViewerKind::Pdf);
-        assert_eq!(viewer_for_path("/dev/main.rs"), ViewerKind::Text);
-        assert_eq!(viewer_for_path("/no-extension"), ViewerKind::Text);
-        assert_eq!(viewer_for_path("/"), ViewerKind::Text);
+        assert_eq!(
+            viewer_for_path("/相册/IMG_0042.JPG"),
+            Some(ViewerKind::Image)
+        );
+        assert_eq!(viewer_for_path("/相册/a.jpg"), Some(ViewerKind::Image));
+        assert_eq!(viewer_for_path("/视频/b.mkv"), Some(ViewerKind::Video));
+        assert_eq!(viewer_for_path("/音乐/c.flac"), Some(ViewerKind::Audio));
+        assert_eq!(viewer_for_path("/文档/d.pdf"), Some(ViewerKind::Pdf));
+        assert_eq!(viewer_for_path("/文档/D.PDF"), Some(ViewerKind::Pdf));
+        assert_eq!(viewer_for_path("/dev/main.rs"), Some(ViewerKind::Text));
+        assert_eq!(viewer_for_path("/no-extension"), Some(ViewerKind::Text));
+        assert_eq!(viewer_for_path("/"), Some(ViewerKind::Text));
     }
 
     #[test]
     fn hidden_files_fall_through_the_same_suffix_rule() {
-        // A dotfile with no media suffix is text, like any other name; a
-        // dotfile *with* one is still that media (the old endsWith rule).
-        assert_eq!(viewer_for_path("/相册/.password"), ViewerKind::Text);
-        assert_eq!(viewer_for_path("/相册/.env"), ViewerKind::Text);
+        // A dotfile with a known text suffix is text, like any other name;
+        // a dotfile *with* a media suffix is still that media (the
+        // endsWith rule). `.password` is not a text suffix anyone lists:
+        // it now has no viewer, like every other unknown suffix.
+        assert_eq!(viewer_for_path("/相册/.password"), None);
+        assert_eq!(viewer_for(&item(".password", ItemKind::File)), None);
+        assert_eq!(viewer_for_path("/相册/.env"), Some(ViewerKind::Text));
         assert_eq!(
-            viewer_for(&item(".password", ItemKind::File)),
-            Some(ViewerKind::Text)
+            viewer_for_path("/相册/.hidden.JPG"),
+            Some(ViewerKind::Image)
         );
-        assert_eq!(viewer_for_path("/相册/.hidden.JPG"), ViewerKind::Image);
         assert_eq!(
             viewer_for(&item(".photo.PNG", ItemKind::File)),
             Some(ViewerKind::Image)
         );
+    }
+
+    #[test]
+    fn archives_and_unknown_suffixes_have_no_viewer() {
+        // Compressed archives are binary containers, not text: reading one
+        // through the text preview only ever showed garbage or a 413.
+        for name in [
+            "backup.zip",
+            "release.RAR",
+            "x.7z",
+            "src.tar.gz",
+            "a.tgz",
+            "d.xz",
+        ] {
+            assert_eq!(
+                viewer_for(&item(name, ItemKind::File)),
+                None,
+                "{name} must not preview"
+            );
+            assert_eq!(viewer_for_path(&format!("/{name}")), None, "{name}");
+        }
+        // Unknown suffixes generally: no viewer, so the listing downloads
+        // them instead of previewing.
+        for name in ["data.xyz", "blob.bin", "setup.exe"] {
+            assert_eq!(viewer_for(&item(name, ItemKind::File)), None, "{name}");
+        }
+        // Recognised text stays previewable, archives aside.
+        for name in ["notes.txt", "app.log", "README.md", "data.json", "main.py"] {
+            assert_eq!(
+                viewer_for(&item(name, ItemKind::File)),
+                Some(ViewerKind::Text),
+                "{name}"
+            );
+        }
     }
 
     #[test]

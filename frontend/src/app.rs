@@ -21,6 +21,7 @@ use yew_router::prelude::*;
 use yew_router::Routable;
 
 use crate::api::post_logout;
+use crate::components::flat_icon::{FlatIcon, FlatIconKind};
 use crate::components::theme_toggle::ThemeToggle;
 use crate::lib::format::logo_image;
 use crate::lib::search::{search_blocked_by_overlay, should_focus_search};
@@ -356,7 +357,9 @@ fn shell() -> Html {
                     <span class="brandTitle">{ title }</span>
                 </span>
                 <form class="topSearch" role="search" onsubmit={on_search_submit}>
-                    <span class="topSearchIcon" aria-hidden="true">{ "🔍" }</span>
+                    <span class="topSearchIcon" aria-hidden="true">
+                        <FlatIcon kind={FlatIconKind::Search} />
+                    </span>
                     <label class="srOnly" for="globalSearch">{ "全盘搜索" }</label>
                     <input
                         id="globalSearch"

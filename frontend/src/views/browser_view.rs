@@ -41,8 +41,10 @@ use wasm_bindgen::JsCast;
 use yew::prelude::*;
 use yew_router::prelude::*;
 
+use crate::api::download_url;
 use crate::api::AUTH_START_PATH;
-use crate::lib::format::kind_icon;
+use crate::components::flat_icon::{icon_for_item, FlatIcon};
+use crate::components::viewer::preview::viewer_for;
 use crate::lib::path::{child_path, normalize_drive_path, parent_path};
 use crate::lib::search::filter_items;
 use crate::lib::sort::{SortBy, SortDir};
@@ -69,6 +71,29 @@ pub struct BrowserViewProps {
     /// The router splat for this page: the decoded drive path without its
     /// leading slash (`""` at the root; [`Route::Root`] passes the same).
     pub path: String,
+}
+
+/// Saves `path` through the download endpoint: a transient anchor
+/// click, so the attachment disposition (the original file name) does
+/// what it does for the preview's download link. Used for files with
+/// no viewer — archives and unknown suffixes download instead of
+/// previewing.
+fn download_file(path: &str) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let Ok(element) = document.create_element("a") else {
+        return;
+    };
+    let Ok(anchor) = element.dyn_into::<web_sys::HtmlAnchorElement>() else {
+        return;
+    };
+    anchor.set_href(&download_url(path));
+    if let Some(body) = document.body() {
+        let _ = body.append_child(&anchor);
+        anchor.click();
+        anchor.remove();
+    }
 }
 
 /// The route a decoded drive path names (shared with the shell's
@@ -602,6 +627,10 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
             let child = child_path(&dir, &item.name);
             if item.kind == ItemKind::Folder {
                 navigator.push(&route_for(&child));
+            } else if viewer_for(&item).is_none() {
+                // No viewer for this suffix (archives, unknown types):
+                // clicking the entry downloads instead of previewing.
+                download_file(&child);
             } else {
                 let _ = navigator.push_with_query(
                     &route_for(&dir),
@@ -967,7 +996,7 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
                     <section class="readme" aria-label="目录说明">
                         <div class="readme-head">
                             <span class="readme-icon" aria-hidden="true">
-                                { kind_icon(readme.kind) }
+                                <FlatIcon kind={icon_for_item(readme)} />
                             </span>
                             <h2 class="readme-title">{ readme.name.clone() }</h2>
                             <span class="readme-tag">{ "目录说明" }</span>

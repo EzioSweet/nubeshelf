@@ -42,8 +42,9 @@ use yew::prelude::*;
 
 use crate::api::thumb_url;
 use crate::components::copy_link_button::CopyLinkButton;
-use crate::components::viewer::preview::wants_thumbnail;
-use crate::lib::format::{format_date, format_size, kind_icon, kind_label};
+use crate::components::flat_icon::{icon_for_item, FlatIcon};
+use crate::components::viewer::preview::{viewer_for, wants_thumbnail};
+use crate::lib::format::{format_date, format_size, kind_label};
 use crate::lib::view_mode::ViewMode;
 use crate::state::progress::{progress_label, progress_percent};
 use crate::types::{Item, ItemKind};
@@ -333,7 +334,9 @@ pub fn file_card(props: &FileCardProps) -> Html {
         }
     } else {
         html! {
-            <span class="icon" aria-hidden="true">{ kind_icon(props.item.kind) }</span>
+            <span class="icon" aria-hidden="true">
+                <FlatIcon kind={icon_for_item(&props.item)} />
+            </span>
         }
     };
 
@@ -413,12 +416,20 @@ pub fn file_card(props: &FileCardProps) -> Html {
         }
     };
 
+    // Files with no viewer (archives, unknown suffixes) download on
+    // click rather than previewing — the tooltip says so up front.
+    let button_title = if viewer_for(&props.item).is_none() && props.item.kind != ItemKind::Folder {
+        format!("下载 {}", props.item.name)
+    } else {
+        props.item.name.clone()
+    };
+
     html! {
         <div class={format!("{} {layout_class}", style.get_class_name())}>
             <button
                 type="button"
                 class="open"
-                title={props.item.name.clone()}
+                title={button_title}
                 onclick={on_open}
             >
                 { icon }

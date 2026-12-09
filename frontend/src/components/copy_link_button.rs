@@ -17,6 +17,7 @@ use wasm_bindgen_futures::JsFuture;
 use yew::prelude::*;
 
 use crate::api::absolute_download_url;
+use crate::components::flat_icon::{FlatIcon, FlatIconKind};
 
 #[derive(Properties, PartialEq)]
 pub struct CopyLinkButtonProps {
@@ -148,19 +149,19 @@ pub fn copy_link_button(props: &CopyLinkButtonProps) -> Html {
         CopyState::Idle => (
             format!("复制 {} 直链", props.name),
             String::new(),
-            "🔗",
+            html! { <FlatIcon kind={FlatIconKind::Copy} /> },
             "idle",
         ),
         CopyState::Copied => (
             "已复制直链".to_string(),
             "已复制直链".to_string(),
-            "✓",
+            html! { <FlatIcon kind={FlatIconKind::Check} /> },
             "copied",
         ),
         CopyState::Failed => (
             format!("复制 {} 直链失败，请在预览中点下载", props.name),
             "复制失败，请改用预览页的下载".to_string(),
-            "🔗",
+            html! { <FlatIcon kind={FlatIconKind::Copy} /> },
             "failed",
         ),
     };

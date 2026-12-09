@@ -3,6 +3,7 @@ pub mod copy_link_button;
 pub mod enrollment_form;
 pub mod file_card;
 pub mod file_list;
+pub mod flat_icon;
 pub mod lock_modal;
 pub mod search_results;
 pub mod theme_toggle;

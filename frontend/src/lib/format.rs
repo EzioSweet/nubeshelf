@@ -142,17 +142,6 @@ pub fn format_clock(seconds: Option<f64>) -> String {
     }
 }
 
-/// The icon per kind. Emoji, because no icon font dependency is added.
-pub fn kind_icon(kind: ItemKind) -> &'static str {
-    match kind {
-        ItemKind::Folder => "📁",
-        ItemKind::Image => "🖼️",
-        ItemKind::Video => "🎬",
-        ItemKind::Audio => "🎵",
-        ItemKind::File => "📄",
-    }
-}
-
 /// The Chinese name per kind, used as the accessible label behind each icon.
 pub fn kind_label(kind: ItemKind) -> &'static str {
     match kind {
@@ -240,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn kind_icon_and_label_cases() {
+    fn kind_label_cases() {
         let kinds = [
             ItemKind::Folder,
             ItemKind::Image,
@@ -248,12 +237,6 @@ mod tests {
             ItemKind::Audio,
             ItemKind::File,
         ];
-        let icons: Vec<&str> = kinds.iter().map(|k| kind_icon(*k)).collect();
-        assert!(icons.iter().all(|i| !i.is_empty()));
-        let mut dedup = icons.clone();
-        dedup.sort();
-        dedup.dedup();
-        assert_eq!(dedup.len(), kinds.len());
         for kind in kinds {
             assert!(!kind_label(kind).is_empty());
         }

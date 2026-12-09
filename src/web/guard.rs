@@ -94,10 +94,10 @@ fn self_and_ancestors_under_root(real_path: &str, root: &str) -> Vec<String> {
         let parent = parent_dirs(&current)
             .pop()
             .unwrap_or_else(|| "/".to_string());
-        dirs.push(parent.clone());
         if parent == current {
             break;
         }
+        dirs.push(parent.clone());
         current = parent;
     }
     dirs

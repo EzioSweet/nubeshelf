@@ -1414,7 +1414,7 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                             { field(
                                 "rootPath",
                                 "根文件夹",
-                                Some("OneDrive 中的文件夹路径，如 /Photos；填 / 表示整个网盘。改动立即生效，不需要重新授权；收藏/最近访问中的旧路径可能失效。".to_string()),
+                                Some("OneDrive 中的文件夹路径，如 /Photos；填 / 表示整个网盘。改动立即生效，不需要重新授权；收藏/最近访问中的旧路径可能失效。路径不存在或不是文件夹时将无法浏览。".to_string()),
                                 html! {
                                     <input
                                         id="rootPath"
@@ -1655,7 +1655,13 @@ mod tests {
     fn only_credential_edits_withdraw_the_confirmation_tick() {
         // Site fields and the public switch must not withdraw a tick the
         // credentials still need; a credential edit must.
-        for field in ["siteTitle", "siteLogo", "publicAccess", "streamMode", "rootPath"] {
+        for field in [
+            "siteTitle",
+            "siteLogo",
+            "publicAccess",
+            "streamMode",
+            "rootPath",
+        ] {
             assert!(!patch_resets_confirm(field), "{field} must keep the tick");
         }
         for field in ["tenant", "clientId", "clientSecret", "redirectUri"] {

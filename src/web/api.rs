@@ -2457,9 +2457,9 @@ pub async fn stream_file(
     let range = request_range(&req);
     let upstream = fetch(&state.stream_http, &url, range.as_deref()).await?;
     if download {
-        // The saved name comes from the raw query path: `path` is normalized (lowercased), so using
-        // it here would rename `MyVideo.MP4` to `myvideo.mp4`. An attachment is never rendered, so
-        // the CDN's own type is left alone and no policy is attached.
+        // The saved name comes from the raw query path: `path` is the real, root-joined path
+        // (lowercased), so using it here would rename `MyVideo.MP4` to `myvideo.mp4`. An attachment
+        // is never rendered, so the CDN's own type is left alone and no policy is attached.
         let disposition = content_disposition("attachment", download_name(&query.path, &path));
         return Ok(proxy(upstream, Some(&disposition), None, None));
     }

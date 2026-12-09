@@ -790,6 +790,15 @@ async fn setup_rejects_an_invalid_root_path_before_staging() {
     bad["rootPath"] = json!("/a//b");
     let res = f.setup(bad).await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert_eq!(res.error_code(), "bad_request");
+    assert!(
+        res.json()["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("根文件夹路径无效："),
+        "message should name the root path: {}",
+        res.text()
+    );
     assert!(
         !f.pending_exists(),
         "rejected setup must not stage an enrollment"

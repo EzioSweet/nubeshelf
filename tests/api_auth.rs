@@ -794,6 +794,15 @@ async fn put_settings_rejects_an_invalid_root_path_without_writing_anything() {
         )
         .await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    assert_eq!(res.error_code(), "bad_request");
+    assert!(
+        res.json()["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("根文件夹路径无效："),
+        "message should name the root path: {}",
+        res.text()
+    );
     assert_eq!(fx.stored_settings().site_title, before.site_title);
     assert_eq!(fx.stored_settings().root_path, before.root_path);
 }

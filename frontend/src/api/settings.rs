@@ -542,12 +542,16 @@ mod tests {
         let root_view = stored();
         let mut form = settings_form_from_view(&root_view);
         form.root_path = String::new();
-        assert!(build_settings_payload(&form, &root_view).root_path.is_none());
+        assert!(build_settings_payload(&form, &root_view)
+            .root_path
+            .is_none());
         // 改成别的值 → 发送 trim 后的原样
         let mut form = settings_form_from_view(&root_view);
         form.root_path = " /Media ".into();
         assert_eq!(
-            build_settings_payload(&form, &root_view).root_path.as_deref(),
+            build_settings_payload(&form, &root_view)
+                .root_path
+                .as_deref(),
             Some("/Media")
         );
     }

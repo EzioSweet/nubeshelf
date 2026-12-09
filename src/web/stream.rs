@@ -24,13 +24,15 @@ pub fn basename(path: &str) -> &str {
 
 /// The name to advertise in `Content-Disposition`: the last segment of the **raw** query path.
 ///
-/// `normalize_path` lowercases, so taking the name from the normalized path would save
-/// `MyVideo.MP4` as `myvideo.mp4`. The raw form is safe to use because that same normalization has
+/// `normalize_path` lowercases, so taking the name from `real_path` (the real, root-joined path
+/// callers pass, built from the normalized virtual path) would save `MyVideo.MP4` as
+/// `myvideo.mp4`. The raw form is safe to use because that same normalization has
 /// already validated it (no dot segments) and because `content_disposition` re-encodes whatever it
-/// is handed. Falls back to the normalized name only when the raw path names nothing (`""`, `/`).
-pub fn download_name<'a>(raw: &'a str, normalized: &'a str) -> &'a str {
+/// is handed. Falls back to the basename of `real_path` only when the raw path names nothing
+/// (`""`, `/`).
+pub fn download_name<'a>(raw: &'a str, real_path: &'a str) -> &'a str {
     match basename(raw) {
-        "" => basename(normalized),
+        "" => basename(real_path),
         name => name,
     }
 }

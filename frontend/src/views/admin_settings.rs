@@ -119,7 +119,7 @@ pub fn confirm_text(changed: &[CredentialField]) -> String {
 pub fn patch_resets_confirm(field: &str) -> bool {
     !matches!(
         field,
-        "siteTitle" | "siteLogo" | "publicAccess" | "streamMode"
+        "siteTitle" | "siteLogo" | "publicAccess" | "streamMode" | "rootPath"
     )
 }
 
@@ -843,6 +843,7 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
     };
     let on_site_title = patch_text(|form, value| form.site_title = value, "siteTitle");
     let on_site_logo = patch_text(|form, value| form.site_logo = value, "siteLogo");
+    let on_root_path = patch_text(|form, value| form.root_path = value, "rootPath");
     let on_client_id = patch_text(|form, value| form.client_id = value, "clientId");
     let on_client_secret = patch_text(|form, value| form.client_secret = value, "clientSecret");
     let on_redirect_uri = patch_text(|form, value| form.redirect_uri = value, "redirectUri");
@@ -1409,6 +1410,24 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                                     },
                                 ) }
                             </div>
+
+                            { field(
+                                "rootPath",
+                                "根文件夹",
+                                Some("OneDrive 中的文件夹路径，如 /Photos；填 / 表示整个网盘。改动立即生效，不需要重新授权；收藏/最近访问中的旧路径可能失效。".to_string()),
+                                html! {
+                                    <input
+                                        id="rootPath"
+                                        class="input mono"
+                                        type="text"
+                                        value={current.form.root_path.clone()}
+                                        oninput={on_root_path.clone()}
+                                        placeholder="/（整个 OneDrive 根目录）"
+                                        autocomplete="off"
+                                        spellcheck="false"
+                                    />
+                                },
+                            ) }
                         </section>
 
                         <section class="section">
@@ -1581,6 +1600,7 @@ mod tests {
         SettingsView {
             site_title: "我的网盘".to_string(),
             site_logo: String::new(),
+            root_path: "/".into(),
             public_access: false,
             stream_mode: StreamMode::Redirect,
             tenant: "contoso.onmicrosoft.com".to_string(),
@@ -1635,7 +1655,7 @@ mod tests {
     fn only_credential_edits_withdraw_the_confirmation_tick() {
         // Site fields and the public switch must not withdraw a tick the
         // credentials still need; a credential edit must.
-        for field in ["siteTitle", "siteLogo", "publicAccess", "streamMode"] {
+        for field in ["siteTitle", "siteLogo", "publicAccess", "streamMode", "rootPath"] {
             assert!(!patch_resets_confirm(field), "{field} must keep the tick");
         }
         for field in ["tenant", "clientId", "clientSecret", "redirectUri"] {

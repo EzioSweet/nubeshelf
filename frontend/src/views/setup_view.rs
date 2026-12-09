@@ -544,6 +544,7 @@ pub fn setup_view(props: &SetupViewProps) -> Html {
     let on_client_secret = patch_text(|form, value| form.client_secret = value);
     let on_site_title = patch_text(|form, value| form.site_title = value);
     let on_site_logo = patch_text(|form, value| form.site_logo = value);
+    let on_root_path = patch_text(|form, value| form.root_path = value);
     let on_tenant_custom = patch_text(|form, value| form.tenant.custom = value);
 
     let on_client_id = {
@@ -839,6 +840,21 @@ pub fn setup_view(props: &SetupViewProps) -> Html {
                 </div>
             </div>
 
+            <div class="field">
+                <label class="label" for="rootPath">{ "根文件夹" }</label>
+                <input
+                    id="rootPath"
+                    class="input mono"
+                    type="text"
+                    value={current_form.root_path.clone()}
+                    oninput={on_root_path}
+                    placeholder="/（整个 OneDrive 根目录）"
+                    autocomplete="off"
+                    spellcheck="false"
+                />
+                <p class="hint">{ "OneDrive 中要作为根目录的文件夹路径，如 /Photos。留空或填 / 表示整个网盘；必须是已存在的文件夹，填错将无法浏览，之后可在管理页修改。" }</p>
+            </div>
+
             // Setup stages publicAccess = true unconditionally, so the
             // owner learns that here rather than from a stranger browsing.
             <p class="notice">
@@ -946,6 +962,7 @@ mod tests {
         assert_eq!(form.client_secret, "");
         assert_eq!(form.site_title, "我的网盘");
         assert_eq!(form.site_logo, "");
+        assert_eq!(form.root_path, "/");
         assert_eq!(form.stream_mode, StreamMode::Redirect);
         assert_eq!(default_setup_form("").redirect_uri, "/api/auth/callback");
     }

@@ -1,4 +1,4 @@
-# one-go 管理员 TOTP 与公开只读访问设计
+# nubeshelf 管理员 TOTP 与公开只读访问设计
 
 日期：2026-12-08
 状态：待用户批准
@@ -92,7 +92,7 @@
 ### 5.2 TOTP 与二维码
 
 - 每个绑定请求生成 20 字节随机 secret，Base32 编码。
-- URI 固定使用 `otpauth://totp/one-go:admin?secret=...&issuer=one-go&algorithm=SHA1&digits=6&period=30`；label 不包含用户填写的标题，避免冒号等字符破坏认证器识别。
+- URI 固定使用 `otpauth://totp/nubeshelf:admin?secret=...&issuer=nubeshelf&algorithm=SHA1&digits=6&period=30`；label 不包含用户填写的标题，避免冒号等字符破坏认证器识别。
 - 服务端用 Rust TOTP 库校验，二维码库生成 SVG，再编码为 `data:image/svg+xml;base64,...`。
 - API 只返回 `qrDataUrl`、`expiresAt` 和提示文字，不返回 secret 或 otpauth URI。
 - 校验使用固定宽度比较；成功时间步必须严格大于 `meta:admin_last_totp_step`。
@@ -100,7 +100,7 @@
 
 ### 5.3 绑定 Cookie 与并发
 
-- Cookie 名：初始化用 `onego_setup`，迁移/重置/恢复用 `onego_enroll`。
+- Cookie 名：初始化用 `nubeshelf_setup`，迁移/重置/恢复用 `nubeshelf_enroll`。
 - 值均为 32 字节随机 token；库中只存 HMAC-SHA256 哈希。
 - HttpOnly、SameSite=Lax、HTTPS 时 Secure、path=/、15 分钟有效。
 - 同一实例最多一个待绑定记录。其他浏览器尝试替换时返回 `409 enrollment_in_progress`，原浏览器可查询或继续，过期后可重新开始。
@@ -122,9 +122,9 @@
 #### 初始化
 
 - `POST /api/setup`：仅未配置实例可调用。提交现有 Azure/站点字段，创建待初始化设置、TOTP secret 和绑定 Cookie，返回二维码。
-- `GET /api/setup/qr`：仅持有效 `onego_setup` Cookie 且仍在初始化期间可调用，返回同一二维码。
+- `GET /api/setup/qr`：仅持有效 `nubeshelf_setup` Cookie 且仍在初始化期间可调用，返回同一二维码。
 - `POST /api/setup/confirm`：`{code}`；验证后原子提交设置、TOTP secret、会话版本和待绑定清理，并签发管理员会话 Cookie。
-- `DELETE /api/setup`：仅持有效 `onego_setup` Cookie 时可调用，取消待初始化记录和 Cookie，允许重新填写。
+- `DELETE /api/setup`：仅持有效 `nubeshelf_setup` Cookie 时可调用，取消待初始化记录和 Cookie，允许重新填写。
 - 配置提交后立即关闭 setup 写入口；错误动态码不会写入正式设置。
 
 #### 管理员认证
@@ -178,7 +178,7 @@
 增加：
 
 ```bash
-one-go admin recovery --data-dir ./data
+nubeshelf admin recovery --data-dir ./data
 ```
 
 要求先停止服务（sled 独占数据目录）。命令生成 32 字节一次性 token，仅保存哈希和 15 分钟过期时间，并立即递增会话版本使现有会话失效。终端只打印 token；用户重启服务后在 `/admin/recover` 粘贴 token，扫描新二维码并确认动态码。

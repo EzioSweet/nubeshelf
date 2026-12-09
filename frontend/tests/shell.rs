@@ -13,8 +13,8 @@ use wasm_bindgen::JsCast;
 
 use yew::prelude::*;
 
-use one_go_frontend::app::{App, BrandLogo, BrandLogoProps};
-use one_go_frontend::styles::GlobalTheme;
+use nubeshelf_frontend::app::{App, BrandLogo, BrandLogoProps};
+use nubeshelf_frontend::styles::GlobalTheme;
 
 /// Yields one microtask turn, letting Yew's scheduled first render run.
 /// (A macrotask would also let the in-flight `/api/config` fetch settle,

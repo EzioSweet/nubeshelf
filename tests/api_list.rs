@@ -2,9 +2,9 @@ use actix_web::cookie::Cookie;
 use actix_web::http::StatusCode;
 use actix_web::web::Data;
 use actix_web::{test, App};
-use one_go::store::Settings;
-use one_go::util::graph_escape;
-use one_go::{build_app_state_with, AppState};
+use nubeshelf::store::Settings;
+use nubeshelf::util::graph_escape;
+use nubeshelf::{build_app_state_with, AppState};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path as request_path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -29,7 +29,7 @@ impl Fixture {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = build_app_state_with(
             dir.path(),
-            one_go::graph::OAuthEndpoints { base: server.uri() },
+            nubeshelf::graph::OAuthEndpoints { base: server.uri() },
             format!("{}/v1.0", server.uri()),
             max_items,
         )
@@ -170,7 +170,7 @@ impl Res {
 async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
     let state = state.clone();
     let app = test::init_service(
-        App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+        App::new().configure(move |cfg| nubeshelf::configure_app(cfg, state.clone())),
     )
     .await;
     let resp = test::call_service(&app, req.to_request()).await;
@@ -399,9 +399,9 @@ async fn listing_follows_the_public_access_switch() {
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
     assert_eq!(anonymous.error_code(), "unauthorized");
 
-    let session = one_go::web::cookies::sign_session(
+    let session = nubeshelf::web::cookies::sign_session(
         &f.state.secret,
-        one_go::web::api::unix_now() + 60,
+        nubeshelf::web::api::unix_now() + 60,
         f.state.store.session_version().unwrap(),
     );
     let authenticated = f.get_with_session("/api/list?path=/", &session).await;
@@ -433,9 +433,9 @@ async fn a_directory_lock_behaves_the_same_in_both_access_modes() {
     let refused = f.get("/api/list?path=/a").await;
     assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
 
-    let session = one_go::web::cookies::sign_session(
+    let session = nubeshelf::web::cookies::sign_session(
         &f.state.secret,
-        one_go::web::api::unix_now() + 60,
+        nubeshelf::web::api::unix_now() + 60,
         f.state.store.session_version().unwrap(),
     );
     let locked = f.get_with_session("/api/list?path=/a", &session).await;
@@ -459,9 +459,9 @@ async fn a_public_listing_reports_no_progress() {
     )
     .await;
 
-    let session = one_go::web::cookies::sign_session(
+    let session = nubeshelf::web::cookies::sign_session(
         &f.state.secret,
-        one_go::web::api::unix_now() + 60,
+        nubeshelf::web::api::unix_now() + 60,
         f.state.store.session_version().unwrap(),
     );
     let put = send(
@@ -543,9 +543,9 @@ async fn an_unlocked_cookie_lifts_the_lock_on_that_directory() {
     f.mount_children("/a", json!({"value": [file("1", "a.txt")]}), 1)
         .await;
 
-    let token = one_go::web::cookies::sign_unlock(
+    let token = nubeshelf::web::cookies::sign_unlock(
         &f.state.secret,
-        one_go::web::api::unix_now() + 60,
+        nubeshelf::web::api::unix_now() + 60,
         &["/a".to_string()],
     );
     let res = send(
@@ -571,9 +571,9 @@ async fn an_unlocked_ancestor_lifts_the_lock_for_its_descendants() {
 
     // The cookie names the locked ancestor, not the request path: unlocking `/a` must also open
     // everything reachable through it, otherwise the UI would have to unlock each child in turn.
-    let token = one_go::web::cookies::sign_unlock(
+    let token = nubeshelf::web::cookies::sign_unlock(
         &f.state.secret,
-        one_go::web::api::unix_now() + 60,
+        nubeshelf::web::api::unix_now() + 60,
         &["/a".to_string()],
     );
     let res = send(
@@ -597,9 +597,9 @@ async fn a_forged_unlocked_cookie_does_not_lift_the_lock() {
     f.mount_locked("/a").await;
     f.forbid_children("/a").await;
 
-    let token = one_go::web::cookies::sign_unlock(
+    let token = nubeshelf::web::cookies::sign_unlock(
         b"other-secret",
-        one_go::web::api::unix_now() + 60,
+        nubeshelf::web::api::unix_now() + 60,
         &["/a".to_string()],
     );
     let res = send(
@@ -626,9 +626,9 @@ async fn a_locked_response_is_not_written_to_the_list_cache() {
     let locked = f.get("/api/list?path=/a").await;
     assert_eq!(locked.json()["locked"], true);
 
-    let token = one_go::web::cookies::sign_unlock(
+    let token = nubeshelf::web::cookies::sign_unlock(
         &f.state.secret,
-        one_go::web::api::unix_now() + 60,
+        nubeshelf::web::api::unix_now() + 60,
         &["/a".to_string()],
     );
     let unlocked = send(
@@ -647,11 +647,11 @@ async fn a_locked_response_is_not_written_to_the_list_cache() {
 async fn a_cached_listing_never_bypasses_a_lock() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    let cached = one_go::graph::ListResult {
-        items: vec![one_go::graph::Item {
+    let cached = nubeshelf::graph::ListResult {
+        items: vec![nubeshelf::graph::Item {
             id: "1".to_string(),
             name: "a.txt".to_string(),
-            kind: one_go::graph::ItemKind::File,
+            kind: nubeshelf::graph::ItemKind::File,
             size: None,
             modified: None,
         }],
@@ -678,19 +678,19 @@ async fn a_cached_listing_never_bypasses_a_lock() {
 async fn hidden_entries_are_filtered_out_of_cached_listings() {
     let f = Fixture::new().await;
     f.authorized(true).await;
-    let cached = one_go::graph::ListResult {
+    let cached = nubeshelf::graph::ListResult {
         items: vec![
-            one_go::graph::Item {
+            nubeshelf::graph::Item {
                 id: "1".to_string(),
                 name: ".password".to_string(),
-                kind: one_go::graph::ItemKind::File,
+                kind: nubeshelf::graph::ItemKind::File,
                 size: None,
                 modified: None,
             },
-            one_go::graph::Item {
+            nubeshelf::graph::Item {
                 id: "2".to_string(),
                 name: "a.txt".to_string(),
-                kind: one_go::graph::ItemKind::File,
+                kind: nubeshelf::graph::ItemKind::File,
                 size: None,
                 modified: None,
             },

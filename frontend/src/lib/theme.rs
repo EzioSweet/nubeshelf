@@ -21,7 +21,7 @@ pub enum Theme {
 }
 
 /// The key this app's theme lives under; namespaced so a shared origin cannot collide.
-pub const THEME_STORAGE_KEY: &str = "one-go:theme";
+pub const THEME_STORAGE_KEY: &str = "nubeshelf:theme";
 
 /// The theme a visitor who never chose one gets — the one `:root` already paints.
 pub const DEFAULT_THEME: Theme = Theme::Dark;
@@ -225,6 +225,6 @@ mod tests {
 
     #[test]
     fn storage_key_is_namespaced() {
-        assert_eq!(THEME_STORAGE_KEY, "one-go:theme");
+        assert_eq!(THEME_STORAGE_KEY, "nubeshelf:theme");
     }
 }

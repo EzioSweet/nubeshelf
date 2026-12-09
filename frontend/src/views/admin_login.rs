@@ -9,13 +9,13 @@
 //!   stages a TOTP enrollment.
 //! - **恢复** — an instance configured with no legacy password whose
 //!   authenticator is lost. The only route in is a one-time token from
-//!   `one-go admin recovery` on the host, redeemed with
+//!   `nubeshelf admin recovery` on the host, redeemed with
 //!   `POST /api/admin/recover`.
 //! - **登录** — the ordinary case: six digits, a seven-day session.
 //!
 //! The two proofs end in the same place — an `Enrollment` — so they share
 //! the `EnrollmentForm` and the confirm call. On mount the page recovers
-//! a pending enrollment this browser already staged (the `onego_enroll`
+//! a pending enrollment this browser already staged (the `nubeshelf_enroll`
 //! cookie), so a reload does not strand the owner in front of a start
 //! form whose next submit would only 409.
 //!
@@ -630,7 +630,7 @@ pub fn admin_login(props: &AdminLoginProps) -> Html {
                     </button>
                     <p class="notice">
                         { "口令忘记或未设置？只能在本机运行 " }
-                        <code class="code">{ "one-go admin recovery" }</code>
+                        <code class="code">{ "nubeshelf admin recovery" }</code>
                         { "，用打印出来的令牌重置认证器。" }
                         <Link<Route> to={Route::AdminRecover} classes="link">{ "使用恢复令牌" }</Link<Route>>
                     </p>
@@ -645,7 +645,7 @@ pub fn admin_login(props: &AdminLoginProps) -> Html {
                 <form class="form" onsubmit={on_recover}>
                     <p class="hint">
                         { "在本机停止服务后运行 " }
-                        <code class="code">{ "one-go admin recovery" }</code>
+                        <code class="code">{ "nubeshelf admin recovery" }</code>
                         { "，把输出的一次性令牌粘贴到下面。令牌 15 分钟内有效，且只能使用一次。" }
                     </p>
                     <label class="label" for="recovery-token">{ "一次性恢复令牌" }</label>

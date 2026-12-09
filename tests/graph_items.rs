@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use one_go::graph::{Graph, GraphError, Item, ItemKind, OAuthEndpoints, TokenManager};
-use one_go::store::{Settings, Store};
+use nubeshelf::graph::{Graph, GraphError, Item, ItemKind, OAuthEndpoints, TokenManager};
+use nubeshelf::store::{Settings, Store};
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 use wiremock::matchers::{bearer_token, method, path, query_param};

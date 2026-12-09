@@ -27,7 +27,7 @@ pub(crate) const ADMIN_TOTP_SECRET_KEY: &str = "meta:admin_totp_secret";
 pub(crate) const ADMIN_LAST_TOTP_STEP_KEY: &str = "meta:admin_last_totp_step";
 /// The legacy site password, removed by the enrollment commit.
 pub(crate) const SITE_PASSWORD_KEY: &str = "meta:site_password";
-/// The one-time recovery ticket `one-go admin recovery` leaves behind (spec §5.1). One key, one
+/// The one-time recovery ticket `nubeshelf admin recovery` leaves behind (spec §5.1). One key, one
 /// ticket: the CLI is the only writer, and a second run replaces the first because the newest ticket
 /// is the one the operator is still holding.
 pub(crate) const ADMIN_RECOVERY_TICKET_KEY: &str = "meta:admin_recovery_ticket";
@@ -329,7 +329,7 @@ impl Store {
         self.read_counter(ADMIN_LAST_TOTP_STEP_KEY)
     }
 
-    /// The recovery ticket `one-go admin recovery` wrote, if one is still on file.
+    /// The recovery ticket `nubeshelf admin recovery` wrote, if one is still on file.
     ///
     /// The rules match the pending-enrollment record, because the two are the same kind of object: a
     /// single JSON value, never the raw token, and a value that does not decode reads as **absent**

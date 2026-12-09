@@ -3,8 +3,8 @@ use actix_web::http::header::{self, HeaderMap};
 use actix_web::http::StatusCode;
 use actix_web::web::Data;
 use actix_web::{test, App};
-use one_go::store::{Settings, StreamMode};
-use one_go::{build_app_state_with, AppState};
+use nubeshelf::store::{Settings, StreamMode};
+use nubeshelf::{build_app_state_with, AppState};
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use url::Url;
@@ -27,13 +27,13 @@ const CONFIGURED_REDIRECT: &str = "https://drive.example/api/auth/callback";
 
 /// The code a correct authenticator shows during `step`.
 fn code_at(step: i64) -> String {
-    one_go::admin::totp_for_secret(ADMIN_SECRET)
+    nubeshelf::admin::totp_for_secret(ADMIN_SECRET)
         .expect("the fixture secret is usable")
         .generate((step * 30) as u64)
 }
 
 fn current_step() -> i64 {
-    one_go::web::api::unix_now().max(0) / 30
+    nubeshelf::web::api::unix_now().max(0) / 30
 }
 
 /// The code a correct authenticator shows right now.
@@ -53,7 +53,7 @@ impl Fixture {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = build_app_state_with(
             dir.path(),
-            one_go::graph::OAuthEndpoints { base: server.uri() },
+            nubeshelf::graph::OAuthEndpoints { base: server.uri() },
             format!("{}/v1.0", server.uri()),
             100,
         )
@@ -91,9 +91,9 @@ impl Fixture {
 
     fn session(&self) -> String {
         let ver = self.state.store.session_version().expect("session version");
-        one_go::web::cookies::sign_session(
+        nubeshelf::web::cookies::sign_session(
             &self.state.secret,
-            one_go::web::api::unix_now() + 60,
+            nubeshelf::web::api::unix_now() + 60,
             ver,
         )
     }
@@ -267,7 +267,7 @@ fn with_session(req: test::TestRequest, session: Option<&str>) -> test::TestRequ
 async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
     let state = state.clone();
     let app = test::init_service(
-        App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+        App::new().configure(move |cfg| nubeshelf::configure_app(cfg, state.clone())),
     )
     .await;
     let resp = test::call_service(&app, req.to_request()).await;

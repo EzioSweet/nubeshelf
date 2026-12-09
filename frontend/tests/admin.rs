@@ -9,10 +9,10 @@ use wasm_bindgen::{JsCast, JsValue};
 use yew::prelude::*;
 use yew_router::prelude::*;
 
-use one_go_frontend::state::site::use_site_store;
-use one_go_frontend::state::SiteStore;
-use one_go_frontend::types::Config;
-use one_go_frontend::views::admin_view::{login_mode, AdminView, LoginMode};
+use nubeshelf_frontend::state::site::use_site_store;
+use nubeshelf_frontend::state::SiteStore;
+use nubeshelf_frontend::types::Config;
+use nubeshelf_frontend::views::admin_view::{login_mode, AdminView, LoginMode};
 
 /// Yields one macrotask turn (a 0 ms timer), letting Yew's scheduled
 /// render, promise continuations and timers all run. A microtask-only

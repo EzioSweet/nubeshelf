@@ -3,9 +3,9 @@ use actix_web::http::header::HeaderMap;
 use actix_web::http::StatusCode;
 use actix_web::web::Data;
 use actix_web::{test, App};
-use one_go::store::{Settings, StreamMode};
-use one_go::util::graph_escape;
-use one_go::{build_app_state_with, AppState};
+use nubeshelf::store::{Settings, StreamMode};
+use nubeshelf::util::graph_escape;
+use nubeshelf::{build_app_state_with, AppState};
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method, path as request_path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -34,7 +34,7 @@ impl Fixture {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = build_app_state_with(
             dir.path(),
-            one_go::graph::OAuthEndpoints { base: server.uri() },
+            nubeshelf::graph::OAuthEndpoints { base: server.uri() },
             format!("{}/v1.0", server.uri()),
             100,
         )
@@ -267,7 +267,7 @@ impl Res {
 async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
     let state = state.clone();
     let app = test::init_service(
-        App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+        App::new().configure(move |cfg| nubeshelf::configure_app(cfg, state.clone())),
     )
     .await;
     let resp = test::call_service(&app, req.to_request()).await;
@@ -917,9 +917,9 @@ async fn an_unlocked_cookie_opens_the_locked_subtree() {
     f.mount_download_url("/secret/file.mp4", 1).await;
     f.forbid_cdn().await;
 
-    let token = one_go::web::cookies::sign_unlock(
+    let token = nubeshelf::web::cookies::sign_unlock(
         &f.state.secret,
-        one_go::web::api::unix_now() + 60,
+        nubeshelf::web::api::unix_now() + 60,
         &["/secret".to_string()],
     );
     let res = send(
@@ -954,9 +954,9 @@ async fn streaming_follows_the_public_access_switch() {
         assert_eq!(res.error_code(), "unauthorized", "{uri}");
     }
 
-    let session = one_go::web::cookies::sign_session(
+    let session = nubeshelf::web::cookies::sign_session(
         &f.state.secret,
-        one_go::web::api::unix_now() + 60,
+        nubeshelf::web::api::unix_now() + 60,
         f.state.store.session_version().unwrap(),
     );
     let authenticated = f
@@ -1026,9 +1026,9 @@ async fn the_presigned_request_carries_only_the_range_header() {
     f.mount_cdn_range("bytes=0-1", partial("bytes 0-1/10", b"01"))
         .await;
 
-    let session = one_go::web::cookies::sign_session(
+    let session = nubeshelf::web::cookies::sign_session(
         &f.state.secret,
-        one_go::web::api::unix_now() + 60,
+        nubeshelf::web::api::unix_now() + 60,
         f.state.store.session_version().unwrap(),
     );
     let res = send(

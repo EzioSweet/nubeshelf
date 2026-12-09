@@ -2,9 +2,9 @@ use actix_web::cookie::Cookie;
 use actix_web::http::{header, StatusCode};
 use actix_web::web::Data;
 use actix_web::{test, App};
-use one_go::store::Settings;
-use one_go::util::graph_escape;
-use one_go::{build_app_state_with, AppState};
+use nubeshelf::store::Settings;
+use nubeshelf::util::graph_escape;
+use nubeshelf::{build_app_state_with, AppState};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path as request_path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -25,7 +25,7 @@ impl Fixture {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = build_app_state_with(
             dir.path(),
-            one_go::graph::OAuthEndpoints { base: server.uri() },
+            nubeshelf::graph::OAuthEndpoints { base: server.uri() },
             format!("{}/v1.0", server.uri()),
             100,
         )
@@ -198,7 +198,7 @@ impl Res {
     fn unlock_cookie(&self) -> Option<&Cookie<'static>> {
         self.cookies
             .iter()
-            .find(|cookie| cookie.name() == one_go::web::cookies::UNLOCK_COOKIE)
+            .find(|cookie| cookie.name() == nubeshelf::web::cookies::UNLOCK_COOKIE)
     }
 
     fn unlock_token(&self) -> String {
@@ -213,7 +213,7 @@ impl Res {
 async fn send(state: &Data<AppState>, req: test::TestRequest) -> Res {
     let state = state.clone();
     let app = test::init_service(
-        App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+        App::new().configure(move |cfg| nubeshelf::configure_app(cfg, state.clone())),
     )
     .await;
     let resp = test::call_service(&app, req.to_request()).await;
@@ -298,7 +298,7 @@ async fn a_correct_password_unlocks_the_directory_for_the_next_listing() {
     assert_eq!(
         cookie.max_age(),
         Some(actix_web::cookie::time::Duration::seconds(
-            one_go::web::cookies::COOKIE_TTL_SECS
+            nubeshelf::web::cookies::COOKIE_TTL_SECS
         ))
     );
 
@@ -493,10 +493,10 @@ async fn a_deep_path_unlocks_its_nearest_locked_ancestor() {
 
     assert_eq!(res.status, StatusCode::OK);
     assert_eq!(res.json(), json!({"path": "/a"}));
-    let payload = one_go::web::cookies::verify_unlock(
+    let payload = nubeshelf::web::cookies::verify_unlock(
         &f.state.secret,
         &res.unlock_token(),
-        one_go::web::api::unix_now(),
+        nubeshelf::web::api::unix_now(),
     )
     .expect("valid unlock cookie");
     assert_eq!(payload.paths, vec!["/a".to_string()]);
@@ -532,10 +532,10 @@ async fn sequential_unlocks_keep_every_directory_in_the_cookie() {
         .await;
     assert_eq!(second.status, StatusCode::OK);
 
-    let payload = one_go::web::cookies::verify_unlock(
+    let payload = nubeshelf::web::cookies::verify_unlock(
         &f.state.secret,
         &second.unlock_token(),
-        one_go::web::api::unix_now(),
+        nubeshelf::web::api::unix_now(),
     )
     .expect("valid unlock cookie");
     assert_eq!(payload.paths, vec!["/a".to_string(), "/b".to_string()]);
@@ -544,16 +544,16 @@ async fn sequential_unlocks_keep_every_directory_in_the_cookie() {
         .unlock_with_cookie("/a", "pw-a", &second.unlock_token())
         .await;
     assert_eq!(again.status, StatusCode::OK);
-    let payload = one_go::web::cookies::verify_unlock(
+    let payload = nubeshelf::web::cookies::verify_unlock(
         &f.state.secret,
         &again.unlock_token(),
-        one_go::web::api::unix_now(),
+        nubeshelf::web::api::unix_now(),
     )
     .expect("valid unlock cookie");
     // Both directories stay listed, and the one just unlocked moves to the end of the list — the
     // order is recency, which is what `merged_unlocks` evicts from when the list hits its cap.
     assert_eq!(payload.paths, vec!["/b".to_string(), "/a".to_string()]);
-    assert!(payload.exp > one_go::web::api::unix_now() + 6 * 24 * 3600);
+    assert!(payload.exp > nubeshelf::web::api::unix_now() + 6 * 24 * 3600);
 }
 
 #[actix_web::test]
@@ -564,27 +564,27 @@ async fn an_unlock_beyond_the_cap_drops_the_oldest_entries() {
 
     // A cookie already at the cap: the newest unlock must not push it past the limit, and the entry
     // that goes is the one unlocked longest ago.
-    let existing: Vec<String> = (1..=one_go::web::api::UNLOCK_LIST_LIMIT)
+    let existing: Vec<String> = (1..=nubeshelf::web::api::UNLOCK_LIST_LIMIT)
         .map(|index| format!("/d{index:02}"))
         .collect();
-    let token = one_go::web::cookies::sign_unlock(
+    let token = nubeshelf::web::cookies::sign_unlock(
         &f.state.secret,
-        one_go::web::api::unix_now() + 60,
+        nubeshelf::web::api::unix_now() + 60,
         &existing,
     );
 
     let res = f.unlock_with_cookie("/new", "pw", &token).await;
 
     assert_eq!(res.status, StatusCode::OK);
-    let payload = one_go::web::cookies::verify_unlock(
+    let payload = nubeshelf::web::cookies::verify_unlock(
         &f.state.secret,
         &res.unlock_token(),
-        one_go::web::api::unix_now(),
+        nubeshelf::web::api::unix_now(),
     )
     .expect("valid unlock cookie");
     assert_eq!(
         payload.paths.len(),
-        one_go::web::api::UNLOCK_LIST_LIMIT,
+        nubeshelf::web::api::UNLOCK_LIST_LIMIT,
         "the list stays bounded, so the cookie cannot grow past the browser's ~4 KB ceiling"
     );
     assert!(
@@ -612,10 +612,10 @@ async fn unlocking_a_corrupt_cookie_path_list_still_succeeds() {
     let res = f.unlock_with_cookie("/a", "pw", "garbage").await;
 
     assert_eq!(res.status, StatusCode::OK);
-    let payload = one_go::web::cookies::verify_unlock(
+    let payload = nubeshelf::web::cookies::verify_unlock(
         &f.state.secret,
         &res.unlock_token(),
-        one_go::web::api::unix_now(),
+        nubeshelf::web::api::unix_now(),
     )
     .expect("valid unlock cookie");
     assert_eq!(payload.paths, vec!["/a".to_string()]);
@@ -640,10 +640,10 @@ async fn unlocking_follows_the_public_access_switch() {
     f.state.settings.write().await.public_access = true;
     let res = f.unlock("/a", "pw").await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.json());
-    let payload = one_go::web::cookies::verify_unlock(
+    let payload = nubeshelf::web::cookies::verify_unlock(
         &f.state.secret,
         &res.unlock_token(),
-        one_go::web::api::unix_now(),
+        nubeshelf::web::api::unix_now(),
     )
     .expect("valid unlock cookie");
     assert_eq!(payload.paths, vec!["/a".to_string()]);
@@ -679,10 +679,10 @@ async fn the_root_password_file_unlocks_the_root() {
 
     assert_eq!(res.status, StatusCode::OK);
     assert_eq!(res.json(), json!({"path": "/"}));
-    let payload = one_go::web::cookies::verify_unlock(
+    let payload = nubeshelf::web::cookies::verify_unlock(
         &f.state.secret,
         &res.unlock_token(),
-        one_go::web::api::unix_now(),
+        nubeshelf::web::api::unix_now(),
     )
     .expect("valid unlock cookie");
     assert_eq!(payload.paths, vec!["/".to_string()]);
@@ -705,10 +705,10 @@ async fn unlocking_under_a_root_stores_the_real_locked_dir_in_the_cookie() {
     // 响应给前端的仍是虚拟目录
     assert_eq!(unlocked.json(), json!({"path": "/sub"}));
     // Cookie 载荷是真实路径
-    let payload = one_go::web::cookies::verify_unlock(
+    let payload = nubeshelf::web::cookies::verify_unlock(
         &f.state.secret,
         &unlocked.unlock_token(),
-        one_go::web::api::unix_now(),
+        nubeshelf::web::api::unix_now(),
     )
     .expect("unlock cookie verifies");
     assert_eq!(payload.paths, ["/media/sub".to_string()]);
@@ -726,9 +726,9 @@ async fn old_unlock_cookie_does_not_open_the_new_root_lock() {
     f.forbid_children("/media").await;
     // 换根前（根为 "/" 时代）签发的 Cookie：条目是旧虚拟路径 "/"。按真实路径解释时
     // 它命中的是盘根 "/"，绝不能放行新根 "/media" 自身的锁（Review Focus #1）。
-    let legacy = one_go::web::cookies::sign_unlock(
+    let legacy = nubeshelf::web::cookies::sign_unlock(
         &f.state.secret,
-        one_go::web::api::unix_now() + 3600,
+        nubeshelf::web::api::unix_now() + 3600,
         &["/".to_string()],
     );
     let res = f.list_with_cookie("/", &legacy).await;

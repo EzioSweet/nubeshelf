@@ -311,12 +311,12 @@ fn shell() -> Html {
         .as_ref()
         .map(|config| {
             if config.site_title.is_empty() {
-                "one-go".to_string()
+                "NubeShelf".to_string()
             } else {
                 config.site_title.clone()
             }
         })
-        .unwrap_or_else(|| "one-go".to_string());
+        .unwrap_or_else(|| "NubeShelf".to_string());
     let logo = state
         .config
         .as_ref()

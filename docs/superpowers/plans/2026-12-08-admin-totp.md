@@ -1,4 +1,4 @@
-# one-go 管理员 TOTP 与公开只读访问 Implementation Plan
+# nubeshelf 管理员 TOTP 与公开只读访问 Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -147,7 +147,7 @@ Expected: FAIL，模块或函数尚不存在。
 
 - [ ] **Step 3: Implement the primitives**
 
-- 用 `totp_rs::{Algorithm, Secret, TOTP}` 构造固定 SHA-1/6 位/30 秒/skew 1；issuer 固定 `one-go`，account 固定 `admin`，避免用户标题中的冒号破坏 URI。
+- 用 `totp_rs::{Algorithm, Secret, TOTP}` 构造固定 SHA-1/6 位/30 秒/skew 1；issuer 固定 `nubeshelf`，account 固定 `admin`，避免用户标题中的冒号破坏 URI。
 - `verify_code` 遍历 `now / 30` 的前一步、当前步、后一步；跳过 `<= last_step` 的步，用现有 HMAC 固定宽度比较思路比较 6 位码，返回匹配步。
 - `qr_data_url` 用 `QrCode::new(totp.get_url())`、`render::<svg::Color>()`、`.min_dimensions(240, 240)` 生成 SVG，再用标准 Base64 编码。
 - `RateLimiter` 用 `Mutex<HashMap<String, Vec<i64>>>` 保存失败时间，单条记录上限 5；全局 scope 使用固定 key `global`，上限 30。查询时清理超过 300 秒的记录；最多保留 1024 个 scope，仍满时清空全部记录并拒绝本次尝试，避免匿名 IP 造成无界内存增长。
@@ -266,7 +266,7 @@ git commit -m "feat(admin): persist public access and version admin sessions"
 
 把 `tests/api_setup.rs` 的旧“保存即写设置/发会话”测试替换为：
 
-- 新安装 `POST /api/setup` 返回 200、二维码 data URL、`onego_setup` Cookie；`Settings::load.client_id` 仍为空，`admin_secret` 仍为 `None`。
+- 新安装 `POST /api/setup` 返回 200、二维码 data URL、`nubeshelf_setup` Cookie；`Settings::load.client_id` 仍为空，`admin_secret` 仍为 `None`。
 - 无 Cookie 的 `GET /api/setup/qr` 返回 401；错误 Cookie 返回 401。
 - 错误 6 位码返回 401，正式设置仍未提交；正确码返回 200、`session` Cookie，settings/admin secret/version/last step 全部落 sled。
 - 响应 JSON 不包含 secret 或 `otpauth`；二维码与设置响应带 `Cache-Control: no-store`。
@@ -285,7 +285,7 @@ Expected: FAIL，新端点/行为不存在。
 - [ ] **Step 3: Implement the setup state machine**
 
 - `SetupBody` 删除 `site_password`；构造 `Settings` 时 `public_access = true`、`site_password = ""`。
-- `POST /api/setup`：仅 `client_id` 为空可调用；若已有未过期 pending，返回 409；否则生成 20 字节 secret、32 字节 cookie token，保存 `PendingEnrollment::Setup`，返回二维码并设置 `onego_setup`。
+- `POST /api/setup`：仅 `client_id` 为空可调用；若已有未过期 pending，返回 409；否则生成 20 字节 secret、32 字节 cookie token，保存 `PendingEnrollment::Setup`，返回二维码并设置 `nubeshelf_setup`。
 - 新增 `setup_cookie` / `cleared_setup_cookie`，复用现有 Cookie flags，TTL 900 秒。
 - `GET /api/setup/qr`：校验 Cookie token 哈希、kind、过期时间，返回同一二维码。
 - `POST /api/setup/confirm`：校验 pending 与 6 位码；用一个 sled batch 写 settings、`meta:admin_totp_secret`、`meta:admin_session_version = 0`、`meta:admin_last_totp_step`，删除 pending 与旧 `meta:site_password`；flush 后更新内存和 `TokenManager`，签发 `ver = 0` 会话 Cookie并清除 setup Cookie。
@@ -414,7 +414,7 @@ git commit -m "feat(auth): protect admin writes and add public read mode"
 `tests/api_migration.rs`：
 
 - 旧 `site_password = "old"`、无 admin secret：`migrationRequired = true`、`publicAccess = false`。
-- 错误旧口令 401 且不创建 pending；正确旧口令返回二维码和 `onego_enroll` Cookie。
+- 错误旧口令 401 且不创建 pending；正确旧口令返回二维码和 `nubeshelf_enroll` Cookie。
 - 迁移确认错误码不删旧口令；正确码写 admin secret、删 `meta:site_password`、发 `ver = 1` 会话，旧 Cookie 失效。
 - 旧口令为空：`POST /api/admin/migrate` 返回 403 `recovery_required`。
 - CLI 生成 token 后：库中只有哈希、过期时间 900 秒、会话版本已递增；终端输出包含 token。
@@ -426,7 +426,7 @@ git commit -m "feat(auth): protect admin writes and add public read mode"
 - 已绑定 OTP 但认证器丢失的实例：CLI 恢复 token 同样可兑换、确认并替换 secret；旧会话在 CLI 执行时已失效。
 - 恢复端点纳入限速；错误 token 连续失败触发 429。
 
-`src/cli.rs` 增加解析测试：`one-go admin recovery --data-dir /tmp/x` 能解析，原根参数形式仍可用。
+`src/cli.rs` 增加解析测试：`nubeshelf admin recovery --data-dir /tmp/x` 能解析，原根参数形式仍可用。
 
 - [ ] **Step 2: Run tests and verify failure**
 
@@ -435,11 +435,11 @@ Expected: FAIL，命令和端点不存在。
 
 - [ ] **Step 3: Implement migration and recovery**
 
-- `Cli` 增加 `Option<AdminCommand>`；`--data-dir` 使用 `global = true`，保持 `one-go --listen ... --data-dir ...` 与 `one-go admin recovery --data-dir ...` 两种形式。
+- `Cli` 增加 `Option<AdminCommand>`；`--data-dir` 使用 `global = true`，保持 `nubeshelf --listen ... --data-dir ...` 与 `nubeshelf admin recovery --data-dir ...` 两种形式。
 - `main` 在 `AdminCommand::Recovery` 时打开 Store、生成 32 字节 token、保存 `RecoveryTicket` 哈希、会话版本加一、flush，然后只打印 token 并退出；不启动 HTTP。
 - `Settings::load` 的旧口令迁移默认值确保旧私网实例不会在升级时突然公开。
 - `POST /api/admin/migrate`：要求 `migrationRequired` 且旧口令非空；限速并常量时间比较；成功创建 `PendingEnrollment::Migration`。
-- `POST /api/admin/recover`：限速并常量时间比较 token 哈希；用一个 batch 删除 ticket、写入 pending（覆盖旧 pending）；返回二维码和新的 `onego_enroll` Cookie。
+- `POST /api/admin/recover`：限速并常量时间比较 token 哈希；用一个 batch 删除 ticket、写入 pending（覆盖旧 pending）；返回二维码和新的 `nubeshelf_enroll` Cookie。
 - `GET /api/admin/enrollment`：校验 Cookie 与 pending；Reset 类型还要求管理员，Migration/Recovery 不要求。
 - `POST /api/admin/enrollment/confirm`：
   - Migration/Recovery：验证新 secret 的码，batch 写 admin secret、`version = current + 1`、last step，删除 pending、旧口令和 ticket，发新会话。
@@ -482,7 +482,7 @@ git commit -m "feat(admin): migrate legacy installs and add local recovery"
 - 新二维码错误确认码返回 401，旧 secret/version 不变。
 - 正确确认新码：secret 替换、version 加一、last step 更新、pending 删除；当前响应带新版本会话 Cookie。
 - 重置前签发的另一会话 Cookie 在重置后 401。
-- 重置 pending 存在时，未登录用户仅凭 `onego_enroll` Cookie 不能确认；必须同时持有匹配版本的管理员会话。
+- 重置 pending 存在时，未登录用户仅凭 `nubeshelf_enroll` Cookie 不能确认；必须同时持有匹配版本的管理员会话。
 - start/confirm 均纳入限速。
 
 - [ ] **Step 2: Run tests and verify failure**
@@ -494,7 +494,7 @@ Expected: FAIL，Reset 分支尚未实现。
 
 - `POST /api/admin/otp/start` 调用 `require_admin`，用当前 secret、last step 和限流验证 `currentCode`；成功后立即持久化 last step，再创建 `PendingEnrollment::Reset`，`session_version` 记录当前版本。
 - `POST /api/admin/enrollment/confirm` 的 Reset 分支要求有效管理员会话且版本等于 pending 基础版本；验证新 secret 的码；batch 写新 secret、`version + 1`、last step、删除 pending；返回新版本会话 Cookie。
-- 重置确认后清除 `onego_enroll` Cookie。
+- 重置确认后清除 `nubeshelf_enroll` Cookie。
 
 - [ ] **Step 4: Run reset and full admin tests**
 
@@ -702,7 +702,7 @@ git commit -m "feat(admin-ui): move settings and OTP rotation into admin page"
 - 初始化改为“Azure/站点设置 → 扫描二维码 → 输入 6 位码 → Microsoft 授权”。
 - 默认公开完整只读访问；`/admin` 可关闭。
 - `/admin` 设置项和 OTP 重置流程。
-- 旧口令实例迁移；无口令实例执行 `one-go admin recovery --data-dir ./data`。
+- 旧口令实例迁移；无口令实例执行 `nubeshelf admin recovery --data-dir ./data`。
 - 删除站点口令、`/login`、设置浮层、口令不能清除等旧说明。
 - 更新路由、API 概览、手工验收清单和已知限制。
 - 保留首次初始化应先在可信网络完成的警告。

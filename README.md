@@ -1,4 +1,4 @@
-# one-go
+# NubeShelf
 
 一个自己部署、只给自己用的 OneDrive 在线网盘。单个 Rust 二进制（前端产物已 embed 在内），浏览器里浏览目录、预览图片/文本/PDF、播放音视频（可续播）、收藏、记录最近访问；目录里放一个 `.password` 文件即可锁住该子树。只读，不做上传/删除/改名。
 
@@ -14,30 +14,30 @@
 
 ## 1. 准备 Azure 应用注册
 
-one-go 用 Microsoft Graph 的授权码流程读取 OneDrive，需要你自己的一个应用注册（免费，个人/工作账号都能建）。
+NubeShelf 用 Microsoft Graph 的授权码流程读取 OneDrive，需要你自己的一个应用注册（免费，个人/工作账号都能建）。
 
 1. 打开 [Azure 门户 → Microsoft Entra ID → 应用注册](https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade) → **新注册**。
 2. **受支持的账户类型** 选其一：
    - 个人版 OneDrive → *仅此组织目录中的账户*（单租户）或 *任何组织目录和个人账户*；
    - 工作/学校账号（含 E5 开发者订阅）→ *仅我的组织目录中的账户*（**单租户**）。
-   - one-go 的 `tenant` 字段支持 `organizations`（工作/学校）、`consumers`（个人版）或直接填租户 ID。
+   - nubeshelf 的 `tenant` 字段支持 `organizations`（工作/学校）、`consumers`（个人版）或直接填租户 ID。
 3. **重定向 URI**：平台选 **Web**，地址填
 
    ```
    https://你的域名/api/auth/callback
    ```
 
-   必须与 one-go 实际使用的回调地址逐字节一致（协议、主机、端口、路径）。**显式填写的回调地址通常必须是 `https`**；本地开发可以直接使用 `http://localhost:8080/api/auth/callback` 或 `http://127.0.0.1:8080/api/auth/callback`，初始化向导和 `/admin` 都会接受。其他 `http` 地址仍会被拒绝，IPv6 loopback `http://[::1]:...` 也不支持。也可以清空此字段，让后端按访问域名和 `X-Forwarded-Proto` 推断；正式部署请填公网 `https` 域名。
+   必须与 nubeshelf 实际使用的回调地址逐字节一致（协议、主机、端口、路径）。**显式填写的回调地址通常必须是 `https`**；本地开发可以直接使用 `http://localhost:8080/api/auth/callback` 或 `http://127.0.0.1:8080/api/auth/callback`，初始化向导和 `/admin` 都会接受。其他 `http` 地址仍会被拒绝，IPv6 loopback `http://[::1]:...` 也不支持。也可以清空此字段，让后端按访问域名和 `X-Forwarded-Proto` 推断；正式部署请填公网 `https` 域名。
 4. 记下 **应用程序（客户端）ID** → 初始化向导里的 `client_id`。
 5. **证书与机密** → **新建客户端机密**，把 **值** 记下来 → `client_secret`。机密只显示一次，离开页面就再也看不到。
 6. **API 权限** → 添加权限 → **Microsoft Graph → 委托权限**，只勾这两项：
    - `Files.Read` —— 只读访问用户自己的文件（够用且最小）
    - `offline_access` —— 拿 refresh token，否则每次 access token 过期就要重新登录微软
-   不需要 `Files.ReadWrite`：one-go 是只读网盘。
+   不需要 `Files.ReadWrite`：nubeshelf 是只读网盘。
 7. 如果用的是工作/学校租户，点 **授予管理员同意**（Grant admin consent）。没有这一步，授权页会报 `AADSTS65001`。个人版（`consumers`）没有这个按钮，跳过。
 8. （仅企业/学校租户）**应用注册 → 身份验证 → 高级（可选）** 里 "支持账户类型" 与第 2 步保持一致；`tenant` 填 `organizations` 或该租户 ID 都行。
 
-> E5 开发者订阅需要每 90 天在开发者计划里续期，不续期租户和文件都会被微软清理。one-go 只是浏览前端，不承担数据保管。
+> E5 开发者订阅需要每 90 天在开发者计划里续期，不续期租户和文件都会被微软清理。nubeshelf 只是浏览前端，不承担数据保管。
 
 ## 2. 构建
 
@@ -93,7 +93,7 @@ cargo test --release --test api_static
 ## 3. 运行
 
 ```bash
-./target/release/one-go --listen 0.0.0.0:8080 --data-dir /data
+./target/release/nubeshelf --listen 0.0.0.0:8080 --data-dir /data
 ```
 
 | 参数 | 默认 | 说明 |
@@ -103,7 +103,7 @@ cargo test --release --test api_static
 
 没有别的参数，没有配置文件，不读环境变量。站点标题、公开访问开关、播放模式、Azure 凭据全部在 `/admin` 里改，写进 sled。
 
-维护用的子命令只有一个，且必须在**服务已停止**时跑（sled 独占数据目录）：`one-go admin recovery --data-dir <dir>`，见第 4 节「旧实例：迁移与恢复」。
+维护用的子命令只有一个，且必须在**服务已停止**时跑（sled 独占数据目录）：`nubeshelf admin recovery --data-dir <dir>`，见第 4 节「旧实例：迁移与恢复」。
 
 ## 4. 初始化向导与管理员登录
 
@@ -158,10 +158,10 @@ cargo test --release --test api_static
 2. 在数据目录的运行机器上执行：
 
    ```bash
-   one-go admin recovery --data-dir ./data
+   nubeshelf admin recovery --data-dir ./data
    ```
 
-   `--data-dir` 要与服务启动时用的一致（默认 `./data`）。放在子命令前面或后面都能解析：`one-go --data-dir ./data admin recovery` 等价。命令只往 stdout 打印一个一次性令牌，库里只存它的哈希，有效期 15 分钟。
+   `--data-dir` 要与服务启动时用的一致（默认 `./data`）。放在子命令前面或后面都能解析：`nubeshelf --data-dir ./data admin recovery` 等价。命令只往 stdout 打印一个一次性令牌，库里只存它的哈希，有效期 15 分钟。
 3. 重启服务，打开 `/admin/recover`（`/admin` 上的「用本机恢复令牌」也会到那里），粘贴令牌 → 扫码 → 输入 6 位动态码确认。
 
 令牌兑换后立即作废，且会取代任何已存在的待绑定记录；如果随后的绑定过期了，令牌不能再用，重新跑一次命令即可。确认之前**不删除**现有 secret，所以命令误执行不会留下认证空窗；确认成功才替换，并让所有旧会话失效。
@@ -181,23 +181,23 @@ cargo test --release --test api_static
 ## 5. Docker
 
 ```bash
-docker build -t one-go .
-docker run -d --name one-go -p 8080:8080 -v onego:/data one-go
+docker build -t nubeshelf .
+docker run -d --name nubeshelf -p 8080:8080 -v nubeshelf:/data nubeshelf
 ```
 
 镜像是三阶段构建（见 `Dockerfile`）：`rust:1.99.1-slim-bookworm`（装 wasm32 target + Trunk 0.22.2 后 `trunk build --release --locked`）构建前端 → `rust:slim-bookworm` 构建后端 → `debian:bookworm-slim` 运行。后端阶段保持原样（MSRV 1.82 的契约不变，完整构建的 1.99.1 只用于前端阶段，见 2.1）。前端产物在 `cargo build --release` **之前** 拷进后端构建阶段，原因同 2.1。
 
-运行时镜像里只有 `/usr/local/bin/one-go` 和 `ca-certificates`；`/data` 是卷，sled 数据在里面。容器以 exec 形式启动，`docker stop` 会发 SIGTERM。
+运行时镜像里只有 `/usr/local/bin/nubeshelf` 和 `ca-certificates`；`/data` 是卷，sled 数据在里面。容器以 exec 形式启动，`docker stop` 会发 SIGTERM。
 
 反代 + TLS（certbot 签发）示例：
 
 ```yaml
 services:
-  one-go:
-    image: one-go
+  nubeshelf:
+    image: nubeshelf
     restart: unless-stopped
     ports: ["127.0.0.1:8080:8080"]
-    volumes: ["onego:/data"]
+    volumes: ["nubeshelf:/data"]
 
   nginx:
     image: nginx:alpine
@@ -210,7 +210,7 @@ services:
 
 ## 6. 反向代理
 
-one-go 需要知道"用户实际用的域名和协议"，两件事依赖它：
+nubeshelf 需要知道"用户实际用的域名和协议"，两件事依赖它：
 
 1. **Cookie 的 `Secure` 标记**：判定为 https 时，会话 Cookie 与解锁 Cookie 都带 `Secure`。
 2. **回调地址的推断**：设置里 `redirectUri` 留空时，回调地址按 `X-Forwarded-Proto` 的协议 + `Host` 头拼出来。
@@ -260,7 +260,7 @@ location / {
 真实凭据下的端到端验收（部署完成后自己跑一遍）：
 
 1. `(cd frontend && trunk build --release --locked) && cargo build --release` 通过。
-2. 空目录启动：`./target/release/one-go --listen 127.0.0.1:8080 --data-dir /tmp/onego-e2e`。
+2. 空目录启动：`./target/release/nubeshelf --listen 127.0.0.1:8080 --data-dir /tmp/nubeshelf-e2e`。
 3. 浏览器打开 → `/setup` → 填真实 Azure 凭据 → **保存并绑定认证器** → 扫码 → 输 6 位动态码 → **确认并完成绑定** → 登录 Microsoft → 看到文件列表。确认前故意输错一次码：配置不应被提交，页面应停在二维码上。
 4. 关掉公开访问前，用另一个没有会话的浏览器（或无痕窗口）打开同一地址：应能浏览、预览、播放、下载。
 5. `/admin`：未登录时显示 6 位动态码输入框；输入认证器上的当前码后进入设置页；顶栏出现 **退出登录**。
@@ -273,13 +273,13 @@ location / {
 10. `/admin` 设置：改站点标题（顶栏立刻变）；站点 Logo 填一个图片地址（顶栏出现图片）；切换 `streamMode` 为 `proxy` 后视频仍可播；改动凭据触发重新授权流程（保存前有确认勾选，保存后 `authorized` 变未连接）。
 11. **重置认证器**：`/admin` → 重置认证器 → 输当前 6 位码 → 扫新二维码 → 输新码确认。之后旧认证器不再能登录，**另一个浏览器上已登录的管理员会话被踢出**。
 12. **旧口令实例迁移**：拿一份本分支之前的数据目录启动 → `/admin` 显示迁移表单 → 输原口令 → 扫码 → 输码确认 → 新认证器可用，旧口令失效。
-13. **无口令实例恢复**：停服务 → `one-go admin recovery --data-dir <dir>` → 记下打印的令牌 → 重启 → `/admin/recover` 粘贴令牌 → 扫码 → 输码确认 → 管理员可用。
+13. **无口令实例恢复**：停服务 → `nubeshelf admin recovery --data-dir <dir>` → 记下打印的令牌 → 重启 → `/admin/recover` 粘贴令牌 → 扫码 → 输码确认 → 管理员可用。
 14. **根文件夹（初始化）**：另起空数据目录，初始化第一阶段填 `/Photos` 后完成绑定与 Microsoft 授权，首页只见该目录内容、根显示为虚拟 `/`，面包屑无上层（根目录下没有 `/Photos` 一层）。
 15. **根文件夹（`/admin` 改根）**：在 `/admin` 把根改到另一个文件夹路径，保存后立即生效且不要求重新授权（不跳重新授权、仍处已连接状态）；旧根下已解锁的目录在新根下可能需要重新输入口令；收藏条目点进新根下的同名相对路径，可能 404，符合快照语义。
 16. **根文件夹与目录锁**：根自身放 `.password` 后，虚拟 `/` 被锁住，口令正确才解锁进入；根上层放 `.password` 时不额外生效，虚拟 `/` 不因它上锁。
 17. **根文件夹改回 `/`**：把根改回 `/`（或在 `/admin` 清空根文件夹字段），整盘恢复，面包屑与上层目录重新可见。
 18. **根文件夹填不存在路径**：把根填成不存在的路径保存后，列表给出错误提示而不是白屏，改回有效路径即恢复浏览。
-19. Docker：`docker build -t one-go . && docker run -p 8080:8080 -v onego:/data one-go` → 重复 3–9 的关键项。
+19. Docker：`docker build -t nubeshelf . && docker run -p 8080:8080 -v nubeshelf:/data nubeshelf` → 重复 3–9 的关键项。
 
 ## 9. 已知限制
 
@@ -287,7 +287,7 @@ location / {
 - **直链模式的过期**：`redirect` 模式用的是微软约 1 小时时效的下载直链。正常一集视频内拖动不受影响，超长播放后再拖可能 403。`proxy` 模式每次请求重新解析直链，无此问题。
 - **sled 仍是 beta（0.34）**：它同时存着凭据与会话密钥。数据异常时删 `data/app.db/` 重建，意味着要重新授权、所有旧会话失效（进度/收藏丢了无妨，凭据要重填）。
 - **首次初始化的暴露窗口**：动态码确认之前，未配置实例的 `/setup` 和 `POST /api/setup` 对任何能访问到实例的人都是开放的——先访问到的人可以抢先绑定自己的认证器，把实例授权成他自己的微软账号（`/api/auth/*` 要管理员会话，这一点已经收紧）。**先在可信网络里完成初始化，再暴露公网**：也就是走完 `/setup`（Azure/站点设置 → 扫码 → 6 位码确认）并完成 Microsoft 授权。待绑定记录存在时，其它浏览器只会拿到 409，抢不走二维码；但这只是把窗口缩小到「第一个访问者」，不等于关掉它。
-- **认证器就是唯一凭据**：没有站点口令、没有用户名密码、没有恢复码。认证器丢了只能在本机跑 `one-go admin recovery --data-dir <dir>`（要停服务），其它任何途径都不行。重置或恢复完成后，设备上已登录的管理员会话全部失效，需要重新输动态码。
+- **认证器就是唯一凭据**：没有站点口令、没有用户名密码、没有恢复码。认证器丢了只能在本机跑 `nubeshelf admin recovery --data-dir <dir>`（要停服务），其它任何途径都不行。重置或恢复完成后，设备上已登录的管理员会话全部失效，需要重新输动态码。
 - **公开访问默认是开的**：初始化完成后站点立刻对所有人可读。要私有化就到 `/admin` 关掉它，不要指望默认值。
 - **`GET /api/progress` 没有实现**（设计文档 §6.4 列了它）。单个文件的播放进度由 `GET /api/list` 的 `progress` 字段批量带回，而深链进来的文件没有 `itemId` 可问，所以这个读端点没有调用者；实现阶段把它连同测试一起删掉了，避免在安全敏感的 API 里留一条没人走的路径。写入仍是 `PUT /api/progress`。
 - **页面路由的 405 是空响应体**（只有 `Allow: GET, HEAD`）。JSON 错误信封是 `/api/*` 的契约，页面路由不是 API；`/api/*` 下的任何错误（包括未知路径、错误方法、请求体与查询串解析失败）都仍是 JSON 信封。

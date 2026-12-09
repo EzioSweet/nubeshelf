@@ -206,7 +206,7 @@ impl ApiError {
     /// 403 `recovery_required`: the instance can only be enrolled from the machine it runs on.
     ///
     /// An instance that is configured but has no admin secret *and* no legacy site password has no
-    /// credential left to prove ownership with. The answer is `one-go admin recovery`, which mints a
+    /// credential left to prove ownership with. The answer is `nubeshelf admin recovery`, which mints a
     /// one-shot token on the host itself — so the code names that route instead of letting a caller
     /// start an enrollment nobody can authorise (spec §5.4: 无口令旧实例 … 不接受匿名自选绑定).
     pub fn recovery_required(message: impl Into<String>) -> Self {
@@ -538,7 +538,7 @@ pub async fn config(state: web::Data<AppState>) -> Result<HttpResponse, ApiError
 // Azure credentials, and a wizard abandoned halfway left the instance half-configured with no way back.
 
 /// The enrollment cookie: it proves the caller is the browser that was shown the QR.
-const SETUP_COOKIE: &str = "onego_setup";
+const SETUP_COOKIE: &str = "nubeshelf_setup";
 /// Its lifetime matches the pending record's: past the record's deadline the cookie can unlock
 /// nothing, so there is nothing to keep it around for.
 const SETUP_COOKIE_TTL_SECS: i64 = admin::ENROLLMENT_TTL_SECS;
@@ -940,14 +940,14 @@ pub async fn setup_cancel(
 //
 // Both flows reuse the two-phase enrollment Task 3 built: prove ownership (the old site password, or
 // a one-time token that only a person with shell access to the host can mint), stage a
-// `PendingEnrollment` behind the `onego_enroll` cookie, and commit nothing until a code from the new
+// `PendingEnrollment` behind the `nubeshelf_enroll` cookie, and commit nothing until a code from the new
 // secret checks out. What differs between them — and from the wizard — is only *who is allowed to
 // start one*.
 
-/// The enrollment cookie for migration, reset and recovery (spec §5.3). Distinct from `onego_setup`
+/// The enrollment cookie for migration, reset and recovery (spec §5.3). Distinct from `nubeshelf_setup`
 /// so a wizard cookie can never drive these flows: they commit different things, and the setup door
 /// owns the staged `Settings`.
-const ENROLL_COOKIE: &str = "onego_enroll";
+const ENROLL_COOKIE: &str = "nubeshelf_enroll";
 
 /// The kinds the admin enrollment routes own. `Setup` is deliberately absent — the wizard has its own
 /// endpoints, and its record carries a staged `Settings` these routes must not be able to commit.
@@ -965,7 +965,7 @@ fn cleared_enroll_cookie(req: &HttpRequest) -> Cookie<'static> {
     cookie_builder(ENROLL_COOKIE, String::new(), req, 0)
 }
 
-/// The pending record this request's `onego_enroll` cookie unlocks, if this route owns its kind.
+/// The pending record this request's `nubeshelf_enroll` cookie unlocks, if this route owns its kind.
 fn admin_enrollment_for(
     req: &HttpRequest,
     state: &AppState,
@@ -991,7 +991,7 @@ pub struct MigrateBody {
     pub password: String,
 }
 
-/// The body of `POST /api/admin/recover`: the one-time token `one-go admin recovery` printed.
+/// The body of `POST /api/admin/recover`: the one-time token `nubeshelf admin recovery` printed.
 ///
 /// No `Debug` for the same reason as [`MigrateBody`]: this is a live credential until it is redeemed,
 /// and the whole point of the design is that it reaches a human's eyes exactly once.
@@ -1001,7 +1001,7 @@ pub struct RecoverBody {
     pub token: String,
 }
 
-/// Stages a pending enrollment of `kind` and answers with its QR and a fresh `onego_enroll` cookie.
+/// Stages a pending enrollment of `kind` and answers with its QR and a fresh `nubeshelf_enroll` cookie.
 ///
 /// Shared by the two starts because they differ only in how ownership was proved. The caller must
 /// already hold `settings_write`, so the "is another enrollment live?" check and the write that
@@ -1071,7 +1071,7 @@ pub async fn admin_migrate(
         .filter(|password| !password.is_empty())
         .ok_or_else(|| {
             ApiError::recovery_required(
-                "该实例没有旧口令，请在本机运行 one-go admin recovery 获取一次性恢复令牌",
+                "该实例没有旧口令，请在本机运行 nubeshelf admin recovery 获取一次性恢复令牌",
             )
         })?;
     // A committed secret beside a password means the migration already happened, and this must not

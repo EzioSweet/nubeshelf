@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-/// Command line arguments for the one-go server.
+/// Command line arguments for the nubeshelf server.
 ///
 /// `--listen` and `--data-dir` are `global` so both spellings of the same thing work: the server's
-/// `one-go --listen ... --data-dir ...`, and the subcommand's `one-go admin recovery --data-dir ...`.
+/// `nubeshelf --listen ... --data-dir ...`, and the subcommand's `nubeshelf admin recovery --data-dir ...`.
 /// Without `global`, clap would only accept each argument in the position its own level declares.
 #[derive(Debug, Parser)]
 pub struct Cli {
@@ -19,15 +19,15 @@ pub struct Cli {
     #[arg(long, default_value = "./data", global = true)]
     pub data_dir: PathBuf,
 
-    /// A host-local maintenance command. Runs instead of the server: `one-go` exits when it is done.
+    /// A host-local maintenance command. Runs instead of the server: `nubeshelf` exits when it is done.
     #[command(subcommand)]
     pub command: Option<Command>,
 }
 
 /// The top level of the CLI's subcommands.
 ///
-/// One namespace so the spelling is `one-go admin recovery` — a command a human types once, at a
-/// terminal, on the machine the server runs on — and not `one-go recovery`, which reads like
+/// One namespace so the spelling is `nubeshelf admin recovery` — a command a human types once, at a
+/// terminal, on the machine the server runs on — and not `nubeshelf recovery`, which reads like
 /// something a remote caller could invoke. The nesting exists for that spelling alone; the payload
 /// is what actually runs.
 #[derive(Debug, Subcommand)]
@@ -60,7 +60,7 @@ where
     Cli::try_parse_from(iter)
 }
 
-/// `one-go admin recovery`: mint a one-time recovery token for the instance in `data_dir`.
+/// `nubeshelf admin recovery`: mint a one-time recovery token for the instance in `data_dir`.
 ///
 /// Returns the token for the caller to print, which keeps the "a secret reaches stdout only" rule
 /// auditable in one place: `main` prints what this returns and nothing else, and nothing here ever
@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn defaults() {
-        let c = parse(["one-go".to_string()]).unwrap();
+        let c = parse(["nubeshelf".to_string()]).unwrap();
         assert_eq!(c.listen, "0.0.0.0:8080");
         assert_eq!(c.data_dir, PathBuf::from("./data"));
         assert!(c.command.is_none());
@@ -101,7 +101,7 @@ mod tests {
     #[test]
     fn overrides() {
         let args: [String; 5] = [
-            "one-go".into(),
+            "nubeshelf".into(),
             "--listen".into(),
             "127.0.0.1:9000".into(),
             "--data-dir".into(),
@@ -117,7 +117,7 @@ mod tests {
     /// subcommand and after it alike.
     #[test]
     fn recovery_takes_the_data_dir_before_or_after_the_subcommand() {
-        let before = parse(["one-go", "--data-dir", "/tmp/x", "admin", "recovery"]).unwrap();
+        let before = parse(["nubeshelf", "--data-dir", "/tmp/x", "admin", "recovery"]).unwrap();
         assert!(matches!(
             before.command,
             Some(Command::Admin {
@@ -128,7 +128,7 @@ mod tests {
         // The listen default is still the server's, because the subcommand does not own it.
         assert_eq!(before.listen, "0.0.0.0:8080");
 
-        let after = parse(["one-go", "admin", "recovery", "--data-dir", "/tmp/x"]).unwrap();
+        let after = parse(["nubeshelf", "admin", "recovery", "--data-dir", "/tmp/x"]).unwrap();
         assert!(matches!(
             after.command,
             Some(Command::Admin {
@@ -138,23 +138,23 @@ mod tests {
         assert_eq!(after.data_dir, PathBuf::from("/tmp/x"));
 
         // And with no data dir at all, the server's default applies here too.
-        let bare = parse(["one-go", "admin", "recovery"]).unwrap();
+        let bare = parse(["nubeshelf", "admin", "recovery"]).unwrap();
         assert_eq!(bare.data_dir, PathBuf::from("./data"));
     }
 
     #[test]
     fn an_unknown_subcommand_is_rejected() {
-        assert!(parse(["one-go", "admin", "nope"]).is_err());
-        assert!(parse(["one-go", "nope"]).is_err());
+        assert!(parse(["nubeshelf", "admin", "nope"]).is_err());
+        assert!(parse(["nubeshelf", "nope"]).is_err());
         // The bare `admin` level is not itself a command.
-        assert!(parse(["one-go", "admin"]).is_err());
+        assert!(parse(["nubeshelf", "admin"]).is_err());
     }
 
     /// The digit sequence the operator is told to type really selects the command, and nothing else
     /// reaches it: a run with no subcommand is the server.
     #[test]
     fn only_the_recovery_spelling_selects_the_command() {
-        let parsed = parse(["one-go", "admin", "recovery"]).unwrap();
+        let parsed = parse(["nubeshelf", "admin", "recovery"]).unwrap();
         let Some(Command::Admin {
             command: AdminCommand::Recovery,
         }) = parsed.command

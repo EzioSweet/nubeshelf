@@ -1,5 +1,5 @@
 [package]
-name = "one-go"
+name = "nubeshelf"
 version = "0.1.0"
 edition = "2021"
 # The oldest toolchain the code is known to build on. `Option::is_none_or` (src/web/api.rs) is

@@ -11,9 +11,9 @@ use wasm_bindgen::JsCast;
 
 use yew::prelude::*;
 
-use one_go_frontend::components::viewer::viewer_overlay::ViewerOverlay;
-use one_go_frontend::styles::GlobalTheme;
-use one_go_frontend::types::{Item, ItemKind};
+use nubeshelf_frontend::components::viewer::viewer_overlay::ViewerOverlay;
+use nubeshelf_frontend::styles::GlobalTheme;
+use nubeshelf_frontend::types::{Item, ItemKind};
 
 /// Yields one microtask turn, letting Yew's scheduled render run.
 async fn tick() {

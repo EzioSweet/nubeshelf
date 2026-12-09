@@ -50,7 +50,7 @@ pub async fn migrate_legacy(password: &str) -> Result<Enrollment, ApiError> {
     request(Method::Post, "/api/admin/migrate", Some(body)).await
 }
 
-/// `POST /api/admin/recover`: redeem the one-time token from `one-go admin recovery` and stage
+/// `POST /api/admin/recover`: redeem the one-time token from `nubeshelf admin recovery` and stage
 /// an enrollment. The ticket is consumed atomically with the staging, so it cannot be spent twice.
 pub async fn recover_admin(token: &str) -> Result<Enrollment, ApiError> {
     let body = json_body(&TokenBody { token })?;

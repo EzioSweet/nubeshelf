@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
-use one_go::cache::Caches;
-use one_go::graph::{Graph, GraphError, Item, ItemKind, ListResult, OAuthEndpoints, TokenManager};
-use one_go::store::{Settings, Store};
-use one_go::util::graph_escape;
-use one_go::web::guard::{filter_hidden, Guard};
+use nubeshelf::cache::Caches;
+use nubeshelf::graph::{
+    Graph, GraphError, Item, ItemKind, ListResult, OAuthEndpoints, TokenManager,
+};
+use nubeshelf::store::{Settings, Store};
+use nubeshelf::util::graph_escape;
+use nubeshelf::web::guard::{filter_hidden, Guard};
 use serde_json::json;
 use tokio::sync::RwLock;
 use wiremock::matchers::{method, path, query_param};
@@ -53,7 +55,7 @@ impl Fixture {
             reqwest::Client::new(),
             tokens,
             base,
-            one_go::graph::DEFAULT_MAX_ITEMS,
+            nubeshelf::graph::DEFAULT_MAX_ITEMS,
         ));
         Self {
             server,

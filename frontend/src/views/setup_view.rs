@@ -73,7 +73,7 @@ pub struct RecoverOutcome {
 /// The message the mount-time recovery leaves behind.
 ///
 /// A refresh, a second tab, or a come-back-later lands here with a live
-/// `onego_setup` cookie and no QR on screen. `401 unauthorized` means there
+/// `nubeshelf_setup` cookie and no QR on screen. `401 unauthorized` means there
 /// is nothing pending — the ordinary first visit — and leaves the form in
 /// place silently; `401 enrollment_expired` means there *was* one and it
 /// timed out, and says so rather than letting the owner retype everything

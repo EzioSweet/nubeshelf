@@ -1,4 +1,4 @@
-# one-go — single-binary OneDrive drive: frontend built by Trunk (Rust/WASM), backend by Rust,
+# nubeshelf — single-binary OneDrive drive: frontend built by Trunk (Rust/WASM), backend by Rust,
 # shipped on a slim Debian runtime (spec §8).
 #
 # THE ORDER IS THE CONTRACT. `rust-embed` reads `frontend/dist/` at *compile time* of the backend
@@ -36,7 +36,7 @@ COPY frontend/src ./src
 RUN trunk build --release --locked
 
 # ----------------------------------------------------------------------------------------------
-# 2/3 后端 — Rust + Actix → target/release/one-go
+# 2/3 后端 — Rust + Actix → target/release/nubeshelf
 # ----------------------------------------------------------------------------------------------
 FROM rust:slim-bookworm AS backend
 
@@ -50,7 +50,7 @@ WORKDIR /app
 # -- Layer-cached dependency build ---------------------------------------------------------------
 # Cargo can't fetch-and-build dependencies without a crate to build them for, so a stub crate with
 # the real manifest compiles the whole dependency graph into target/. When the real sources land
-# below, only `one-go` itself recompiles. The stub must satisfy both targets Cargo.toml declares
+# below, only `nubeshelf` itself recompiles. The stub must satisfy both targets Cargo.toml declares
 # (a lib and a bin), or the build fails before it has compiled anything.
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && \
@@ -73,12 +73,12 @@ COPY --from=frontend /app/frontend/dist ./frontend/dist
 COPY src ./src
 COPY tests ./tests
 RUN find src tests -type f -exec touch {} + && \
-    rm -rf target/release/one-go target/release/.fingerprint/one-go-* target/release/deps/one_go-* && \
-    cargo build --release --bin one-go && \
+    rm -rf target/release/nubeshelf target/release/.fingerprint/nubeshelf-* target/release/deps/nubeshelf-* && \
+    cargo build --release --bin nubeshelf && \
     # Fail the build rather than ship a stub: the real server is tens of megabytes once the SPA is
     # embedded, and it must answer --help with clap's usage text.
-    test "$(stat -c %s target/release/one-go)" -gt 4000000 && \
-    ./target/release/one-go --help | grep -q -- --data-dir
+    test "$(stat -c %s target/release/nubeshelf)" -gt 4000000 && \
+    ./target/release/nubeshelf --help | grep -q -- --data-dir
 
 # ----------------------------------------------------------------------------------------------
 # 3/3 运行时 — the shipped image
@@ -91,7 +91,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
-COPY --from=backend /app/target/release/one-go /usr/local/bin/one-go
+COPY --from=backend /app/target/release/nubeshelf /usr/local/bin/nubeshelf
 
 # The only writable directory: sled's data dir lives here (spec §3 — no config file, no env vars,
 # the CLI takes only --listen and --data-dir).
@@ -100,4 +100,4 @@ VOLUME /data
 EXPOSE 8080
 
 # Exec form, so the binary is PID 1 and receives SIGTERM from `docker stop` (sled flushes on drop).
-CMD ["one-go", "--listen", "0.0.0.0:8080", "--data-dir", "/data"]
+CMD ["nubeshelf", "--listen", "0.0.0.0:8080", "--data-dir", "/data"]

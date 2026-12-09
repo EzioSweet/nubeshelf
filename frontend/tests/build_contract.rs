@@ -8,5 +8,5 @@ fn trunk_preserves_embed_contract() {
     let html = std::fs::read_to_string(format!("{root}/index.html")).expect("index.html");
     assert!(html.contains("data-trunk"));
     assert!(html.contains("data-target-path=\"static\""));
-    assert!(html.contains("one-go:theme"));
+    assert!(html.contains("nubeshelf:theme"));
 }

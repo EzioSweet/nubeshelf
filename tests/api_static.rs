@@ -1,7 +1,7 @@
 use actix_web::http::{header, Method, StatusCode};
 use actix_web::web::Data;
 use actix_web::{test, App};
-use one_go::build_app_state;
+use nubeshelf::build_app_state;
 use serde_json::Value;
 
 /// The shell every page route must answer with, as Trunk emits it.
@@ -44,7 +44,7 @@ async fn request(method: Method, uri: &str) -> Res {
     let state = Data::new(build_app_state(dir.path()).expect("build app state"));
     // Built exactly as the binary builds it, so the static wiring sits where it sits in production.
     let app = test::init_service(
-        App::new().configure(move |cfg| one_go::configure_app(cfg, state.clone())),
+        App::new().configure(move |cfg| nubeshelf::configure_app(cfg, state.clone())),
     )
     .await;
     let resp = test::call_service(
@@ -90,8 +90,8 @@ async fn get(uri: &str) -> Res {
 /// Every `/static/...` reference in the built shell, in order of appearance.
 ///
 /// Trunk names its assets flat under `static/` with a content hash — e.g.
-/// `/static/one_go_frontend-1c84f8ea45a3dd6.js` and
-/// `/static/one_go_frontend-b4258c14b05e5e33_bg.wasm` — and quotes them two ways: single quotes in
+/// `/static/nubeshelf_frontend-1c84f8ea45a3dd6.js` and
+/// `/static/nubeshelf_frontend-b4258c14b05e5e33_bg.wasm` — and quotes them two ways: single quotes in
 /// the inline module script (`import init from '/static/….js'`, `module_or_path: '/static/….wasm'`)
 /// and double quotes in the `href` attributes. Both are accepted here.
 /// Read from the shell rather than hardcoded: the names carry content hashes that change whenever
@@ -124,12 +124,12 @@ fn asset_with_suffix(shell: &str, suffix: &str) -> String {
         })
 }
 
-/// The Trunk JS glue/wrapper asset, e.g. `/static/one_go_frontend-1c84f8ea45a3dd6.js`.
+/// The Trunk JS glue/wrapper asset, e.g. `/static/nubeshelf_frontend-1c84f8ea45a3dd6.js`.
 fn first_static_asset(shell: &str) -> String {
     asset_with_suffix(shell, ".js")
 }
 
-/// The Trunk WASM binary, e.g. `/static/one_go_frontend-b4258c14b05e5e33_bg.wasm`.
+/// The Trunk WASM binary, e.g. `/static/nubeshelf_frontend-b4258c14b05e5e33_bg.wasm`.
 fn first_wasm_asset(shell: &str) -> String {
     asset_with_suffix(shell, ".wasm")
 }

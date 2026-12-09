@@ -63,6 +63,24 @@ impl Fixture {
         self.state.tokens.update_settings(&settings);
     }
 
+    /// 如 authorized，但把根设为 `root`（直接写内存设置，镜像 put_settings 发布后的状态）。
+    async fn authorized_rooted(&self, root: &str) {
+        let settings = Settings {
+            tenant: TENANT.to_string(),
+            client_id: "client-id".to_string(),
+            client_secret: "client-secret".to_string(),
+            public_access: true,
+            root_path: root.to_string(),
+            ..Settings::default()
+        };
+        self.state
+            .store
+            .set_str("meta:refresh_token", "rt1")
+            .expect("seed refresh token");
+        *self.state.settings.write().await = settings.clone();
+        self.state.tokens.update_settings(&settings);
+    }
+
     fn session(&self) -> String {
         let ver = self.state.store.session_version().expect("session version");
         one_go::web::cookies::sign_session(
@@ -745,4 +763,19 @@ async fn an_outdated_session_version_is_refused_by_every_state_endpoint() {
             .await;
         assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{label}");
     }
+}
+
+#[actix_web::test]
+async fn favorites_redact_rows_locked_under_the_root() {
+    let f = Fixture::new().await;
+    f.authorized_rooted("/media").await;
+    f.mount_locked("/media/videos").await;
+    let posted = f.post("/api/favorites", favorite_body("v1", "a.mp4")).await;
+    assert_eq!(posted.status, StatusCode::OK);
+    // favorite_body 的 path 是虚拟的 /videos/a.mp4；其真实父目录 /media/videos 有锁 → 脱敏
+    let rows = f.get("/api/favorites").await;
+    let body = rows.json();
+    assert_eq!(body[0]["itemId"], "v1");
+    assert_eq!(body[0]["name"], "");
+    assert_eq!(body[0]["path"], "");
 }

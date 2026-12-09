@@ -62,6 +62,24 @@ impl Fixture {
         self.state.tokens.update_settings(&settings);
     }
 
+    /// 如 authorized，但把根设为 `root`（直接写内存设置，镜像 put_settings 发布后的状态）。
+    async fn authorized_rooted(&self, root: &str) {
+        let settings = Settings {
+            tenant: TENANT.to_string(),
+            client_id: "client-id".to_string(),
+            client_secret: "client-secret".to_string(),
+            public_access: true,
+            root_path: root.to_string(),
+            ..Settings::default()
+        };
+        self.state
+            .store
+            .set_str("meta:refresh_token", "rt1")
+            .expect("seed refresh token");
+        *self.state.settings.write().await = settings.clone();
+        self.state.tokens.update_settings(&settings);
+    }
+
     async fn mount_locked(&self, dir: &str, password: &str) {
         self.mount_probe(
             dir,
@@ -672,4 +690,49 @@ async fn the_root_password_file_unlocks_the_root() {
     let listed = f.list_with_cookie("/", &res.unlock_token()).await;
     assert_eq!(listed.json()["locked"], false);
     assert_eq!(listed.names(), ["a.txt".to_string()]);
+}
+
+#[actix_web::test]
+async fn unlocking_under_a_root_stores_the_real_locked_dir_in_the_cookie() {
+    let f = Fixture::new().await;
+    f.authorized_rooted("/media").await;
+    f.mount_locked("/media/sub", "pw").await;
+    f.mount_children("/media/sub", json!({"value": [file("1", "a.txt")]}), 1)
+        .await;
+
+    let unlocked = f.unlock("/sub/x.mp4", "pw").await;
+    assert_eq!(unlocked.status, StatusCode::OK);
+    // 响应给前端的仍是虚拟目录
+    assert_eq!(unlocked.json(), json!({"path": "/sub"}));
+    // Cookie 载荷是真实路径
+    let payload = one_go::web::cookies::verify_unlock(
+        &f.state.secret,
+        &unlocked.unlock_token(),
+        one_go::web::api::unix_now(),
+    )
+    .expect("unlock cookie verifies");
+    assert_eq!(payload.paths, ["/media/sub".to_string()]);
+
+    let listed = f.list_with_cookie("/sub", &unlocked.unlock_token()).await;
+    assert_eq!(listed.json()["locked"], false);
+    assert_eq!(listed.names(), ["a.txt".to_string()]);
+}
+
+#[actix_web::test]
+async fn old_unlock_cookie_does_not_open_the_new_root_lock() {
+    let f = Fixture::new().await;
+    f.authorized_rooted("/media").await;
+    f.mount_locked("/media", "pw").await;
+    f.forbid_children("/media").await;
+    // 换根前（根为 "/" 时代）签发的 Cookie：条目是旧虚拟路径 "/"。按真实路径解释时
+    // 它命中的是盘根 "/"，绝不能放行新根 "/media" 自身的锁（Review Focus #1）。
+    let legacy = one_go::web::cookies::sign_unlock(
+        &f.state.secret,
+        one_go::web::api::unix_now() + 3600,
+        &["/".to_string()],
+    );
+    let res = f.list_with_cookie("/", &legacy).await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json()["locked"], true);
+    assert_eq!(res.json()["lockedAt"], "/");
 }

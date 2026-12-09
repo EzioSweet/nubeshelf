@@ -2062,11 +2062,13 @@ pub async fn unlock(
         return Err(ApiError::not_found("该目录没有设置密码"));
     };
 
-    let password_file = if locked == "/" {
+    let password_virtual = if locked == "/" {
         "/.password".to_string()
     } else {
         format!("{locked}/.password")
     };
+    let password_file = join_root(&root, &password_virtual);
+    let locked_real = join_root(&root, &locked);
     let content = state
         .graph
         .fetch_content(&password_file, PASSWORD_FILE_LIMIT)
@@ -2098,7 +2100,7 @@ pub async fn unlock(
         return Err(ApiError::forbidden("密码错误"));
     }
 
-    let paths = merged_unlocks(unlocked_paths(&req, &state), &locked);
+    let paths = merged_unlocks(unlocked_paths(&req, &state), &locked_real);
     Ok(HttpResponse::Ok()
         .cookie(unlock_cookie(&state, &req, &paths))
         .json(json!({ "path": locked })))
@@ -2273,6 +2275,9 @@ pub struct ListQuery {
 }
 
 /// The `unlocked` cookie's paths, or an empty list for any missing/invalid/expired cookie.
+///
+/// The payload paths are real (root-joined) paths; with the default root `/` they are identical
+/// to the virtual paths a pre-change cookie carries, so existing cookies keep working.
 fn unlocked_paths(req: &HttpRequest, state: &AppState) -> Vec<String> {
     req.cookie(UNLOCK_COOKIE)
         .and_then(|cookie| verify_unlock(&state.secret, cookie.value(), unix_now()))
@@ -2620,7 +2625,7 @@ pub async fn put_progress(
 /// Redacted rather than dropped: the row is still a pointer, and the panel that shows it can navigate to
 /// the directory and answer the lock there. One probe per distinct parent (the guard caches probes for
 /// five minutes), and a path that cannot be normalised fails closed — an unprovable directory is a locked
-/// one.
+/// one. The row paths are virtual; the `unlocked` set is real (root-joined) paths.
 async fn locked_row_dirs(
     state: &AppState,
     unlocked: &[String],

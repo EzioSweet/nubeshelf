@@ -23,6 +23,14 @@ pub fn filter_items(items: &[Item], query: &str) -> Vec<Item> {
         .collect()
 }
 
+/// Whether the `/` shortcut is blocked by whatever owns the screen
+/// right now: an open preview (by query) or any modal dialog in the DOM
+/// (preview overlay, lock modal). Focusing the search box underneath an
+/// overlay would silently filter the listing behind it.
+pub fn search_blocked_by_overlay(preview_active: bool, dialog_present: bool) -> bool {
+    preview_active || dialog_present
+}
+
 /// Whether a `/` keypress should move focus into the search box: only for
 /// the bare slash, and never while the visitor is already typing into an
 /// input, textarea, select or other editable target (there the slash is
@@ -79,6 +87,14 @@ mod tests {
         assert_eq!(names(&filter_items(&items, "相册")), ["我的相册"]);
         assert!(filter_items(&items, "不存在").is_empty());
         assert!(filter_items(&[], "anything").is_empty());
+    }
+
+    #[test]
+    fn shortcut_blocked_by_preview_or_any_dialog() {
+        assert!(!search_blocked_by_overlay(false, false));
+        assert!(search_blocked_by_overlay(true, false));
+        assert!(search_blocked_by_overlay(false, true));
+        assert!(search_blocked_by_overlay(true, true));
     }
 
     #[test]

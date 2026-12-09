@@ -2,6 +2,7 @@ pub mod admin;
 pub mod cache;
 pub mod cli;
 pub mod graph;
+pub mod search_index;
 pub mod store;
 pub mod util;
 pub mod web;
@@ -16,6 +17,7 @@ use tokio::sync::RwLock;
 
 use crate::cache::Caches;
 use crate::graph::{Graph, OAuthEndpoints, TokenManager, DEFAULT_MAX_ITEMS, GRAPH_BASE};
+use crate::search_index::SearchIndex;
 use crate::store::{Settings, Store};
 use crate::web::api::ApiError;
 use crate::web::guard::Guard;
@@ -47,6 +49,9 @@ pub struct AppState {
     pub graph: Arc<Graph>,
     pub guard: Arc<Guard>,
     pub caches: Arc<Caches>,
+    /// The whole-drive search index, rebuilt by a background loop every
+    /// ten minutes and answered from memory by `/api/search`.
+    pub search_index: Arc<SearchIndex>,
     /// Sliding-window limiter for the authentication endpoints (Tasks 3–5 gate on it). One instance
     /// per process, shared by every worker thread.
     pub auth_rate_limiter: web::rate_limit::RateLimiter,
@@ -150,6 +155,16 @@ pub fn build_app_state_with(
         max_items,
     ));
     let guard = Arc::new(Guard::new(Arc::clone(&graph)));
+    let caches = Arc::new(Caches::new());
+    let search_index = Arc::new(SearchIndex::new());
+    // The ten-minute search-index refresh loop. Outside a runtime (plain
+    // unit construction) there is nothing to spawn onto and the first
+    // search request kicks the build instead.
+    search_index.spawn_refresh_loop(
+        Arc::downgrade(&graph),
+        Arc::downgrade(&caches),
+        Arc::downgrade(&settings),
+    );
     Ok(AppState {
         settings,
         settings_write: tokio::sync::Mutex::new(()),
@@ -160,7 +175,8 @@ pub fn build_app_state_with(
         tokens,
         graph,
         guard,
-        caches: Arc::new(Caches::new()),
+        caches,
+        search_index,
         auth_rate_limiter: web::rate_limit::RateLimiter::new(),
     })
 }

@@ -14,19 +14,19 @@
 //! task (`/admin` mounts it plain; `/admin/recover` with the recovery
 //! door forced open).
 
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::JsCast;
 use yew::prelude::*;
 use yew_router::prelude::*;
+use yew_router::Routable;
 
 use crate::api::post_logout;
-use crate::components::favorites_panel::FavoritesPanel;
-use crate::components::recent_panel::RecentPanel;
-use crate::components::state_panel::StateRow;
 use crate::components::theme_toggle::ThemeToggle;
 use crate::lib::format::logo_image;
-use crate::route::{landing_redirect, resolve_landing, Landing, Route};
-use crate::state::favorites::{use_favorites_store, FavoritesStore};
-use crate::state::panel::{
-    panel_label, panel_target, use_panel_store, PanelKind, PanelStore, PANELS,
+use crate::lib::search::{search_blocked_by_overlay, should_focus_search};
+use crate::route::{
+    landing_redirect, preview_path_from_query, resolve_landing, search_query_from_query,
+    search_query_string, Route,
 };
 use crate::state::{use_site_store, SiteStore};
 use crate::styles::GlobalTheme;
@@ -148,8 +148,6 @@ fn switch_route(route: Route, config: Config, site: SiteStore, admin_authenticat
 #[function_component(Shell)]
 fn shell() -> Html {
     let store = use_context::<SiteStore>().expect("SiteStore must be provided by App");
-    let panels = use_context::<PanelStore>()
-        .expect("面板状态未提供：Shell 必须渲染在 App 的 PanelStore Context 内。");
     let state = store.state();
     let navigator = use_navigator();
     let location = use_location();
@@ -158,34 +156,122 @@ fn shell() -> Html {
         .as_ref()
         .map(|location| location.path().to_string())
         .unwrap_or_default();
-    let landing: Option<Landing> = state
-        .config
-        .as_ref()
-        .map(|config| resolve_landing(config, state.admin_authenticated));
     let redirect: Option<Route> = state.config.as_ref().and_then(|config| {
         let landing = resolve_landing(config, state.admin_authenticated);
         landing_redirect(landing, &pathname).map(|target| route_for_target(&target))
     });
 
-    // The two list panels exist only for the admin on the browser landing:
-    // their endpoints answer 401 to anyone else (spec §5.4), and a gate
-    // route is accepted by the guard but is not the browser. An entry shown
-    // to a public visitor would be a button whose every click is a 401.
-    let on_browser =
-        state.admin_authenticated && redirect.is_none() && landing == Some(Landing::Browser);
+    // The topbar's whole-drive search box. Its term is local state
+    // mirrored from the URL's `?q=`: typing edits the mirror, submitting
+    // writes the URL (and navigation back/forward re-mirrors it here).
+    let search_term = use_state_eq(String::new);
+    let url_term = location
+        .as_ref()
+        .and_then(|location| search_query_from_query(location.query_str()))
+        .unwrap_or_default();
+    {
+        let search_term = search_term.clone();
+        let mirrored = url_term.clone();
+        use_effect_with(mirrored, move |term| {
+            search_term.set((*term).clone());
+            || {}
+        });
+    }
 
-    // A panel row's click: turn the snapshot into a navigation and hand it
-    // to the browser view, which owns the router. The panel closes as part
-    // of the request.
-    let open_row = {
-        let panels = panels.clone();
-        Callback::from(move |row: StateRow| {
-            panels.request(panel_target(&row.path, &row.kind));
+    // `/` focuses the topbar search from anywhere — except inside a field
+    // being typed in, under a modal dialog, or under an open preview
+    // (the `?preview=` query names one even when its overlay is the only
+    // thing on screen). Modifier chords keep their browser meaning.
+    {
+        use_effect_with((), move |_| {
+            let callback = Closure::wrap(Box::new(move |event: web_sys::KeyboardEvent| {
+                if event.ctrl_key() || event.meta_key() || event.alt_key() {
+                    return;
+                }
+                let editable = event
+                    .target()
+                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                    .map(|el| {
+                        matches!(el.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT")
+                            || el.get_attribute("contenteditable").is_some()
+                    })
+                    .unwrap_or(false);
+                let dialog_present = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.query_selector("[role=\"dialog\"]").ok().flatten())
+                    .is_some();
+                let preview_active = web_sys::window()
+                    .and_then(|w| w.location().search().ok())
+                    .and_then(|s| preview_path_from_query(&s))
+                    .is_some();
+                if search_blocked_by_overlay(preview_active, dialog_present) {
+                    return;
+                }
+                if should_focus_search(&event.key(), editable) {
+                    event.prevent_default();
+                    if let Some(input) = web_sys::window()
+                        .and_then(|w| w.document())
+                        .and_then(|d| d.get_element_by_id("globalSearch"))
+                    {
+                        if let Ok(el) = input.dyn_into::<web_sys::HtmlElement>() {
+                            let _ = el.focus();
+                        }
+                    }
+                }
+            }) as Box<dyn FnMut(web_sys::KeyboardEvent)>);
+            let target: Option<web_sys::EventTarget> =
+                web_sys::window().map(|w| w.unchecked_into());
+            if let Some(target) = &target {
+                let _ = target
+                    .add_event_listener_with_callback("keydown", callback.as_ref().unchecked_ref());
+            }
+            move || {
+                if let Some(target) = &target {
+                    let _ = target.remove_event_listener_with_callback(
+                        "keydown",
+                        callback.as_ref().unchecked_ref(),
+                    );
+                }
+            }
+        });
+    }
+
+    // Submitting the topbar search writes `?q=` onto the current browser
+    // route (or the root from a gate/admin page): the browser view reads
+    // it there and shows whole-drive results over its listing. An empty
+    // term navigates to the same route with no query — the clear gesture.
+    let on_search_submit = {
+        let search_term = search_term.clone();
+        let navigator = navigator.clone();
+        let pathname = pathname.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            let Some(navigator) = &navigator else {
+                return;
+            };
+            let target = match Route::recognize(&pathname) {
+                Some(route @ (Route::Root | Route::Browser { .. })) => route,
+                _ => Route::Root,
+            };
+            let term = (*search_term).trim().to_string();
+            if term.is_empty() {
+                navigator.push(&target);
+            } else {
+                let _ = navigator
+                    .push_with_query(&target, yew_router::query::Raw(search_query_string(&term)));
+            }
         })
     };
-    let close_panels = {
-        let panels = panels.clone();
-        Callback::from(move |_| panels.close())
+    let on_search_input = {
+        let search_term = search_term.clone();
+        Callback::from(move |event: InputEvent| {
+            if let Some(input) = event
+                .target()
+                .and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok())
+            {
+                search_term.set(input.value());
+            }
+        })
     };
 
     // Follow the guard's answer exactly once per (target, navigator): a
@@ -267,31 +353,25 @@ fn shell() -> Html {
             <header class="topbar">
                 <span class="brand">
                     <BrandLogo value={logo} />
-                    <span>{ title }</span>
+                    <span class="brandTitle">{ title }</span>
                 </span>
-                if on_browser {
-                    // The navbar entries, in the order `PANELS` declares,
-                    // centred as one group between the brand and the trailing
-                    // entries. Each is a toggle: the single-slot panel store
-                    // decides open / switch / close, `aria-expanded` says
-                    // which, and the open panel's entry carries the active
-                    // styling hook (`navActive`).
-                    <nav class="navGroup" aria-label="站点功能">
-                        for kind in PANELS {
-                            <button
-                                class={if panels.is_open(kind) { "navActive" } else { "nav" }}
-                                type="button"
-                                aria-expanded={if panels.is_open(kind) { "true" } else { "false" }}
-                                onclick={{
-                                    let panels = panels.clone();
-                                    Callback::from(move |_| panels.toggle(kind))
-                                }}
-                            >
-                                { panel_label(kind) }
-                            </button>
-                        }
-                    </nav>
-                }
+                <form class="topSearch" role="search" onsubmit={on_search_submit}>
+                    <span class="topSearchIcon" aria-hidden="true">{ "🔍" }</span>
+                    <label class="srOnly" for="globalSearch">{ "全盘搜索" }</label>
+                    <input
+                        id="globalSearch"
+                        class="topSearchInput"
+                        type="search"
+                        name="q"
+                        autocomplete="off"
+                        spellcheck="false"
+                        placeholder="搜索全盘文件…"
+                        value={(*search_term).clone()}
+                        oninput={on_search_input}
+                    />
+                    <kbd class="topSearchKbd" aria-hidden="true">{ "/" }</kbd>
+                    <button class="srOnly" type="submit">{ "搜索" }</button>
+                </form>
                 <Link<Route> to={Route::Admin} classes="nav">{"管理"}</Link<Route>>
                 if state.admin_authenticated {
                     <button class="nav" type="button" title="退出管理员登录" onclick={logout}>
@@ -306,22 +386,6 @@ fn shell() -> Html {
             </header>
             { body }
 
-            // The two list panels, mounted in the shell so they float over
-            // the route rather than inside it. Only one is ever open — the
-            // panel store holds a single slot, so opening 最近访问 while
-            // 收藏 is open switches rather than stacks.
-            if on_browser {
-                <FavoritesPanel
-                    open={panels.is_open(PanelKind::Favorites)}
-                    on_close={close_panels.clone()}
-                    on_open={open_row.clone()}
-                />
-                <RecentPanel
-                    open={panels.is_open(PanelKind::Recent)}
-                    on_close={close_panels}
-                    on_open={open_row}
-                />
-            }
         </div>
     }
 }
@@ -329,11 +393,6 @@ fn shell() -> Html {
 #[function_component(App)]
 pub fn app() -> Html {
     let store = use_site_store();
-    // Created here, in the app's own root, so one owner lives as long as
-    // the session: the navbar, both panels and the preview's heart all
-    // read the same favourites list and the same single panel slot.
-    let favorites = use_favorites_store();
-    let panels = use_panel_store();
 
     // The first load: config + me concurrently, once. Later loads are driven
     // by views calling `refresh_config` on the store in context.
@@ -346,15 +405,11 @@ pub fn app() -> Html {
     html! {
         <>
             <GlobalTheme />
-            <ContextProvider<PanelStore> context={panels}>
-                <ContextProvider<FavoritesStore> context={favorites}>
-                    <ContextProvider<SiteStore> context={store}>
-                        <BrowserRouter>
-                            <Shell />
-                        </BrowserRouter>
-                    </ContextProvider<SiteStore>>
-                </ContextProvider<FavoritesStore>>
-            </ContextProvider<PanelStore>>
+            <ContextProvider<SiteStore> context={store}>
+                <BrowserRouter>
+                    <Shell />
+                </BrowserRouter>
+            </ContextProvider<SiteStore>>
         </>
     }
 }

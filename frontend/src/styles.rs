@@ -195,6 +195,7 @@ pub fn global_stylesheet() -> GlobalStyle {
 
         .topbar {
             display: flex;
+            flex-wrap: wrap;
             align-items: center;
             justify-content: space-between;
             box-sizing: border-box;
@@ -211,6 +212,7 @@ pub fn global_stylesheet() -> GlobalStyle {
 
         .brand {
             display: inline-flex;
+            flex: none;
             align-items: center;
             gap: var(--space-2);
             min-width: 0;
@@ -248,17 +250,97 @@ pub fn global_stylesheet() -> GlobalStyle {
             box-sizing: content-box;
         }
 
-        .navGroup {
-            display: inline-flex;
-            flex: 1;
-            align-items: center;
-            justify-content: center;
-            gap: var(--space-2);
+        .brandTitle {
             min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
 
-        .nav,
-        .navActive {
+        /* Visually hidden but present for assistive tech (the search
+           label and its implicit-submit button). */
+        .srOnly {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            overflow: hidden;
+            clip: rect(0, 0, 0, 0);
+            white-space: nowrap;
+        }
+
+        /* The whole-drive search pill in the top bar (all pages): pressed
+           into the bar, the container's :focus-within shadow is the
+           focus indicator for the borderless input inside it. */
+        .topSearch {
+            display: inline-flex;
+            flex: 1 1 auto;
+            align-items: center;
+            gap: var(--space-2);
+            min-width: 10rem;
+            max-width: 26rem;
+            margin: 0 auto;
+            padding: var(--space-2) var(--space-3);
+            border-radius: var(--radius-pill);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed);
+            transition: box-shadow 200ms ease-out;
+        }
+
+        .topSearch:focus-within {
+            box-shadow: var(--neu-recessed-focus);
+        }
+
+        .topSearchIcon {
+            flex: none;
+            color: var(--muted);
+            font-size: 1rem;
+            line-height: 1;
+        }
+
+        .topSearchInput {
+            flex: 1;
+            min-width: 0;
+            padding: 0;
+            border: 0;
+            background: transparent;
+            color: var(--text);
+            font-family: inherit;
+            font-size: 0.9rem;
+        }
+
+        .topSearchInput:focus {
+            outline: none;
+        }
+
+        .topSearchInput::placeholder {
+            color: var(--text-faint);
+        }
+
+        .topSearchKbd {
+            flex: none;
+            padding: 2px var(--space-2);
+            border-radius: var(--radius-sm);
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
+            color: var(--muted);
+            font-family: inherit;
+            font-size: 0.7rem;
+            line-height: 1;
+        }
+
+        @media (max-width: 767px) {
+            .topSearch {
+                order: 5;
+                flex-basis: 100%;
+                max-width: none;
+                margin: 0;
+            }
+
+            .topSearchKbd {
+                display: none;
+            }
+        }
+
+        .nav {
             flex: none;
             padding: var(--space-1) var(--space-3);
             border: 0;
@@ -275,29 +357,18 @@ pub fn global_stylesheet() -> GlobalStyle {
             transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
-        .nav:hover,
-        .navActive:hover {
+        .nav:hover {
             box-shadow: var(--neu-raised-xs);
             color: var(--text);
         }
 
-        .nav:active,
-        .navActive:active {
+        .nav:active {
             box-shadow: var(--neu-recessed-sm);
         }
 
-        .nav:focus-visible,
-        .navActive:focus-visible {
+        .nav:focus-visible {
             outline: 2px solid var(--accent);
             outline-offset: 2px;
-        }
-
-        /* The open panel's own entry: pressed in (recessed) with the accent word. */
-        .navActive,
-        .nav[aria-expanded="true"] {
-            box-shadow: var(--neu-recessed-sm);
-            color: var(--accent);
-            font-weight: 500;
         }
 
         .notice {
@@ -390,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_rules_include_logo_and_active_nav() {
+    fn shell_rules_include_logo_and_top_search() {
         let css = global_stylesheet().get_style_str().to_string();
         let block_of = |selector: &str| -> String {
             // Last occurrence: a combined selector list (`.nav, .navActive`)
@@ -416,40 +487,30 @@ mod tests {
             logo_img.contains("width: 1.5rem"),
             ".logoImg block:\n{logo_img}"
         );
-        // Centered nav group between brand and the trailing entries.
-        let group = block_of(".navGroup {");
-        assert!(group.contains("flex: 1"), ".navGroup block:\n{group}");
+        // The topbar's whole-drive search box: a recessed pill between
+        // the brand and the trailing entries (the favorites/recent group
+        // it replaced is gone with those features).
+        // First occurrence: the `@media` narrow-screen `.topSearch` rule
+        // legitimately reuses the selector later in the sheet.
+        let search_start = css
+            .find(".topSearch {")
+            .unwrap_or_else(|| panic!(".topSearch missing:\n{css}"));
+        let search_block = &css[search_start..];
+        let search_open = search_block.find('{').unwrap();
+        let search_close = search_block[search_open..].find('}').unwrap() + search_open;
+        let search = &search_block[search_open + 1..search_close];
         assert!(
-            group.contains("justify-content: center"),
-            ".navGroup block:\n{group}"
+            search.contains("box-shadow: var(--neu-recessed)"),
+            ".topSearch block:\n{search}"
+        );
+        let search_input = block_of(".topSearchInput {");
+        assert!(
+            search_input.contains("min-width: 0"),
+            ".topSearchInput block:\n{search_input}"
         );
         assert!(
-            group.contains("display: inline-flex"),
-            ".navGroup block:\n{group}"
-        );
-        // The open panel's entry, marked by class or aria-expanded: one rule
-        // listing both selectors (`.navActive, .nav[aria-expanded="true"]`),
-        // pinned through the aria selector, which only that rule carries.
-        let active = block_of(".nav[aria-expanded=\"true\"] {");
-        assert!(
-            active.contains("box-shadow: var(--neu-recessed-sm)"),
-            ".navActive block:\n{active}"
-        );
-        assert!(
-            active.contains("color: var(--accent)"),
-            ".navActive block:\n{active}"
-        );
-        assert!(
-            active.contains("font-weight: 500"),
-            ".navActive block:\n{active}"
-        );
-        assert!(
-            !active.contains("border"),
-            ".navActive must carry no border in the neumorphic system:\n{active}"
-        );
-        assert!(
-            css.contains(".nav[aria-expanded=\"true\"]"),
-            "aria-expanded active hook missing:\n{css}"
+            !css.contains(".navGroup"),
+            "navGroup must be gone with favorites/recent:\n{css}"
         );
         assert!(
             css.contains("prefers-reduced-motion"),

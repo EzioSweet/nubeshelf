@@ -11,11 +11,7 @@ use wasm_bindgen::JsCast;
 
 use yew::prelude::*;
 
-use one_go_frontend::components::favorites_panel::FavoritesPanel;
-use one_go_frontend::components::state_panel::{StatePanel, StateRow};
 use one_go_frontend::components::viewer::viewer_overlay::ViewerOverlay;
-use one_go_frontend::state::favorites::{use_favorites_store, FavoritesStore};
-use one_go_frontend::state::panel::{use_panel_store, PanelKind, PanelStore};
 use one_go_frontend::styles::GlobalTheme;
 use one_go_frontend::types::{Item, ItemKind};
 
@@ -149,17 +145,12 @@ struct HarnessProps {
     admin: bool,
     nav: Rc<RefCell<Vec<String>>>,
     closes: Rc<Cell<usize>>,
-    panels: Rc<RefCell<Option<PanelStore>>>,
 }
 
 /// The `BrowserView` shape in miniature: `?preview=` held in state, a
 /// navigate writes it back (replace), a close unmounts the overlay.
 #[function_component(Harness)]
 fn harness(props: &HarnessProps) -> Html {
-    let favorites = use_favorites_store();
-    let panels = use_panel_store();
-    *props.panels.borrow_mut() = Some(panels.clone());
-
     let path = use_state_eq(|| props.start_path.clone());
     let open = use_state_eq(|| true);
 
@@ -179,28 +170,20 @@ fn harness(props: &HarnessProps) -> Html {
             open.set(false);
         })
     };
-    let close_panel = {
-        let panels = panels.clone();
-        Callback::from(move |_| panels.close())
-    };
-    let open_row = Callback::from(|_row: StateRow| {});
 
     html! {
-        <ContextProvider<FavoritesStore> context={favorites}>
-            <ContextProvider<PanelStore> context={panels.clone()}>
-                if *open {
-                    <ViewerOverlay
-                        path={(*path).clone()}
-                        dir={"/相册".to_string()}
-                        items={props.items.clone()}
-                        admin_authenticated={props.admin}
-                        {on_navigate}
-                        {on_close}
-                    />
-                }
-                <FavoritesPanel open={panels.is_open(PanelKind::Favorites)} on_close={close_panel} on_open={open_row} />
-            </ContextProvider<PanelStore>>
-        </ContextProvider<FavoritesStore>>
+        <>
+            if *open {
+                <ViewerOverlay
+                    path={(*path).clone()}
+                    dir={"/相册".to_string()}
+                    items={props.items.clone()}
+                    admin_authenticated={props.admin}
+                    {on_navigate}
+                    {on_close}
+                />
+            }
+        </>
     }
 }
 
@@ -213,12 +196,10 @@ fn mount_harness(
     web_sys::Element,
     Rc<RefCell<Vec<String>>>,
     Rc<Cell<usize>>,
-    Rc<RefCell<Option<PanelStore>>>,
     yew::AppHandle<Harness>,
 ) {
     let nav: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let closes = Rc::new(Cell::new(0usize));
-    let panels: Rc<RefCell<Option<PanelStore>>> = Rc::new(RefCell::new(None));
     let root = root_with_id(id);
     let handle = yew::Renderer::<Harness>::with_root_and_props(
         root.clone().into(),
@@ -228,11 +209,10 @@ fn mount_harness(
             admin,
             nav: nav.clone(),
             closes: closes.clone(),
-            panels: panels.clone(),
         },
     )
     .render();
-    (root, nav, closes, panels, handle)
+    (root, nav, closes, handle)
 }
 
 fn img_src(root: &web_sys::Element) -> String {
@@ -263,7 +243,7 @@ fn button_by_title(root: &web_sys::Element, needle: &str) -> web_sys::Element {
 
 #[wasm_bindgen_test]
 async fn image_buttons_and_keyboard_replace_through_same_sequence() {
-    let (root, nav, _closes, _panels, handle) =
+    let (root, nav, _closes, handle) =
         mount_harness("viewer-seq-root", image_items(), "/相册/a.jpg", false);
     ticks(20).await;
 
@@ -318,7 +298,7 @@ async fn escape_closes_and_restores_scroll() {
     // A previous test may have left the body locked if it forgot a close;
     // start from the stylesheet default this test owns.
     let _ = body_overflow();
-    let (root, _nav, closes, _panels, handle) =
+    let (root, _nav, closes, handle) =
         mount_harness("viewer-esc-root", image_items(), "/相册/a.jpg", false);
     ticks(20).await;
     assert_eq!(body_overflow(), "hidden", "framed preview must lock scroll");
@@ -343,7 +323,7 @@ async fn escape_closes_and_restores_scroll() {
 
 #[wasm_bindgen_test]
 async fn scrim_closes_and_restores_scroll() {
-    let (root, _nav, closes, _panels, handle) =
+    let (root, _nav, closes, handle) =
         mount_harness("viewer-scrim-root", image_items(), "/相册/a.jpg", false);
     ticks(20).await;
     assert_eq!(body_overflow(), "hidden");
@@ -367,7 +347,7 @@ async fn scrim_closes_and_restores_scroll() {
 #[wasm_bindgen_test]
 async fn audio_bar_does_not_lock_scroll_but_escape_closes() {
     let items = vec![item("song.mp3", ItemKind::Audio)];
-    let (root, _nav, closes, _panels, handle) =
+    let (root, _nav, closes, handle) =
         mount_harness("viewer-audio-root", items, "/相册/song.mp3", false);
     ticks(20).await;
     // Same scheduler-yield settle as the video test: the first media
@@ -396,7 +376,7 @@ async fn audio_bar_does_not_lock_scroll_but_escape_closes() {
 #[wasm_bindgen_test]
 async fn video_player_is_framed_and_locks_scroll() {
     let items = vec![item("clip.mp4", ItemKind::Video)];
-    let (root, _nav, closes, _panels, handle) =
+    let (root, _nav, closes, handle) =
         mount_harness("viewer-video-root", items, "/相册/clip.mp4", false);
     ticks(20).await;
     // A macrotask turn: creating the first <video> can push Yew's scheduler
@@ -426,186 +406,9 @@ async fn video_player_is_framed_and_locks_scroll() {
 }
 
 #[wasm_bindgen_test]
-async fn heart_disabled_when_listing_has_no_item_id() {
-    // The preview path names a file this listing does not hold (a deep link):
-    // the suffix still picks the lightbox, but there is no id to key a
-    // favourite on, so the heart renders disabled rather than hidden.
-    let items = vec![item("b.jpg", ItemKind::Image)];
-    let (root, _nav, _closes, _panels, handle) =
-        mount_harness("viewer-heart-root", items, "/相册/a.jpg", true);
-    ticks(20).await;
-
-    let text = root.text_content().unwrap_or_default();
-    assert!(
-        text.contains("图片"),
-        "suffix fallback kind missing: {text}"
-    );
-    let heart = root
-        .query_selector("button[aria-label=\"这个文件还不能收藏\"]")
-        .unwrap()
-        .expect("disabled heart missing");
-    let heart: web_sys::HtmlButtonElement = heart.dyn_into().unwrap();
-    assert!(heart.disabled(), "id-less heart must be disabled");
-    handle.destroy();
-    ticks(10).await;
-}
-
-#[wasm_bindgen_test]
-async fn escape_closes_panel_not_preview() {
-    let (root, _nav, closes, panels_slot, handle) =
-        mount_harness("viewer-esc-layer-root", image_items(), "/相册/a.jpg", false);
-    ticks(20).await;
-    assert!(root
-        .query_selector("section[aria-label=\"a.jpg\"]")
-        .unwrap()
-        .is_some());
-
-    // Open the panel while the preview is up (the audio-bar flow reaches
-    // the same coexistence with no scrim in the way). The old product's
-    // rule — kept here — is explicit deferral: the panel owns Escape even
-    // though the overlay's z-index is higher, so the first press closes
-    // only the panel and the preview stays.
-    let panels = panels_slot
-        .borrow()
-        .as_ref()
-        .expect("panels captured")
-        .clone();
-    panels.toggle(PanelKind::Favorites);
-    ticks(20).await;
-    assert!(root
-        .query_selector("section[aria-label=\"收藏\"]")
-        .unwrap()
-        .is_some());
-    assert_eq!(panels.current(), Some(PanelKind::Favorites));
-
-    dispatch_keydown("Escape");
-    ticks(20).await;
-    assert_eq!(closes.get(), 0, "first Escape must not close the preview");
-    assert!(
-        root.query_selector("section[aria-label=\"a.jpg\"]")
-            .unwrap()
-            .is_some(),
-        "preview must stay open behind the panel"
-    );
-    assert_eq!(
-        panels.current(),
-        None,
-        "first Escape closes the panel that owns the key"
-    );
-    assert!(root
-        .query_selector("section[aria-label=\"收藏\"]")
-        .unwrap()
-        .is_none());
-
-    dispatch_keydown("Escape");
-    ticks(20).await;
-    assert_eq!(closes.get(), 1, "second Escape closes the preview");
-    assert!(
-        root.query_selector("section[aria-label=\"a.jpg\"]")
-            .unwrap()
-            .is_none(),
-        "preview must be gone after the panel has closed"
-    );
-    handle.destroy();
-    ticks(10).await;
-}
-
-fn computed_z_index(el: &web_sys::Element) -> i32 {
-    let style = web_sys::window()
-        .unwrap()
-        .get_computed_style(el)
-        .unwrap()
-        .expect("computed style missing");
-    style
-        .get_property_value("z-index")
-        .unwrap_or_default()
-        .trim()
-        .parse()
-        .unwrap_or(i32::MIN)
-}
-
-#[derive(Properties, PartialEq)]
-struct LayerHarnessProps {}
-
-#[function_component(LayerHarness)]
-fn layer_harness(_props: &LayerHarnessProps) -> Html {
-    let favorites = use_favorites_store();
-    let panels = use_panel_store();
-    html! {
-        <ContextProvider<FavoritesStore> context={favorites}>
-            <ContextProvider<PanelStore> context={panels}>
-                <GlobalTheme />
-                <header class="topbar"><span>{ "one-go" }</span></header>
-                <StatePanel
-                    kind={PanelKind::Favorites}
-                    rows={Vec::<StateRow>::new()}
-                    loading={false}
-                    loaded={true}
-                    error={String::new()}
-                    empty_text={"还没有收藏任何文件。".to_string()}
-                    on_close={Callback::from(|_| {})}
-                    on_open={Callback::from(|_row: StateRow| {})}
-                />
-                <ViewerOverlay
-                    path={"/相册/a.jpg".to_string()}
-                    dir={"/相册".to_string()}
-                    items={vec![item("a.jpg", ItemKind::Image)]}
-                    admin_authenticated={false}
-                    on_navigate={Callback::from(|_: String| {})}
-                    on_close={Callback::from(|_| {})}
-                />
-            </ContextProvider<PanelStore>>
-        </ContextProvider<FavoritesStore>>
-    }
-}
-
-#[wasm_bindgen_test]
-async fn layer_order_overlay_above_topbar_above_panel() {
-    let root = root_with_id("viewer-layer-root");
-    let _handle = yew::Renderer::<LayerHarness>::with_root_and_props(
-        root.clone().into(),
-        LayerHarnessProps {},
-    )
-    .render();
-    ticks(30).await;
-
-    let topbar = root
-        .query_selector(".topbar")
-        .unwrap()
-        .expect("topbar missing");
-    let panel = root
-        .query_selector("section[aria-label=\"收藏\"]")
-        .unwrap()
-        .expect("panel missing");
-    let frame = root
-        .query_selector("section[aria-label=\"a.jpg\"]")
-        .unwrap()
-        .expect("viewer frame missing");
-    let scrim = root
-        .query_selector(".scrim")
-        .unwrap()
-        .expect("scrim missing");
-
-    let topbar_z = computed_z_index(&topbar);
-    let panel_z = computed_z_index(&panel);
-    let frame_z = computed_z_index(&frame);
-    let scrim_z = computed_z_index(&scrim);
-    assert_eq!(frame_z, 20, "viewer frame layer changed");
-    assert_eq!(scrim_z, 20, "viewer scrim layer changed");
-    assert_eq!(topbar_z, 16, "topbar layer changed");
-    assert_eq!(panel_z, 15, "panel layer changed");
-    assert!(
-        frame_z > topbar_z && topbar_z > panel_z,
-        "overlay > topbar > panel required, got frame={frame_z} topbar={topbar_z} panel={panel_z}"
-    );
-    _handle.destroy();
-    ticks(10).await;
-}
-
-#[wasm_bindgen_test]
 async fn pdf_iframe_uses_preview_url() {
     let items = vec![item("doc.pdf", ItemKind::File)];
-    let (root, _nav, _closes, _panels, handle) =
+    let (root, _nav, _closes, handle) =
         mount_harness("viewer-pdf-root", items, "/相册/doc.pdf", false);
     ticks(20).await;
 
@@ -632,7 +435,7 @@ async fn pdf_iframe_uses_preview_url() {
 #[wasm_bindgen_test]
 async fn text_preview_loads_then_reports_failure_honestly() {
     let items = vec![item("notes.txt", ItemKind::File)];
-    let (root, _nav, _closes, _panels, handle) =
+    let (root, _nav, _closes, handle) =
         mount_harness("viewer-text-root", items, "/相册/notes.txt", false);
     ticks(20).await;
 

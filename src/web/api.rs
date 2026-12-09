@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -13,12 +13,13 @@ use serde_json::json;
 
 use crate::admin;
 use crate::graph::{GraphError, Item, ItemKind, ListResult, REFRESH_TOKEN_KEY, TOO_LARGE};
+use crate::search_index::{lock_allows_file, lock_allows_folder, name_matches, parent_of};
 use crate::store::{
-    now_millis, now_secs, public_access_literal, Favorite, Progress, Recent, Settings, StreamMode,
-    ADMIN_LAST_TOTP_STEP_KEY, ADMIN_RECOVERY_TICKET_KEY, ADMIN_SESSION_VERSION_KEY,
-    ADMIN_TOTP_SECRET_KEY, PUBLIC_ACCESS_KEY, SITE_PASSWORD_KEY,
+    now_secs, public_access_literal, Progress, Settings, StreamMode, ADMIN_LAST_TOTP_STEP_KEY,
+    ADMIN_RECOVERY_TICKET_KEY, ADMIN_SESSION_VERSION_KEY, ADMIN_TOTP_SECRET_KEY, PUBLIC_ACCESS_KEY,
+    SITE_PASSWORD_KEY,
 };
-use crate::util::{join_root, normalize_path, normalize_root_path, parent_dirs};
+use crate::util::{join_root, normalize_path, normalize_root_path};
 use crate::web::cookies::{
     hmac_sha256, sign_session, sign_unlock, verify_session, verify_unlock, COOKIE_TTL_SECS,
     SESSION_COOKIE, UNLOCK_COOKIE,
@@ -2147,7 +2148,7 @@ pub(crate) fn graph_error(error: GraphError) -> ApiError {
 /// The `progress` field of a media item: how far into the file playback had reached.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ProgressDto {
+pub(crate) struct ProgressDto {
     position_ms: u64,
     duration_ms: u64,
 }
@@ -2337,6 +2338,220 @@ pub async fn list(
         }
     };
     Ok(HttpResponse::Ok().json(ListResponse::listed(path, &result, &state.store, is_admin)?))
+}
+
+/// One page of search hits is capped at the listing's own cap: the same
+/// 2000 the directory view truncates at, so the UI copy stays honest.
+const SEARCH_MAX_RESULTS: usize = 2000;
+/// A search term longer than this is a pasted document, not a query.
+const SEARCH_MAX_QUERY_CHARS: usize = 200;
+
+#[derive(Debug, Deserialize)]
+pub struct SearchQuery {
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchItemDto {
+    pub id: String,
+    pub name: String,
+    pub kind: ItemKind,
+    pub size: Option<u64>,
+    pub modified: Option<String>,
+    pub path: String,
+    pub progress: Option<ProgressDto>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchResponse {
+    pub ready: bool,
+    pub building: bool,
+    pub error: Option<String>,
+    pub items: Vec<SearchItemDto>,
+    pub truncated: bool,
+    pub index_complete: bool,
+}
+
+/// `GET /api/search?q=…`: whole-drive name search over the background
+/// index (see `search_index`). The index is the owner's crawl, so lock
+/// visibility is re-decided here per visitor: a file under a directory
+/// this visitor has not unlocked never reaches the response, and a
+/// folder's own lock hides only its contents, never the folder.
+#[get("/api/search")]
+pub async fn search(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    query: web::Query<SearchQuery>,
+) -> Result<HttpResponse, ApiError> {
+    let is_admin = require_read(&req, &state)?;
+    let term = query.q.clone().unwrap_or_default();
+    let term = term.trim();
+    if term.is_empty() {
+        return Err(ApiError::bad_request("搜索关键词不能为空"));
+    }
+    if term.chars().count() > SEARCH_MAX_QUERY_CHARS {
+        return Err(ApiError::bad_request("搜索关键词过长"));
+    }
+    let root = root_path(&state).await;
+    let index = Arc::clone(&state.search_index);
+    let mut snap = index.snapshot();
+    if snap.root != root || !snap.ready {
+        index.kick(
+            Arc::clone(&state.graph),
+            Arc::clone(&state.caches),
+            root.clone(),
+        );
+        snap = index.snapshot();
+        if snap.root != root || !snap.ready {
+            // Building (or just kicked and not yet flagged): say so and
+            // let the client poll. A recorded failure with nothing in
+            // flight is reported as the error instead of "building".
+            let building = snap.building || snap.failed.is_none();
+            return Ok(HttpResponse::Ok().json(SearchResponse {
+                ready: false,
+                building,
+                error: snap.failed.clone(),
+                items: Vec::new(),
+                truncated: false,
+                index_complete: false,
+            }));
+        }
+    }
+
+    let unlocked = unlocked_paths(&req, &state);
+    let needle = term.to_lowercase();
+    // Both kinds check the parent chain (see `lock_allows_file`): locks
+    // live on directories, so a file's own path probe would only buy an
+    // uncacheable Graph round-trip. Decisions memoize per parent for
+    // this request, and the scan stops one past the cap — entries are
+    // path-sorted, so the first 2000 allowed are the answer either way.
+    let mut locked_by_parent: HashMap<String, bool> = HashMap::new();
+    let mut matched: Vec<crate::search_index::SearchEntry> = Vec::new();
+    let mut truncated = false;
+    for entry in snap.entries.iter() {
+        if !name_matches(&entry.name, &needle) {
+            continue;
+        }
+        let parent = parent_of(&entry.path);
+        let locked = match locked_by_parent.get(&parent) {
+            Some(locked) => *locked,
+            None => {
+                let locked = state
+                    .guard
+                    .locked_at(&parent, &unlocked, &root)
+                    .await
+                    .map_err(graph_error)?
+                    .is_some();
+                locked_by_parent.insert(parent, locked);
+                locked
+            }
+        };
+        let allowed = if entry.kind == ItemKind::Folder {
+            lock_allows_folder(entry, locked)
+        } else {
+            lock_allows_file(entry, locked)
+        };
+        if allowed {
+            matched.push(entry.clone());
+            if matched.len() > SEARCH_MAX_RESULTS {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    // The root may have changed while the (now short) probe loop ran:
+    // never answer from the previous root's table.
+    let now_root = root_path(&state).await;
+    if now_root != root {
+        index.kick(
+            Arc::clone(&state.graph),
+            Arc::clone(&state.caches),
+            now_root,
+        );
+        return Ok(HttpResponse::Ok().json(SearchResponse {
+            ready: false,
+            building: true,
+            error: None,
+            items: Vec::new(),
+            truncated: false,
+            index_complete: false,
+        }));
+    }
+    matched.truncate(SEARCH_MAX_RESULTS);
+
+    // Playback positions ride along for the admin, exactly as `listed`.
+    let progress = if is_admin {
+        let as_items: Vec<Item> = matched
+            .iter()
+            .map(|entry| Item {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                kind: entry.kind,
+                size: entry.size,
+                modified: entry.modified.clone(),
+            })
+            .collect();
+        page_progress(&state.store, &as_items)?
+    } else {
+        HashMap::new()
+    };
+    let items = matched
+        .into_iter()
+        .map(|entry| {
+            let item_progress = if is_media(entry.kind) {
+                progress.get(&entry.id).copied().map(ProgressDto::from)
+            } else {
+                None
+            };
+            SearchItemDto {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                kind: entry.kind,
+                size: entry.size,
+                modified: entry.modified.clone(),
+                path: entry.path.clone(),
+                progress: item_progress,
+            }
+        })
+        .collect();
+
+    Ok(HttpResponse::Ok().json(SearchResponse {
+        ready: true,
+        building: snap.building,
+        error: snap.failed.clone(),
+        items,
+        truncated,
+        index_complete: snap.complete,
+    }))
+}
+
+/// `POST /api/search/refresh`: force the next index build now (the
+/// ten-minute loop merged into any build already running) and report
+/// the state the UI should poll against.
+#[post("/api/search/refresh")]
+pub async fn search_refresh(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> Result<HttpResponse, ApiError> {
+    require_read(&req, &state)?;
+    let root = root_path(&state).await;
+    state.search_index.kick(
+        Arc::clone(&state.graph),
+        Arc::clone(&state.caches),
+        root.clone(),
+    );
+    let snap = state.search_index.snapshot();
+    let building = snap.building || snap.root != root || !snap.ready || snap.failed.is_none();
+    Ok(HttpResponse::Ok().json(SearchResponse {
+        ready: snap.ready && snap.root == root,
+        building,
+        error: snap.failed.clone(),
+        items: Vec::new(),
+        truncated: false,
+        index_complete: snap.complete,
+    }))
 }
 
 /// The path of a single file, resolved for every content endpoint.
@@ -2613,271 +2828,6 @@ pub async fn put_progress(
             .map_err(|error| ApiError::internal(format!("保存播放进度失败：{error}")))?;
     }
     Ok(HttpResponse::Ok().json(json!({ "ok": true })))
-}
-
-/// The directories whose lock decides whether a saved row may name its file.
-///
-/// Favorites and recent rows are snapshots (spec §6.8): name and path were captured when the row was
-/// written, so a folder locked *after* that would otherwise keep naming its contents to whoever holds
-/// the site session. Spec §10 requires an ancestor lock to intercept 全部读端点, so each row's parent
-/// directory gets the same check a listing gets, and a row whose directory is locked is redacted.
-///
-/// Redacted rather than dropped: the row is still a pointer, and the panel that shows it can navigate to
-/// the directory and answer the lock there. One probe per distinct parent (the guard caches probes for
-/// five minutes), and a path that cannot be normalised fails closed — an unprovable directory is a locked
-/// one. The row paths are virtual; the `unlocked` set is real (root-joined) paths.
-async fn locked_row_dirs(
-    state: &AppState,
-    unlocked: &[String],
-    paths: &[String],
-    root: &str,
-) -> Result<HashSet<String>, ApiError> {
-    let mut locked = HashSet::new();
-    // Parent → the stored paths that sit in it, so one probe answers every row in the same folder.
-    let mut by_parent: HashMap<String, Vec<String>> = HashMap::new();
-    for path in paths {
-        if path.is_empty() {
-            // Nothing was stored, so nothing can leak.
-            continue;
-        }
-        match normalize_path(path) {
-            Ok(normalized) => {
-                let parent = parent_dirs(&normalized)
-                    .pop()
-                    .unwrap_or_else(|| "/".to_string());
-                by_parent.entry(parent).or_default().push(path.clone());
-            }
-            Err(_) => {
-                locked.insert(path.clone());
-            }
-        }
-    }
-    for (parent, rows) in by_parent {
-        if state
-            .guard
-            .locked_at(&parent, unlocked, root)
-            .await
-            .map_err(graph_error)?
-            .is_some()
-        {
-            locked.extend(rows);
-        }
-    }
-    Ok(locked)
-}
-
-/// What the two saved-row wire types have in common, so the lock redaction is written once.
-trait SavedRow {
-    /// The stored path, i.e. the key the lock probe was resolved against.
-    fn stored_path(&self) -> &str;
-    /// Blanks the fields that name the file; the id and the date stay, so the row is still a pointer
-    /// the panel can navigate with (which is what answers the lock).
-    fn hide(&mut self);
-}
-
-fn hide_locked<T: SavedRow>(rows: &mut [T], locked: &HashSet<String>) {
-    for row in rows {
-        if locked.contains(row.stored_path()) {
-            row.hide();
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FavoriteDto {
-    item_id: String,
-    name: String,
-    path: String,
-    kind: String,
-    added_at: i64,
-}
-
-impl SavedRow for FavoriteDto {
-    fn stored_path(&self) -> &str {
-        &self.path
-    }
-
-    fn hide(&mut self) {
-        self.name.clear();
-        self.path.clear();
-    }
-}
-
-impl From<Favorite> for FavoriteDto {
-    fn from(favorite: Favorite) -> Self {
-        Self {
-            item_id: favorite.item_id,
-            name: favorite.name,
-            path: favorite.path,
-            kind: favorite.kind,
-            added_at: favorite.added_at,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RecentDto {
-    item_id: String,
-    name: String,
-    path: String,
-    kind: String,
-    opened_at: i64,
-}
-
-impl SavedRow for RecentDto {
-    fn stored_path(&self) -> &str {
-        &self.path
-    }
-
-    fn hide(&mut self) {
-        self.name.clear();
-        self.path.clear();
-    }
-}
-
-impl From<Recent> for RecentDto {
-    fn from(recent: Recent) -> Self {
-        Self {
-            item_id: recent.item_id,
-            name: recent.name,
-            path: recent.path,
-            kind: recent.kind,
-            opened_at: recent.opened_at,
-        }
-    }
-}
-
-/// The body both `POST /api/favorites` and `POST /api/recent` accept.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ItemBody {
-    #[serde(default)]
-    item_id: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    path: String,
-    #[serde(default)]
-    kind: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ItemQuery {
-    #[serde(default)]
-    item_id: String,
-}
-
-#[get("/api/favorites")]
-pub async fn list_favorites(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-) -> Result<HttpResponse, ApiError> {
-    require_admin(&req, &state)?;
-    let favorites = state
-        .store
-        .list_favorites()
-        .map_err(|error| ApiError::internal(format!("读取收藏失败：{error}")))?;
-    let mut rows: Vec<FavoriteDto> = favorites.into_iter().map(FavoriteDto::from).collect();
-    let root = root_path(&state).await;
-    let locked = locked_row_dirs(
-        &state,
-        &unlocked_paths(&req, &state),
-        &rows.iter().map(|row| row.path.clone()).collect::<Vec<_>>(),
-        &root,
-    )
-    .await?;
-    hide_locked(&mut rows, &locked);
-    Ok(HttpResponse::Ok().json(rows))
-}
-
-/// Idempotent: re-adding an existing favorite only refreshes the snapshot, and the store keeps the
-/// original `addedAt` so the panel does not reorder.
-#[post("/api/favorites")]
-pub async fn add_favorite(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-    body: web::Json<ItemBody>,
-) -> Result<HttpResponse, ApiError> {
-    require_admin(&req, &state)?;
-    let body = body.into_inner();
-    let item_id = required_item_id(&body.item_id)?;
-    state
-        .store
-        .add_favorite(Favorite {
-            item_id: item_id.to_string(),
-            name: body.name,
-            path: body.path,
-            kind: body.kind,
-            added_at: now_millis(),
-        })
-        .map_err(|error| ApiError::internal(format!("保存收藏失败：{error}")))?;
-    Ok(HttpResponse::Ok().json(json!({ "ok": true })))
-}
-
-#[delete("/api/favorites")]
-pub async fn remove_favorite(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-    query: web::Query<ItemQuery>,
-) -> Result<HttpResponse, ApiError> {
-    require_admin(&req, &state)?;
-    let item_id = required_item_id(&query.item_id)?;
-    state
-        .store
-        .remove_favorite(item_id)
-        .map_err(|error| ApiError::internal(format!("删除收藏失败：{error}")))?;
-    Ok(HttpResponse::Ok().json(json!({ "ok": true })))
-}
-
-#[get("/api/recent")]
-pub async fn list_recent(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-) -> Result<HttpResponse, ApiError> {
-    require_admin(&req, &state)?;
-    let recents = state
-        .store
-        .list_recent()
-        .map_err(|error| ApiError::internal(format!("读取最近访问失败：{error}")))?;
-    let mut rows: Vec<RecentDto> = recents.into_iter().map(RecentDto::from).collect();
-    let root = root_path(&state).await;
-    let locked = locked_row_dirs(
-        &state,
-        &unlocked_paths(&req, &state),
-        &rows.iter().map(|row| row.path.clone()).collect::<Vec<_>>(),
-        &root,
-    )
-    .await?;
-    hide_locked(&mut rows, &locked);
-    Ok(HttpResponse::Ok().json(rows))
-}
-
-/// Upserts on the item id, so revisiting a file moves its single entry to the top instead of
-/// growing the list; the store trims to the 200 newest.
-#[post("/api/recent")]
-pub async fn add_recent(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-    body: web::Json<ItemBody>,
-) -> Result<HttpResponse, ApiError> {
-    require_admin(&req, &state)?;
-    let body = body.into_inner();
-    let item_id = required_item_id(&body.item_id)?;
-    let recent = Recent {
-        item_id: item_id.to_string(),
-        name: body.name,
-        path: body.path,
-        kind: body.kind,
-        opened_at: now_millis(),
-    };
-    state
-        .store
-        .touch_recent(recent.clone())
-        .map_err(|error| ApiError::internal(format!("保存最近访问失败：{error}")))?;
-    Ok(HttpResponse::Ok().json(RecentDto::from(recent)))
 }
 
 #[cfg(test)]

@@ -26,30 +26,11 @@
 //!   which re-renders this component in place — cannot leave the page
 //!   scrollable under a full-screen frame, nor locked after the last close.
 //!   The audio bar is excluded: it leaves the page usable.
-//! - a **fullscreen check** on Escape (after the panel deferral below):
-//!   leaving element fullscreen comes first, closing second, the
-//!   convention every media control follows.
-//!
-//! ### Escape layering against the navbar panels
-//!
-//! When a navbar panel is open, the panel owns Escape — by explicit
-//! deferral, exactly as the old `ViewerOverlay.tsx` did, NOT by z-index
-//! (the overlay's 20 sits *above* the panels' 15, pinned by the layer
-//! test, yet the panel still gets the key). The handler reads a
-//! `panel_open` flag refreshed from `PanelStore` every render; while a
-//! panel is open it returns on Escape without closing the preview and
-//! without stopping propagation, so the panel's own capture handler
-//! closes it and the file behind stays up — one press closes the panel,
-//! the next closes the preview. That coexistence is reachable today: the
-//! audio bar has no scrim, so an admin can open a track and a panel at
-//! once, and the track keeps playing while the panel closes.
+//! - a **fullscreen check** on Escape: leaving element fullscreen comes
+//!   first, closing second, the convention every media control follows.
 //!
 //! ### Side effects on open
 //!
-//! Opening is a visit: an admin preview with a listing entry records
-//! 最近访问 once per path (the store's five-minute dedup absorbs arrow
-//! steps). The heart renders only for the admin — its list fetch is
-//! admin-only, and a public heart could only ever say 收藏状态读取中.
 //! Progress reporting belongs to the media players (`video_player` /
 //! `audio_bar`, over the shared `state::progress` controller); the id they
 //! report against comes from [`player_item_id`] here, and the saved row
@@ -69,10 +50,7 @@ use wasm_bindgen::JsCast;
 use yew::prelude::*;
 
 use crate::api::download_url;
-use crate::components::favorite_button::FavoriteButton;
 use crate::lib::path::{child_path, display_name, same_name};
-use crate::state::panel::PanelStore;
-use crate::state::recent::touch_recent;
 use crate::types::Item;
 
 use crate::state::progress::watched_label;
@@ -82,8 +60,7 @@ use super::image_lightbox::ImageLightbox;
 use super::image_nav::{image_sequence, next_image};
 use super::pdf_preview::PdfPreview;
 use super::preview::{
-    favorite_target, find_item, may_write_preview_state, player_item_id, recent_target, viewer_for,
-    viewer_for_path, viewer_label, ViewerKind,
+    find_item, player_item_id, viewer_for, viewer_for_path, viewer_label, ViewerKind,
 };
 use super::text_preview::TextPreview;
 use super::video_player::VideoPlayer;
@@ -96,11 +73,11 @@ pub struct ViewerOverlayProps {
     /// The directory on screen, which the image sequence belongs to and
     /// from which neighbour paths are built.
     pub dir: String,
-    /// The current listing, already sorted: it decides the image sequence,
-    /// the caption's viewer and every snapshot.
+    /// The current listing, already sorted: it decides the image sequence
+    /// and the caption's viewer.
     pub items: Vec<Item>,
-    /// Whether this browser holds an admin session. Every private write a
-    /// preview makes (recent, the heart's list) hangs off it.
+    /// Whether this browser holds an admin session. The private write a
+    /// preview makes (playback progress) hangs off it.
     pub admin_authenticated: bool,
     /// Moves the preview to another path; the view replaces the query.
     pub on_navigate: Callback<String>,
@@ -117,9 +94,6 @@ struct KeyHandler {
     path: String,
     dir: String,
     items: Vec<Item>,
-    /// A navbar panel is open: Escape belongs to it (explicit deferral —
-    /// see the module docs). Refreshed from `PanelStore` every render.
-    panel_open: bool,
     on_navigate: Callback<String>,
     on_close: Callback<()>,
 }
@@ -201,7 +175,7 @@ fn viewer_overlay_style() -> Style {
     Style::new(css!(
         r##"
         /* --- framed overlay (z-index 20: above the topbar's 16 and the
-               panels' 15, the same layer the lock modal lives on) --- */
+               the same layer the lock modal lives on) --- */
         & .scrim {
             position: fixed;
             inset: 0;
@@ -339,11 +313,6 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
     let name = display_name(&props.path).to_string();
     let is_bar = kind == ViewerKind::Audio;
 
-    // Whether a navbar panel is open, read through the context directly
-    // rather than requiring it: without a provider there are no panels,
-    // so "a panel is open" is simply no.
-    let panel_open = use_context::<PanelStore>().is_some_and(|panels| panels.current().is_some());
-
     // The keydown handler's inputs, refreshed below on every render.
     let handler = {
         let initial = KeyHandler {
@@ -351,7 +320,6 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
             path: props.path.clone(),
             dir: props.dir.clone(),
             items: props.items.clone(),
-            panel_open,
             on_navigate: props.on_navigate.clone(),
             on_close: props.on_close.clone(),
         };
@@ -364,7 +332,6 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
         slot.path = props.path.clone();
         slot.dir = props.dir.clone();
         slot.items = props.items.clone();
-        slot.panel_open = panel_open;
         slot.on_navigate = props.on_navigate.clone();
         slot.on_close = props.on_close.clone();
     }
@@ -377,15 +344,6 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
                 let handler = handler.borrow().clone();
                 match event.key().as_str() {
                     "Escape" => {
-                        // Panel first: while a navbar panel is open it owns
-                        // Escape (the old shell's explicit deferral). Return
-                        // without closing and without stopping propagation,
-                        // so the panel's own capture handler closes it and
-                        // the preview behind stays up. This check precedes
-                        // the fullscreen check, as it did in the old order.
-                        if handler.panel_open {
-                            return;
-                        }
                         // Fullscreen first, close second. Either way the
                         // press is consumed here: `stopImmediatePropagation`
                         // keeps any later listener on the same target from
@@ -444,21 +402,6 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
         });
     }
 
-    // 打开预览即记入最近访问 — once per path, admin-only, entry-only. The
-    // store's dedup decides whether this opening is a new visit at all.
-    let recent = recent_target(entry.as_ref(), &props.dir);
-    {
-        let admin = props.admin_authenticated;
-        use_effect_with((recent.clone(), admin), move |(target, admin)| {
-            if let Some(target) = target.clone() {
-                if may_write_preview_state(*admin, &target.item_id) {
-                    yew::platform::spawn_local(touch_recent(target));
-                }
-            }
-            || {}
-        });
-    }
-
     // `3 / 12`, this image's place in the directory's image run.
     let position = {
         let images = image_sequence(&props.items);
@@ -474,7 +417,6 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
     let saved_progress = entry.as_ref().and_then(|entry| entry.progress);
     let player_id = player_item_id(entry.as_ref());
     let watched = watched_label(saved_progress);
-    let favorite = favorite_target(entry.as_ref(), &props.dir, &props.path);
     let download_href = if props.path.is_empty() {
         String::new()
     } else {
@@ -506,17 +448,12 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
         Callback::from(move |_| on_close.emit(()))
     };
 
-    // The header's right-hand group: watched label, heart (admin only), the
-    // download anchor and 关闭 — one auto-margined group so they travel
-    // together. The heart sits here rather than on the card, which is a
-    // `<button>`: a nested one would be invalid HTML.
+    // The header's right-hand group: watched label, the download anchor
+    // and 关闭 — one auto-margined group so they travel together.
     let actions = html! {
         <span class="actions">
             if !watched.is_empty() {
                 <span class="position">{ watched.clone() }</span>
-            }
-            if props.admin_authenticated {
-                <FavoriteButton snapshot={favorite.clone()} />
             }
             if !download_href.is_empty() {
                 <a
@@ -542,11 +479,6 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
         // framed header's actions are not drawn here. Keyed by path (the
         // old keyed `Show`): switching tracks unmounts the old bar —
         // report, then pause — before the new one mounts.
-        let snapshot = if props.admin_authenticated {
-            Some(favorite.clone())
-        } else {
-            None
-        };
         return html! {
             <div class={style.get_class_name().to_string()}>
                 <AudioBar
@@ -556,7 +488,6 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
                     item_id={player_id.clone()}
                     progress={saved_progress}
                     admin_authenticated={props.admin_authenticated}
-                    {snapshot}
                     on_close={on_close_unit.clone()}
                 />
             </div>

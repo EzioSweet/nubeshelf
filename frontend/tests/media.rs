@@ -14,9 +14,6 @@ use yew::prelude::*;
 use one_go_frontend::components::viewer::audio_bar::AudioBar;
 use one_go_frontend::components::viewer::video_player::VideoPlayer;
 use one_go_frontend::components::viewer::viewer_overlay::ViewerOverlay;
-use one_go_frontend::state::favorites::use_favorites_store;
-use one_go_frontend::state::favorites::FavoritesStore;
-use one_go_frontend::state::panel::{use_panel_store, PanelStore};
 use one_go_frontend::types::{Item, ItemKind, Progress};
 
 /// Yields one macrotask turn, letting Yew's scheduled render run.
@@ -293,12 +290,18 @@ async fn audio_error_text_clears_when_playback_recovers() {
     dispatch_event(&audio, "error");
     ticks(20).await;
     let text = root.text_content().unwrap_or_default();
-    assert!(text.contains("无法播放"), "error must show after an error event: {text}");
+    assert!(
+        text.contains("无法播放"),
+        "error must show after an error event: {text}"
+    );
 
     dispatch_event(&audio, "play");
     ticks(20).await;
     let text = root.text_content().unwrap_or_default();
-    assert!(!text.contains("无法播放"), "error text must clear on play: {text}");
+    assert!(
+        !text.contains("无法播放"),
+        "error text must clear on play: {text}"
+    );
     handle.destroy();
     ticks(10).await;
 }
@@ -439,15 +442,10 @@ struct OverlayHarnessProps {
     start_path: String,
     nav: Rc<RefCell<Vec<String>>>,
     closes: Rc<Cell<usize>>,
-    panels: Rc<RefCell<Option<PanelStore>>>,
 }
 
 #[function_component(OverlayHarness)]
 fn overlay_harness(props: &OverlayHarnessProps) -> Html {
-    let favorites = use_favorites_store();
-    let panels = use_panel_store();
-    *props.panels.borrow_mut() = Some(panels.clone());
-
     let path = use_state_eq(|| props.start_path.clone());
     let open = use_state_eq(|| true);
     let on_navigate = {
@@ -467,8 +465,7 @@ fn overlay_harness(props: &OverlayHarnessProps) -> Html {
         })
     };
     html! {
-        <ContextProvider<FavoritesStore> context={favorites}>
-            <ContextProvider<PanelStore> context={panels}>
+        <>
                 if *open {
                     <ViewerOverlay
                         path={(*path).clone()}
@@ -479,8 +476,7 @@ fn overlay_harness(props: &OverlayHarnessProps) -> Html {
                         {on_close}
                     />
                 }
-            </ContextProvider<PanelStore>>
-        </ContextProvider<FavoritesStore>>
+        </>
     }
 }
 
@@ -496,7 +492,6 @@ fn mount_overlay(
 ) {
     let nav: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let closes = Rc::new(Cell::new(0usize));
-    let panels: Rc<RefCell<Option<PanelStore>>> = Rc::new(RefCell::new(None));
     let root = root_with_id(id);
     let handle = yew::Renderer::<OverlayHarness>::with_root_and_props(
         root.clone().into(),
@@ -505,7 +500,6 @@ fn mount_overlay(
             start_path: start_path.to_string(),
             nav: nav.clone(),
             closes: closes.clone(),
-            panels,
         },
     )
     .render();
@@ -593,8 +587,6 @@ struct AudioHarnessProps {
 
 #[function_component(AudioHarness)]
 fn audio_harness(props: &AudioHarnessProps) -> Html {
-    let favorites = use_favorites_store();
-    let panels = use_panel_store();
     let path = use_state_eq(|| props.start_path.clone());
     *props.slot.borrow_mut() = Some({
         let path = path.clone();
@@ -603,8 +595,6 @@ fn audio_harness(props: &AudioHarnessProps) -> Html {
     let closes = props.closes.clone();
     let on_close = Callback::from(move |_: ()| closes.set(closes.get() + 1));
     html! {
-        <ContextProvider<FavoritesStore> context={favorites}>
-            <ContextProvider<PanelStore> context={panels}>
                 <AudioBar
                     key={(*path).clone()}
                     path={(*path).clone()}
@@ -614,8 +604,6 @@ fn audio_harness(props: &AudioHarnessProps) -> Html {
                     admin_authenticated={false}
                     on_close={on_close}
                 />
-            </ContextProvider<PanelStore>>
-        </ContextProvider<FavoritesStore>>
     }
 }
 
@@ -655,7 +643,11 @@ async fn audio_bar_has_no_autoplay_and_close_button_closes() {
     set_path.emit("/相册/next.mp3".to_string());
     ticks(30).await;
     let audios = root.query_selector_all("audio").unwrap();
-    assert_eq!(audios.length(), 1, "switching tracks must leave one <audio>");
+    assert_eq!(
+        audios.length(),
+        1,
+        "switching tracks must leave one <audio>"
+    );
     let only: web_sys::Element = audios.item(0).unwrap().dyn_into().unwrap();
     let src = only.get_attribute("src").unwrap_or_default();
     assert!(
@@ -669,10 +661,7 @@ async fn audio_bar_has_no_autoplay_and_close_button_closes() {
     for i in 0..buttons.length() {
         let button: web_sys::Element = buttons.item(i).unwrap().dyn_into().unwrap();
         if button.get_attribute("title").as_deref() == Some("关闭（Esc）") {
-            button
-                .dyn_into::<web_sys::HtmlElement>()
-                .unwrap()
-                .click();
+            button.dyn_into::<web_sys::HtmlElement>().unwrap().click();
             clicked = true;
             break;
         }

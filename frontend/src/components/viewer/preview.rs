@@ -8,15 +8,14 @@
 //!
 //! The query is the *only* record that a preview is open, and the listing
 //! entry behind it ([`find_item`]) is the only source for the caption, the
-//! saved progress and the favourite/recent snapshots — a deep link whose
+//! saved progress — a deep link whose
 //! directory never listed falls back to what the *suffix* implies
 //! ([`viewer_for_path`]) and to an id-less snapshot whose writes the gates
 //! below refuse.
 
 use crate::api::ApiError;
-use crate::lib::path::{child_path, display_name, same_name};
-use crate::state::snapshot::item_snapshot;
-use crate::types::{Item, ItemKind, ItemSnapshot, Progress};
+use crate::lib::path::{display_name, same_name};
+use crate::types::{Item, ItemKind, Progress};
 
 /// The overlay's five states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,47 +178,6 @@ pub fn progress_percent(progress: &Progress) -> u32 {
 /// the length is unknown (a duration of 0 is the live-stream case).
 pub fn watched_label(progress: Option<&Progress>) -> String {
     crate::state::progress::watched_label(progress.copied())
-}
-
-/// The snapshot 最近访问 records for this preview, or `None` while the
-/// listing cannot name the file: the row needs the item **id** and the drive
-/// kind, and a deep link's path carries neither. An entry whose id is empty
-/// records nothing either — the server answers 400 for an empty `itemId`.
-pub fn recent_target(item: Option<&Item>, dir: &str) -> Option<ItemSnapshot> {
-    let item = item?;
-    if item.id.is_empty() {
-        return None;
-    }
-    Some(item_snapshot(item, &child_path(dir, &item.name)))
-}
-
-/// The snapshot the heart writes. With a listing entry it is the same
-/// snapshot [`recent_target`] records; without one it is an id-less
-/// snapshot of the bare path, which the heart renders disabled — the file
-/// is real but has no id to key a row on.
-pub fn favorite_target(item: Option<&Item>, dir: &str, path: &str) -> ItemSnapshot {
-    if let Some(item) = item {
-        return item_snapshot(item, &child_path(dir, &item.name));
-    }
-    let unnamed = Item {
-        id: String::new(),
-        name: display_name(path).to_string(),
-        kind: ItemKind::File,
-        size: None,
-        modified: None,
-        progress: None,
-    };
-    item_snapshot(&unnamed, path)
-}
-
-/// Whether a private preview write may fire at all. All three writes —
-/// `POST /api/recent` on open, the heart behind `GET /api/favorites`, and
-/// `PUT /api/progress` (the media task) — are admin-only, and all three are
-/// keyed by the listing item's id: a public visitor, or a deep link with no
-/// entry, writes nothing rather than a request the server refuses (or a
-/// permanently-loading heart).
-pub fn may_write_preview_state(admin_authenticated: bool, item_id: &str) -> bool {
-    admin_authenticated && !item_id.is_empty()
 }
 
 /// The id the players report progress against, or `""` when the listing
@@ -482,45 +440,16 @@ mod tests {
     }
 
     #[test]
-    fn side_effect_targets_come_from_the_listing_item_only() {
+    fn player_id_comes_from_the_listing_item_only() {
         let entry = item("clip.mp4", ItemKind::Video);
-
-        // With an entry, recent and the heart agree on one snapshot keyed by id.
-        let recent = recent_target(Some(&entry), "/相册").expect("recent target");
-        assert_eq!(recent.item_id, "id-clip.mp4");
-        assert_eq!(recent.path, "/相册/clip.mp4");
-        assert_eq!(recent.kind, "video");
-        let heart = favorite_target(Some(&entry), "/相册", "/相册/clip.mp4");
-        assert_eq!(heart, recent);
-
-        // Without one (deep link): recent records nothing, the heart renders
-        // an id-less snapshot its button must disable, and progress has no id
-        // to report against.
-        assert_eq!(recent_target(None, "/相册"), None);
-        let heart = favorite_target(None, "/相册", "/别的/deep link.jpg");
-        assert_eq!(heart.item_id, "");
-        assert_eq!(heart.name, "deep link.jpg");
-        assert_eq!(heart.path, "/别的/deep link.jpg");
-        assert_eq!(heart.kind, "file");
-    }
-
-    #[test]
-    fn private_writes_need_admin_and_a_real_id() {
-        assert!(may_write_preview_state(true, "id-clip.mp4"));
-        assert!(
-            !may_write_preview_state(false, "id-clip.mp4"),
-            "public visitor writes nothing"
-        );
-        assert!(
-            !may_write_preview_state(true, ""),
-            "no listing entry, no write"
-        );
-        assert!(!may_write_preview_state(false, ""));
-        // recent_target already refuses the id-less case outright.
+        assert_eq!(player_item_id(Some(&entry)), "id-clip.mp4");
+        // Without an entry (deep link) there is no id to report progress
+        // against — `""` is the flag the players read to skip reporting.
+        assert_eq!(player_item_id(None), "");
         let idless = Item {
             id: String::new(),
             ..item("a.jpg", ItemKind::Image)
         };
-        assert_eq!(recent_target(Some(&idless), "/相册"), None);
+        assert_eq!(player_item_id(Some(&idless)), "");
     }
 }

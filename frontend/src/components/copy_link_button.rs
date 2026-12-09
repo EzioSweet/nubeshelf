@@ -2,8 +2,7 @@
 //!
 //! It sits **beside** the card's open button, never inside it: a card is
 //! itself a `<button>`, and a nested button is invalid HTML and
-//! unreachable by keyboard (the same reason the heart lives in the
-//! preview overlay, not on the card — see `favorite_button`).
+//! unreachable by keyboard.
 //!
 //! The copied value is the absolute download URL
 //! ([`absolute_download_url`]): a relative `/api/stream?…` address pasted

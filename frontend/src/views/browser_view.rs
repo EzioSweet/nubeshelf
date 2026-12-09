@@ -32,16 +32,11 @@
 //! context (the old view's prop, read the Yew way). Stepping between images
 //! replaces the query through the same callback the placeholder used.
 //!
-//! Panel handoffs (favorites/recent jumping into a folder + preview) arrive
-//! through the shared `PanelStore`: a panel row writes one `pending`
-//! target, and the effect below consumes it *first* and then writes one
-//! atomic navigation — directory and preview together.
 
 use std::rc::Rc;
 
 use stylist::css;
 use stylist::Style;
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -49,13 +44,15 @@ use yew_router::prelude::*;
 use crate::api::AUTH_START_PATH;
 use crate::lib::format::kind_icon;
 use crate::lib::path::{child_path, normalize_drive_path, parent_path};
-use crate::lib::search::{filter_items, should_focus_search};
+use crate::lib::search::filter_items;
 use crate::lib::sort::{SortBy, SortDir};
 use crate::lib::theme::{StorageError, StorageLike};
 use crate::lib::view_mode::{read_view_mode, write_view_mode, ViewMode};
-use crate::route::{preview_path_from_query, preview_query_string, Route};
+use crate::route::{
+    preview_path_from_query, preview_query_string, route_for_drive_path, search_query_from_query,
+    Route,
+};
 use crate::state::browser::{preview_to_show, use_browser_store, FailureKind};
-use crate::state::panel::PanelStore;
 use crate::state::site::SiteStore;
 use crate::types::{Item, ItemKind};
 
@@ -74,16 +71,10 @@ pub struct BrowserViewProps {
     pub path: String,
 }
 
-/// The route a decoded drive path names.
+/// The route a decoded drive path names (shared with the shell's
+/// search navigation; see `route::route_for_drive_path`).
 fn route_for(drive_path: &str) -> Route {
-    let normalized = normalize_drive_path(drive_path);
-    if normalized == "/" {
-        Route::Root
-    } else {
-        Route::Browser {
-            path: normalized.trim_start_matches('/').to_string(),
-        }
-    }
+    route_for_drive_path(drive_path)
 }
 
 fn sort_value(by: SortBy) -> &'static str {
@@ -159,14 +150,6 @@ fn readme_entry(items: &[Item]) -> Option<&Item> {
     items
         .iter()
         .find(|item| item.kind != ItemKind::Folder && item.name.to_lowercase() == "readme.md")
-}
-
-/// Whether an overlay covering the listing (the file preview, or the
-/// lock modal) owns the keyboard: `/` must not focus the search box
-/// hidden underneath it, or typing would silently filter the listing
-/// behind the overlay.
-fn search_blocked_by_overlay(preview_active: bool, locked: bool) -> bool {
-    preview_active || locked
 }
 
 fn unlock_error_after_lock_change(locked_at: Option<&str>, error: &str) -> String {
@@ -531,8 +514,6 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
     let drive_path = normalize_drive_path(&props.path);
 
     let store = use_browser_store();
-    let panels = use_context::<PanelStore>()
-        .expect("面板状态未提供：BrowserView 必须渲染在 App 的 PanelStore Context 内。");
     let site = use_context::<SiteStore>()
         .expect("站点状态未提供：BrowserView 必须渲染在 App 的 SiteStore Context 内。");
     let admin_authenticated = site.state().admin_authenticated;
@@ -556,67 +537,6 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
         });
     }
 
-    // `/` focuses the search box from anywhere in the listing — except
-    // inside a field the visitor is typing in, where the slash is text,
-    // and except under the preview/lock overlay, which owns the keyboard
-    // (focusing the hidden input would silently filter behind it).
-    // Modifier chords (Ctrl/Cmd+/…) keep their browser meaning.
-    let overlay_active = {
-        let snapshot = store.state();
-        let preview_query = location
-            .as_ref()
-            .and_then(|location| preview_path_from_query(location.query_str()));
-        search_blocked_by_overlay(
-            preview_to_show(&snapshot, preview_query, &drive_path).is_some(),
-            snapshot.locked_at.is_some(),
-        )
-    };
-    {
-        use_effect_with(overlay_active, move |active| {
-            let callback = Closure::wrap(Box::new(move |event: web_sys::KeyboardEvent| {
-                if event.ctrl_key() || event.meta_key() || event.alt_key() {
-                    return;
-                }
-                let editable = event
-                    .target()
-                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-                    .map(|el| {
-                        matches!(el.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT")
-                            || el.get_attribute("contenteditable").is_some()
-                    })
-                    .unwrap_or(false);
-                if should_focus_search(&event.key(), editable) {
-                    event.prevent_default();
-                    if let Some(input) = web_sys::window()
-                        .and_then(|w| w.document())
-                        .and_then(|d| d.get_element_by_id("fileSearch"))
-                    {
-                        if let Ok(el) = input.dyn_into::<web_sys::HtmlElement>() {
-                            let _ = el.focus();
-                        }
-                    }
-                }
-            }) as Box<dyn FnMut(web_sys::KeyboardEvent)>);
-            let target: Option<web_sys::EventTarget> = if *active {
-                None
-            } else {
-                web_sys::window().map(|w| w.unchecked_into())
-            };
-            if let Some(target) = &target {
-                let _ = target
-                    .add_event_listener_with_callback("keydown", callback.as_ref().unchecked_ref());
-            }
-            move || {
-                if let Some(target) = &target {
-                    let _ = target.remove_event_listener_with_callback(
-                        "keydown",
-                        callback.as_ref().unchecked_ref(),
-                    );
-                }
-            }
-        });
-    }
-
     // The route splat is the one loading source: folder clicks, back/forward,
     // refresh and deep links all re-run this effect with the same value.
     {
@@ -632,44 +552,6 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
         });
     }
 
-    // The navigation a navbar panel asked for, applied here because this is
-    // the only component that owns the router and a listing. Directory and
-    // preview are written as **one** navigation (one history entry, so back
-    // lands on the folder the panel was opened from, not halfway into it) —
-    // never a push followed by a query replace, which would put `?preview=`
-    // on the directory being left. The preview is written into the same URL
-    // rather than checked first: `preview_to_show` already refuses to paint
-    // an overlay while the directory is locked or gated, so a snapshot into
-    // a locked subtree lands on the folder and the preview comes back on its
-    // own once the listing can read it.
-    //
-    // `consume` runs before the navigation, not after: the effect re-runs
-    // the moment `pending` changes, and clearing it first is what guarantees
-    // one click means one navigation however renders batch.
-    {
-        let pending = panels.pending();
-        let panels = panels.clone();
-        let navigator = navigator.clone();
-        use_effect_with(pending, move |pending| {
-            if let Some(target) = pending {
-                panels.consume();
-                if let Some(navigator) = &navigator {
-                    let route = route_for(&target.dir);
-                    match &target.preview {
-                        Some(preview) => {
-                            let _ = navigator.push_with_query(
-                                &route,
-                                yew_router::query::Raw(preview_query_string(preview)),
-                            );
-                        }
-                        None => navigator.push(&route),
-                    }
-                }
-            }
-            || {}
-        });
-    }
-
     let state = store.state();
     let (sort_by, sort_dir) = *sort_sel;
 
@@ -677,6 +559,14 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
     // a blank query is the listing itself, in the store's sort order.
     let visible_items = filter_items(&state.items, &query);
     let searching = !query.trim().is_empty();
+
+    // The topbar's whole-drive search term (`?q=…`): when present, the
+    // results replace the listing below (the local directory filter
+    // stays available the moment the term is cleared).
+    let global_q = location
+        .as_ref()
+        .and_then(|location| search_query_from_query(location.query_str()))
+        .filter(|term| !term.trim().is_empty());
 
     // Clear a stale unlock failure the moment the lock itself leaves, by
     // whichever exit — the submit path clears at attempt time, but a
@@ -800,6 +690,39 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
     let on_clear_search = {
         let query = query.clone();
         Callback::from(move |_| query.set(String::new()))
+    };
+
+    // Whole-drive result navigation: a folder hit goes to that folder; a
+    // file hit goes to its parent directory with the preview query
+    // attached in the same navigation (the `?q=` is dropped, and back
+    // returns to the results). Clearing drops `?q=` in place.
+    let on_open_search_folder = {
+        let navigator = navigator.clone();
+        Callback::from(move |path: String| {
+            if let Some(navigator) = &navigator {
+                navigator.push(&route_for(&path));
+            }
+        })
+    };
+    let on_open_search_file = {
+        let navigator = navigator.clone();
+        Callback::from(move |(dir, path): (String, String)| {
+            if let Some(navigator) = &navigator {
+                let _ = navigator.push_with_query(
+                    &route_for(&dir),
+                    yew_router::query::Raw(preview_query_string(&path)),
+                );
+            }
+        })
+    };
+    let on_clear_global_search = {
+        let navigator = navigator.clone();
+        let here = drive_path.clone();
+        Callback::from(move |_| {
+            if let Some(navigator) = &navigator {
+                navigator.push(&route_for(&here));
+            }
+        })
     };
 
     let on_reload = {
@@ -940,6 +863,15 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
                 html! { <p class="state-text">{ "此目录已加锁，请在浮层中输入口令。" }</p> }
             } else if state.loading && state.items.is_empty() {
                 html! { <p class="state-text">{ "加载中…" }</p> }
+            } else if let Some(term) = &global_q {
+                html! {
+                    <crate::components::search_results::SearchResults
+                        query={term.clone()}
+                        on_open_folder={on_open_search_folder.clone()}
+                        on_open_file={on_open_search_file.clone()}
+                        on_clear={on_clear_global_search.clone()}
+                    />
+                }
             } else if searching && visible_items.is_empty() {
                 // The directory has entries; the filter does not. Say so,
                 // and offer the way back (clearing) right there. The cap
@@ -1021,7 +953,11 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
     // while loading, `state.items` may still be the previous directory's,
     // and a locked or failed page has no listing to sit under. The file
     // stays in the listing itself; this card is the reading copy.
-    let readme_card = if state.loading || state.failure.is_some() || state.locked_at.is_some() {
+    let readme_card = if state.loading
+        || state.failure.is_some()
+        || state.locked_at.is_some()
+        || global_q.is_some()
+    {
         Html::default()
     } else {
         match readme_entry(&state.items) {
@@ -1068,6 +1004,7 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
             </div>
 
             <div class="toolbar">
+                if global_q.is_none() {
                 <div class="search">
                     <label class="search-label" for="fileSearch">{ "搜索" }</label>
                     <input
@@ -1082,7 +1019,8 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
                         oninput={on_search_input}
                     />
                 </div>
-                if searching {
+                }
+                if searching && global_q.is_none() {
                     <span class="count" role="status">
                         { format!("筛选出 {} 项", visible_items.len()) }
                     </span>
@@ -1159,14 +1097,6 @@ mod tests {
         assert!(readme_entry(&[folder("readme.md")]).is_none());
         assert!(readme_entry(&[file("readme.md.bak"), file("readme.txt")]).is_none());
         assert!(readme_entry(&[]).is_none());
-    }
-
-    #[test]
-    fn search_shortcut_blocked_behind_overlay_or_lock() {
-        assert!(!search_blocked_by_overlay(false, false));
-        assert!(search_blocked_by_overlay(true, false));
-        assert!(search_blocked_by_overlay(false, true));
-        assert!(search_blocked_by_overlay(true, true));
     }
 
     #[test]

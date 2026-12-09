@@ -503,25 +503,6 @@ const PRIVATE_REQUESTS: &[(&str, RequestBuilder)] = &[
             .uri("/api/progress")
             .set_json(json!({"itemId": "v1", "positionMs": 1, "durationMs": 2}))
     }),
-    ("GET /api/favorites", || {
-        web_test::TestRequest::get().uri("/api/favorites")
-    }),
-    ("POST /api/favorites", || {
-        web_test::TestRequest::post()
-            .uri("/api/favorites")
-            .set_json(json!({"itemId": "a", "name": "a", "path": "/a", "kind": "file"}))
-    }),
-    ("DELETE /api/favorites", || {
-        web_test::TestRequest::delete().uri("/api/favorites?itemId=a")
-    }),
-    ("GET /api/recent", || {
-        web_test::TestRequest::get().uri("/api/recent")
-    }),
-    ("POST /api/recent", || {
-        web_test::TestRequest::post()
-            .uri("/api/recent")
-            .set_json(json!({"itemId": "a", "name": "a", "path": "/a", "kind": "file"}))
-    }),
 ];
 
 /// The read endpoints `publicAccess` governs, and a mock setup that makes each one answer 200 rather
@@ -585,8 +566,6 @@ async fn a_public_instance_opens_reads_and_refuses_every_private_endpoint() {
 
     // Nothing a refused write tried may have been stored.
     assert!(f.state.store.scan_prefix("progress:").unwrap().is_empty());
-    assert!(f.state.store.scan_prefix("fav:").unwrap().is_empty());
-    assert!(f.state.store.scan_prefix("recent:").unwrap().is_empty());
     assert_eq!(f.stored_settings().site_title, "我的网盘");
 }
 

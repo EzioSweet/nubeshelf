@@ -42,20 +42,6 @@ pub fn format_size(bytes: Option<u64>) -> String {
     format!("{text} {}", UNITS[unit])
 }
 
-/// Whether a saved row (收藏 / 最近访问) came back with its name and path hidden.
-///
-/// The server blanks both fields when the row's directory carries a `.password` this browser
-/// has not unlocked. An empty name is therefore a fact about the lock, not a missing value.
-pub fn is_hidden_row(name: &str, path: &str) -> bool {
-    name.is_empty() && path.is_empty()
-}
-
-/// What a hidden row says instead of a name.
-pub const HIDDEN_ROW_LABEL: &str = "已加锁目录中的文件";
-
-/// What a hidden row says instead of a path.
-pub const HIDDEN_ROW_HINT: &str = "解锁所在目录后即可看到文件名";
-
 /// The site logo as an image URL, or `None` when the value is not one.
 ///
 /// Two spellings count as an address: an absolute `http(s)` URL, and a root-relative path
@@ -85,7 +71,7 @@ pub fn logo_image(value: &str) -> Option<String> {
 /// The visitor's own zone, minutes east of UTC — the component layer's half
 /// of [`format_date`] / [`format_ago`] (JS `Date.getTimezoneOffset` counts
 /// west, hence the sign). One definition shared by every list surface, so a
-/// whole listing computes it once per render (in `FileList` / the panels)
+/// whole listing computes it once per render (in `FileList`)
 /// and hands the same value to every row instead of rebuilding it per card.
 #[cfg(target_arch = "wasm32")]
 pub fn east_offset_minutes() -> i32 {
@@ -156,31 +142,6 @@ pub fn format_clock(seconds: Option<f64>) -> String {
     }
 }
 
-/// An epoch-milliseconds timestamp as a Chinese relative label.
-///
-/// `now_ms` is a parameter rather than a clock read so the boundaries are testable — and so a
-/// caller that renders a whole list cannot have each row compute a slightly different "now".
-/// Past a week the label falls back to the date at `east_offset_minutes`; a future timestamp
-/// reads as 刚刚 rather than a negative count.
-pub fn format_ago(epoch_ms: i64, now_ms: i64, east_offset_minutes: i32) -> String {
-    let diff_ms = i128::from(now_ms) - i128::from(epoch_ms);
-    let seconds: i128 = if diff_ms <= 0 { 0 } else { diff_ms / 1000 };
-    if seconds < 60 {
-        "刚刚".to_string()
-    } else if seconds < 3600 {
-        format!("{} 分钟前", seconds / 60)
-    } else if seconds < 86_400 {
-        format!("{} 小时前", seconds / 3600)
-    } else if seconds < 604_800 {
-        format!("{} 天前", seconds / 86_400)
-    } else {
-        match OffsetDateTime::from_unix_timestamp_nanos(i128::from(epoch_ms) * 1_000_000) {
-            Ok(instant) => format_in_offset(instant, east_offset_minutes),
-            Err(_) => String::new(),
-        }
-    }
-}
-
 /// The icon per kind. Emoji, because no icon font dependency is added.
 pub fn kind_icon(kind: ItemKind) -> &'static str {
     match kind {
@@ -192,21 +153,6 @@ pub fn kind_icon(kind: ItemKind) -> &'static str {
     }
 }
 
-/// The icon for a kind that may not be one of the five the listing uses.
-///
-/// `Favorite.kind` and `Recent.kind` are free strings on the wire, so a row saved by anything
-/// that is not this frontend can name a kind the drive never produces. An unknown kind gets
-/// the document icon rather than an empty cell.
-pub fn kind_icon_for(kind: &str) -> &'static str {
-    match kind {
-        "folder" => kind_icon(ItemKind::Folder),
-        "image" => kind_icon(ItemKind::Image),
-        "video" => kind_icon(ItemKind::Video),
-        "audio" => kind_icon(ItemKind::Audio),
-        _ => kind_icon(ItemKind::File),
-    }
-}
-
 /// The Chinese name per kind, used as the accessible label behind each icon.
 pub fn kind_label(kind: ItemKind) -> &'static str {
     match kind {
@@ -215,17 +161,6 @@ pub fn kind_label(kind: ItemKind) -> &'static str {
         ItemKind::Video => "视频",
         ItemKind::Audio => "音频",
         ItemKind::File => "文件",
-    }
-}
-
-/// [`kind_label`] for a free-string kind; unknown kinds read as 文件, like [`kind_icon_for`].
-pub fn kind_label_for(kind: &str) -> &'static str {
-    match kind {
-        "folder" => kind_label(ItemKind::Folder),
-        "image" => kind_label(ItemKind::Image),
-        "video" => kind_label(ItemKind::Video),
-        "audio" => kind_label(ItemKind::Audio),
-        _ => kind_label(ItemKind::File),
     }
 }
 
@@ -305,28 +240,6 @@ mod tests {
     }
 
     #[test]
-    fn format_ago_cases() {
-        const NOW: i64 = 1_700_000_000_000;
-        const MIN: i64 = 60_000;
-        const HOUR: i64 = 3_600_000;
-        const DAY: i64 = 86_400_000;
-        assert_eq!(format_ago(NOW, NOW, 0), "刚刚");
-        assert_eq!(format_ago(NOW - 59_000, NOW, 0), "刚刚");
-        assert_eq!(format_ago(NOW - MIN, NOW, 0), "1 分钟前");
-        assert_eq!(format_ago(NOW - 59 * MIN, NOW, 0), "59 分钟前");
-        assert_eq!(format_ago(NOW - HOUR, NOW, 0), "1 小时前");
-        assert_eq!(format_ago(NOW - 23 * HOUR, NOW, 0), "23 小时前");
-        assert_eq!(format_ago(NOW - DAY, NOW, 0), "1 天前");
-        assert_eq!(format_ago(NOW - 6 * DAY, NOW, 0), "6 天前");
-        // Past a week: falls back to the date (2023-11-07 22:13:20Z at offset 0).
-        assert_eq!(format_ago(NOW - 7 * DAY, NOW, 0), "2023-11-07 22:13");
-        // Same instant at UTC+8.
-        assert_eq!(format_ago(NOW - 7 * DAY, NOW, 480), "2023-11-08 06:13");
-        assert_eq!(format_ago(NOW - (2 * HOUR - 1000), NOW, 0), "1 小时前");
-        assert_eq!(format_ago(NOW + 5 * MIN, NOW, 0), "刚刚");
-    }
-
-    #[test]
     fn kind_icon_and_label_cases() {
         let kinds = [
             ItemKind::Folder,
@@ -346,9 +259,6 @@ mod tests {
         }
         assert_eq!(kind_label(ItemKind::Folder), "文件夹");
         assert_eq!(kind_label(ItemKind::Video), "视频");
-        assert_eq!(kind_icon_for("video"), kind_icon(ItemKind::Video));
-        assert_eq!(kind_icon_for("hologram"), kind_icon(ItemKind::File));
-        assert_eq!(kind_icon_for(""), kind_icon(ItemKind::File));
     }
 
     #[test]
@@ -383,15 +293,5 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn east_offset_is_zero_off_wasm() {
         assert_eq!(east_offset_minutes(), 0);
-    }
-
-    #[test]
-    fn hidden_row_cases() {
-        assert!(is_hidden_row("", ""));
-        assert!(!is_hidden_row("a.mp4", "/相册/a.mp4"));
-        assert!(!is_hidden_row("", "/相册/a.mp4"));
-        assert!(!is_hidden_row("a.mp4", ""));
-        assert!(!HIDDEN_ROW_LABEL.is_empty());
-        assert!(HIDDEN_ROW_HINT.contains("解锁"));
     }
 }

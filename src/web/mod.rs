@@ -8,11 +8,10 @@ pub mod stream;
 use actix_web::web::ServiceConfig;
 
 use crate::web::api::{
-    add_favorite, add_recent, admin_enrollment, admin_enrollment_confirm, admin_migrate,
-    admin_otp_start, admin_recover, auth_callback, auth_start, config, get_settings, list,
-    list_favorites, list_recent, login, logout, me, preview_file, put_progress, put_settings,
-    raw_text, remove_favorite, setup, setup_cancel, setup_confirm, setup_qr, stream_file,
-    thumb_url, unlock,
+    admin_enrollment, admin_enrollment_confirm, admin_migrate, admin_otp_start, admin_recover,
+    auth_callback, auth_start, config, get_settings, list, login, logout, me, preview_file,
+    put_progress, put_settings, raw_text, search, search_refresh, setup, setup_cancel,
+    setup_confirm, setup_qr, stream_file, thumb_url, unlock,
 };
 
 pub fn configure_routes(cfg: &mut ServiceConfig) {
@@ -36,15 +35,12 @@ pub fn configure_routes(cfg: &mut ServiceConfig) {
         .service(get_settings)
         .service(put_settings)
         .service(list)
+        .service(search)
+        .service(search_refresh)
         .service(unlock)
         .service(stream_file)
         .service(preview_file)
         .service(raw_text)
         .service(thumb_url)
-        .service(put_progress)
-        .service(list_favorites)
-        .service(add_favorite)
-        .service(remove_favorite)
-        .service(list_recent)
-        .service(add_recent);
+        .service(put_progress);
 }

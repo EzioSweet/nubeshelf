@@ -16,10 +16,8 @@ use one_go_frontend::components::file_list::FileList;
 use one_go_frontend::components::lock_modal::LockModal;
 use one_go_frontend::lib::view_mode::ViewMode;
 use one_go_frontend::route::preview_path_from_query;
-use one_go_frontend::state::favorites::use_favorites_store;
-use one_go_frontend::state::panel::use_panel_store;
 use one_go_frontend::state::site::use_site_store;
-use one_go_frontend::state::{FavoritesStore, PanelStore, SiteStore};
+use one_go_frontend::state::SiteStore;
 use one_go_frontend::types::{Item, ItemKind};
 use one_go_frontend::views::browser_view::{BrowserView, ViewModeToggle, ViewModeToggleProps};
 
@@ -504,18 +502,12 @@ async fn location_query_with_leading_question_mark_yields_preview() {
 #[function_component(BrowserViewHarness)]
 fn browser_view_harness() -> Html {
     let site: SiteStore = use_site_store();
-    let favorites: FavoritesStore = use_favorites_store();
-    let panels: PanelStore = use_panel_store();
     html! {
-        <ContextProvider<PanelStore> context={panels}>
-            <ContextProvider<FavoritesStore> context={favorites}>
-                <ContextProvider<SiteStore> context={site}>
-                    <BrowserRouter>
-                        <BrowserView path={String::new()} />
-                    </BrowserRouter>
-                </ContextProvider<SiteStore>>
-            </ContextProvider<FavoritesStore>>
-        </ContextProvider<PanelStore>>
+        <ContextProvider<SiteStore> context={site}>
+            <BrowserRouter>
+                <BrowserView path={String::new()} />
+            </BrowserRouter>
+        </ContextProvider<SiteStore>>
     }
 }
 
@@ -785,4 +777,88 @@ async fn readme_case_insensitive_renders_below_listing() {
         text.contains("目录说明"),
         "README card chrome (tag) missing: {text}"
     );
+}
+
+/// Fetch stub for whole-drive search: `/api/list` succeeds normally, the
+/// first `/api/search` answers "building", later polls answer ready with
+/// one file under /Photos and the folder itself.
+const SEARCH_STUB_BODY: &str = r#"
+const url = String(typeof input === 'string' ? input : input.url);
+if (url.indexOf('/api/search') !== -1) {
+  window.__searchCalls = (window.__searchCalls || 0) + 1;
+  if (window.__searchCalls === 1) {
+    return Promise.resolve(new Response(JSON.stringify({ ready: false, building: true, error: null, items: [], truncated: false, indexComplete: true }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+  }
+  return Promise.resolve(new Response(JSON.stringify({ ready: true, building: false, error: null, truncated: false, indexComplete: true, items: [
+    { id: 'f1', name: 'cat.jpg', kind: 'image', size: 10, modified: '2026-01-01T00:00:00Z', path: '/Photos/cat.jpg', progress: null },
+    { id: 'f2', name: 'Photos', kind: 'folder', size: null, modified: null, path: '/Photos', progress: null }
+  ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+}
+if (url.indexOf('/api/list') !== -1) {
+  return Promise.resolve(new Response(JSON.stringify({ path: '/', locked: false, lockedAt: null, truncated: false, items: [{ id: '1', name: 'alpha.txt', kind: 'file', size: 1, modified: null, progress: null }] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+}
+return Promise.resolve(new Response(JSON.stringify({ error: { code: 'not_found', message: 'nope' } }), { status: 404, headers: { 'Content-Type': 'application/json' } }));
+"#;
+
+fn install_search_stub() {
+    let window = web_sys::window().unwrap();
+    let global = js_sys::global();
+    let ctor: js_sys::Function = js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from("Function"))
+        .unwrap()
+        .dyn_into()
+        .unwrap();
+    let args = js_sys::Array::new();
+    args.push(&wasm_bindgen::JsValue::from("input"));
+    args.push(&wasm_bindgen::JsValue::from("init"));
+    args.push(&wasm_bindgen::JsValue::from(SEARCH_STUB_BODY));
+    let fetch_fn = js_sys::Reflect::construct(&ctor, &args).unwrap();
+    let original = js_sys::Reflect::get(window.unchecked_ref(), &wasm_bindgen::JsValue::from("fetch")).unwrap();
+    js_sys::Reflect::set(
+        window.unchecked_ref(),
+        &wasm_bindgen::JsValue::from("__origFetch"),
+        &original,
+    )
+    .unwrap();
+    js_sys::Reflect::set(window.unchecked_ref(), &wasm_bindgen::JsValue::from("fetch"), &fetch_fn).unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn global_search_building_then_ready_shows_paths() {
+    let window = web_sys::window().unwrap();
+    let history = window.history().unwrap();
+    history
+        .push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some("/?q=cat"))
+        .unwrap();
+    install_search_stub();
+
+    let root = root_with_id("browser-global-search-root");
+    let _handle = yew::Renderer::<BrowserViewHarness>::with_root(root.clone().into()).render();
+
+    // Poll past the building answer (the component re-checks on a timer)
+    // until the ready result rows land.
+    for _ in 0..600 {
+        if root
+            .text_content()
+            .unwrap_or_default()
+            .contains("/Photos/cat.jpg")
+        {
+            break;
+        }
+        sleep_ms(10).await;
+    }
+    let text = root.text_content().unwrap_or_default();
+    restore_fetch();
+    history
+        .push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some("/"))
+        .unwrap();
+
+    assert!(
+        text.contains("全盘搜索"),
+        "global search heading missing: {text}"
+    );
+    assert!(
+        text.contains("/Photos/cat.jpg"),
+        "result rows must show the virtual path: {text}"
+    );
+    assert!(text.contains("cat.jpg"), "result name missing: {text}");
 }

@@ -75,84 +75,55 @@ async fn sleep_ms(ms: i32) {
     .await;
 }
 
-/// The topbar nav hooks as plain elements under the real global stylesheet:
-/// the open panel's entry (`navActive` class / `aria-expanded="true"`) must
-/// sit pressed-in (inset shadow on the shared base colour), and the group
-/// must centre its entries.
-#[function_component(NavActiveHarness)]
-fn nav_active_harness() -> Html {
+/// The topbar's whole-drive search box as a plain element under the real
+/// global stylesheet: the pill must sit recessed (inset shadow) so the
+/// input reads as pressed into the bar, Stitch-style.
+#[function_component(TopSearchHarness)]
+fn top_search_harness() -> Html {
     html! {
         <>
             <GlobalTheme />
-            <nav class="navGroup">
-                <button class="navActive" type="button" aria-expanded="true">{ "收藏" }</button>
-                <button class="nav" type="button" aria-expanded="false">{ "最近访问" }</button>
-            </nav>
+            <form class="topSearch" role="search">
+                <span class="topSearchIcon" aria-hidden="true">{ "🔍" }</span>
+                <input
+                    id="globalSearch"
+                    class="topSearchInput"
+                    type="search"
+                    aria-label="全盘搜索"
+                />
+            </form>
         </>
     }
 }
 
 #[wasm_bindgen_test]
-async fn active_nav_entry_paints_recessed_and_group_centres() {
+async fn top_search_pill_sits_recessed() {
     let document = web_sys::window().unwrap().document().unwrap();
     let root = document.create_element("div").unwrap();
-    root.set_id("shell-nav-active-root");
+    root.set_id("shell-top-search-root");
     document.body().unwrap().append_child(&root).unwrap();
-    let _handle = yew::Renderer::<NavActiveHarness>::with_root(root.clone().into()).render();
+    let _handle = yew::Renderer::<TopSearchHarness>::with_root(root.clone().into()).render();
     for _ in 0..50 {
         tick().await;
-        if root.query_selector(".navActive").unwrap().is_some() {
+        if root.query_selector(".topSearch").unwrap().is_some() {
             break;
         }
     }
 
     let window = web_sys::window().unwrap();
-    let computed = |el: &web_sys::Element, prop: &str| -> String {
-        window
-            .get_computed_style(el)
-            .unwrap()
-            .unwrap()
-            .get_property_value(prop)
-            .unwrap_or_default()
-    };
-    let active = root
-        .query_selector(".navActive")
+    let form = root
+        .query_selector(".topSearch")
         .unwrap()
-        .expect("active entry");
-    let bg = computed(&active, "background-color");
-    assert!(
-        bg.contains("43, 46, 53"),
-        "active entry must paint the shared dark base (rgb 43,46,53), got {bg:?}"
-    );
-    let shadow = computed(&active, "box-shadow");
+        .expect("top search pill missing");
+    let shadow = window
+        .get_computed_style(&form)
+        .unwrap()
+        .unwrap()
+        .get_property_value("box-shadow")
+        .unwrap_or_default();
     assert!(
         shadow.contains("inset"),
-        "active entry must sit pressed-in (inset shadow), got {shadow:?}"
-    );
-    assert_eq!(
-        computed(&active, "font-weight"),
-        "500",
-        "active entry weight"
-    );
-
-    let group = root
-        .query_selector(".navGroup")
-        .unwrap()
-        .expect("nav group");
-    assert_eq!(
-        computed(&group, "display"),
-        "inline-flex",
-        "nav group display"
-    );
-    assert_eq!(
-        computed(&group, "justify-content"),
-        "center",
-        "nav group must centre its entries"
-    );
-    assert_eq!(
-        computed(&group, "flex-grow"),
-        "1",
-        "nav group must take the middle space"
+        "top search must sit recessed (inset shadow), got {shadow:?}"
     );
 }
 

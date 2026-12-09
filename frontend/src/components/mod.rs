@@ -1,12 +1,9 @@
 pub mod breadcrumb;
 pub mod copy_link_button;
 pub mod enrollment_form;
-pub mod favorite_button;
-pub mod favorites_panel;
 pub mod file_card;
 pub mod file_list;
 pub mod lock_modal;
-pub mod recent_panel;
-pub mod state_panel;
+pub mod search_results;
 pub mod theme_toggle;
 pub mod viewer;

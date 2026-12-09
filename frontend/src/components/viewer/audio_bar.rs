@@ -33,9 +33,8 @@ use wasm_bindgen::JsCast;
 use yew::prelude::*;
 
 use crate::api::{download_url, stream_url};
-use crate::components::favorite_button::FavoriteButton;
 use crate::lib::format::format_clock;
-use crate::types::{ItemSnapshot, Progress};
+use crate::types::Progress;
 
 use super::media::{
     flush_finished, flush_position, handle_seeked, handle_seeking, issue_resume_seek,
@@ -59,11 +58,6 @@ pub struct AudioBarProps {
     /// Whether this browser holds an admin session. The progress write is
     /// admin-only, so a public visitor's reports are skipped entirely.
     pub admin_authenticated: bool,
-    /// The snapshot the heart writes, so the bar can offer 收藏 like every
-    /// other preview. `None` (a public visitor, or no snapshot to offer)
-    /// renders no heart.
-    #[prop_or_default]
-    pub snapshot: Option<ItemSnapshot>,
     /// Closes the preview — the view removes the query parameter, which
     /// unmounts this bar and runs its report-then-pause teardown.
     pub on_close: Callback<()>,
@@ -482,11 +476,6 @@ pub fn audio_bar(props: &AudioBarProps) -> Html {
         "background: linear-gradient(to right, var(--accent) {percent}%, var(--track) {percent}%)"
     );
 
-    let favorite = match &props.snapshot {
-        Some(snapshot) => html! { <FavoriteButton snapshot={snapshot.clone()} /> },
-        None => Html::default(),
-    };
-
     html! {
         <div class={style.get_class_name().to_string()}>
             <div class="bar">
@@ -530,7 +519,6 @@ pub fn audio_bar(props: &AudioBarProps) -> Html {
                 if *failed {
                     <span class="error" role="status">{ "无法播放" }</span>
                 }
-                { favorite }
                 <a
                     class="download"
                     href={download_url(&props.path)}

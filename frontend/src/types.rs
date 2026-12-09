@@ -129,40 +129,34 @@ pub struct ListResponse {
     pub items: Vec<Item>,
 }
 
-/// The body both `POST /api/favorites` and `POST /api/recent` accept.
-///
-/// The backend decodes one `ItemBody` for the two endpoints and stores the four fields
-/// verbatim, which is why `kind` is a free string here while `Item.kind` is the closed
-/// five-way union: the server never validates it.
+/// One whole-drive search hit (`GET /api/search`): the listing fields
+/// plus the full virtual path the hit was found at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ItemSnapshot {
-    pub item_id: String,
+pub struct SearchItem {
+    pub id: String,
     pub name: String,
+    pub kind: ItemKind,
+    /// `None` for a folder.
+    pub size: Option<u64>,
+    pub modified: Option<String>,
     pub path: String,
-    pub kind: String,
+    pub progress: Option<Progress>,
 }
 
-/// A favourited item; the panel shows this snapshot rather than re-resolving the item.
+/// `GET /api/search`'s answer. While the background index builds (or
+/// rebuilds after a root change), `ready` is false and `items` empty —
+/// the caller polls. `error` carries the last build failure's sentence
+/// when nothing is in flight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Favorite {
-    pub item_id: String,
-    pub name: String,
-    pub path: String,
-    pub kind: String,
-    pub added_at: i64,
-}
-
-/// A recently opened item, deduplicated per file over a short window.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Recent {
-    pub item_id: String,
-    pub name: String,
-    pub path: String,
-    pub kind: String,
-    pub opened_at: i64,
+pub struct SearchResponse {
+    pub ready: bool,
+    pub building: bool,
+    pub error: Option<String>,
+    pub items: Vec<SearchItem>,
+    pub truncated: bool,
+    pub index_complete: bool,
 }
 
 #[cfg(test)]
@@ -311,45 +305,5 @@ mod tests {
         assert!(list.locked);
         assert_eq!(list.locked_at.as_deref(), Some("/a"));
         assert!(list.items.is_empty());
-    }
-
-    #[test]
-    fn snapshot_favorite_recent_keep_kind_as_free_string() {
-        let snapshot: ItemSnapshot = serde_json::from_str(
-            r#"{"itemId":"i1","name":"a.mp4","path":"/相册/a.mp4","kind":"video"}"#,
-        )
-        .unwrap();
-        assert_eq!(snapshot.item_id, "i1");
-        assert_eq!(snapshot.kind, "video");
-        // A kind the listing never produces must round-trip verbatim (backend stores it unvalidated).
-        let weird = ItemSnapshot {
-            item_id: "i2".to_string(),
-            name: "x".to_string(),
-            path: "/x".to_string(),
-            kind: "hologram".to_string(),
-        };
-        let wire = serde_json::to_string(&weird).unwrap();
-        assert!(wire.contains("\"itemId\":\"i2\""), "{wire}");
-        assert!(wire.contains("\"kind\":\"hologram\""), "{wire}");
-        assert_eq!(serde_json::from_str::<ItemSnapshot>(&wire).unwrap(), weird);
-
-        let favorite: Favorite = serde_json::from_str(
-            r#"{"itemId":"i1","name":"a.mp4","path":"/a.mp4","kind":"video","addedAt":1700000000000}"#,
-        )
-        .unwrap();
-        assert_eq!(favorite.added_at, 1_700_000_000_000);
-        assert_eq!(favorite.kind, "video");
-
-        let recent: Recent = serde_json::from_str(
-            r#"{"itemId":"i1","name":"a.mp4","path":"/a.mp4","kind":"video","openedAt":1700000001000}"#,
-        )
-        .unwrap();
-        assert_eq!(recent.opened_at, 1_700_000_001_000);
-        assert!(serde_json::to_string(&recent)
-            .unwrap()
-            .contains("\"openedAt\":1700000001000"));
-        assert!(serde_json::to_string(&favorite)
-            .unwrap()
-            .contains("\"addedAt\":1700000000000"));
     }
 }

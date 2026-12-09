@@ -16,6 +16,7 @@
 
 use yew_router::Routable;
 
+use crate::lib::path::normalize_drive_path;
 use crate::types::Config;
 
 /// Which screen the root route shows.
@@ -185,6 +186,46 @@ pub fn preview_query_string(preview: &str) -> String {
     serializer.finish()
 }
 
+/// The query key the whole-drive search lives under (`?q=<term>`). It
+/// shares the query string with `preview` without either reader seeing
+/// the other's key: opening a result writes `preview` (dropping `q`),
+/// and the back button brings the search entry back whole.
+pub const SEARCH_PARAM: &str = "q";
+
+/// The search term a raw query string names, or `None` when no search is
+/// running. First value wins, `?` prefix accepted — the same wire rules
+/// as [`preview_path_from_query`]. An empty value is `Some("")`: the
+/// caller decides blank means no search.
+pub fn search_query_from_query(query: &str) -> Option<String> {
+    let query = query.strip_prefix('?').unwrap_or(query);
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if key == SEARCH_PARAM {
+            return Some(value.into_owned());
+        }
+    }
+    None
+}
+
+/// The `q=…` query string for `term`, form-urlencoded like the preview's.
+pub fn search_query_string(term: &str) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair(SEARCH_PARAM, term);
+    serializer.finish()
+}
+
+/// The route a decoded drive path names: `/` is the root, anything else
+/// the catch-all without its leading slash.
+pub fn route_for_drive_path(drive_path: &str) -> Route {
+    let normalized = normalize_drive_path(drive_path);
+    if normalized == "/" {
+        Route::Root
+    } else {
+        Route::Browser {
+            path: normalized.trim_start_matches('/').to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,13 +277,26 @@ mod tests {
             Landing::Authorize,
             Landing::Browser,
         ] {
-            for path in ["/admin", "/admin/", "/admin/recover", "/admin/recover/", "/admin?x=1"] {
-                assert_eq!(landing_redirect(landing, path), None, "{landing:?} from {path}");
+            for path in [
+                "/admin",
+                "/admin/",
+                "/admin/recover",
+                "/admin/recover/",
+                "/admin?x=1",
+            ] {
+                assert_eq!(
+                    landing_redirect(landing, path),
+                    None,
+                    "{landing:?} from {path}"
+                );
             }
         }
         assert_eq!(landing_redirect(Landing::Setup, "/admin/recover"), None);
         // A gate route the browser landing owns no route for moves forward to `/`.
-        assert_eq!(landing_redirect(Landing::Browser, "/setup"), Some("/".into()));
+        assert_eq!(
+            landing_redirect(Landing::Browser, "/setup"),
+            Some("/".into())
+        );
         assert_eq!(landing_redirect(Landing::Browser, "/"), None);
     }
 
@@ -317,7 +371,15 @@ mod tests {
             Landing::Authorize,
             Landing::Browser,
         ] {
-            for path in ["/", "/setup", "/login", "/admin", "/admin/recover", "/authorize", "/相册/2024"] {
+            for path in [
+                "/",
+                "/setup",
+                "/login",
+                "/admin",
+                "/admin/recover",
+                "/authorize",
+                "/相册/2024",
+            ] {
                 if let Some(target) = landing_redirect(landing, path) {
                     assert_ne!(target, normalize_pathname(path), "{landing:?} from {path}");
                     assert_eq!(
@@ -336,7 +398,10 @@ mod tests {
         assert_eq!(Route::recognize("/"), Some(Route::Root));
         assert_eq!(Route::recognize("/setup"), Some(Route::Setup));
         assert_eq!(Route::recognize("/admin"), Some(Route::Admin));
-        assert_eq!(Route::recognize("/admin/recover"), Some(Route::AdminRecover));
+        assert_eq!(
+            Route::recognize("/admin/recover"),
+            Some(Route::AdminRecover)
+        );
         assert_eq!(Route::recognize("/login"), Some(Route::Login));
         assert_eq!(Route::recognize("/authorize"), Some(Route::Authorize));
         // A directory called "admin" below the admin page is a browser path.
@@ -398,6 +463,42 @@ mod tests {
         assert_eq!(preview_path_from_query("preview="), None);
         assert_eq!(preview_path_from_query(""), None);
         assert_eq!(preview_path_from_query("other=1"), None);
+    }
+
+    #[test]
+    fn search_query_round_trip_and_coexists_with_preview() {
+        let nasty = "cat & dog 相册";
+        let query = search_query_string(nasty);
+        assert_eq!(search_query_from_query(&query), Some(nasty.to_string()));
+        // Both keys in one string: each reader takes its own first value.
+        let both = format!("{}&{}", preview_query_string("/a.jpg"), query);
+        assert_eq!(preview_path_from_query(&both), Some("/a.jpg".to_string()));
+        assert_eq!(search_query_from_query(&both), Some(nasty.to_string()));
+        let both_reversed = format!("{}&{}", query, preview_query_string("/a.jpg"));
+        assert_eq!(
+            search_query_from_query(&both_reversed),
+            Some(nasty.to_string())
+        );
+        // Leading `?` (gloo wire format) is accepted; empty stays Some("").
+        assert_eq!(
+            search_query_from_query(&format!("?{query}")),
+            Some(nasty.to_string())
+        );
+        assert_eq!(search_query_from_query("?q="), Some(String::new()));
+        assert_eq!(search_query_from_query(""), None);
+        assert_eq!(search_query_from_query("preview=/a.jpg"), None);
+    }
+
+    #[test]
+    fn route_for_drive_path_names_root_and_children() {
+        assert_eq!(route_for_drive_path("/"), Route::Root);
+        assert_eq!(route_for_drive_path(""), Route::Root);
+        assert_eq!(
+            route_for_drive_path("/相册/2024/"),
+            Route::Browser {
+                path: "相册/2024".to_string()
+            }
+        );
     }
 
     #[test]

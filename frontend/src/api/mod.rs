@@ -9,6 +9,7 @@ pub mod admin;
 pub mod browser;
 pub mod client;
 pub mod preview;
+pub mod search;
 pub mod settings;
 pub mod setup;
 pub mod state;
@@ -25,6 +26,7 @@ pub use client::{
 pub use preview::{
     absolute_download_url, download_url, preview_url, raw_text, stream_url, thumb_url,
 };
+pub use search::{refresh_search, search_path};
 pub use settings::{
     build_settings_payload, credential_changes, get_settings, is_blank, is_known_mode,
     put_settings, settings_form_from_view, CredentialField, SettingsForm, SettingsPayload,
@@ -35,6 +37,4 @@ pub use setup::{
     join_tenant, post_logout, post_setup, setup_payload_from_form, split_tenant, SetupForm,
     SetupPayload, TenantChoice, TenantField, AUTH_START_PATH,
 };
-pub use state::{
-    add_favorite, add_recent, list_favorites, list_recent, put_progress, remove_favorite,
-};
+pub use state::put_progress;

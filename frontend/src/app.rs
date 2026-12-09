@@ -9,9 +9,9 @@
 //! once — in particular the browser placeholder is not mounted before the
 //! decision, so no listing call can fire for a path the instance cannot serve.
 //!
-//! `BrowserView` is the real drive browser; `AdminView`, `SetupView` and
-//! `AuthorizeView` are still one-line placeholders in `switch_route` until
-//! their own tasks land.
+//! `BrowserView` is the real drive browser, and `SetupView` /
+//! `AuthorizeView` are real since the setup task; `AdminView` is still a
+//! one-line placeholder in `switch_route` until its own task lands.
 
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -27,7 +27,10 @@ use crate::state::panel::{
 };
 use crate::state::{use_site_store, SiteStore};
 use crate::styles::GlobalTheme;
+use crate::types::Config;
+use crate::views::authorize_view::AuthorizeView;
 use crate::views::browser_view::BrowserView;
+use crate::views::setup_view::SetupView;
 
 /// The route a guard target string names. `landing_redirect` only ever
 /// answers with a gate route or `/`, so anything else is the root.
@@ -55,17 +58,25 @@ fn login_redirect() -> Html {
     Html::default()
 }
 
-/// One placeholder per route, replaced by the real views in later tasks.
-/// The browser is real since the drive-browser task: `Root` and the
-/// catch-all both mount it (with an empty splat at the root).
-fn switch_route(route: Route) -> Html {
+/// One arm per route. The browser is real since the drive-browser task:
+/// `Root` and the catch-all both mount it (with an empty splat at the
+/// root). `SetupView` and `AuthorizeView` are real since the setup task and
+/// read the loaded config plus the site store the shell captured when it
+/// built this render callback; `AdminView` is still a placeholder until
+/// its own task lands.
+fn switch_route(route: Route, config: Config, site: SiteStore, admin_authenticated: bool) -> Html {
     match route {
         Route::Root => html! { <BrowserView path={String::new()} /> },
-        Route::Setup => html! { <main>{"SetupView（迁移中）"}</main> },
+        Route::Setup => html! { <SetupView {config} {site} /> },
         Route::Admin => html! { <main>{"AdminView（迁移中）"}</main> },
         Route::AdminRecover => html! { <main>{"AdminView recover（迁移中）"}</main> },
         Route::Login => html! { <LoginRedirect /> },
-        Route::Authorize => html! { <main>{"AuthorizeView（迁移中）"}</main> },
+        Route::Authorize => html! {
+            <AuthorizeView
+                site_title={config.site_title.clone()}
+                {admin_authenticated}
+            />
+        },
         Route::Browser { path } => html! { <BrowserView path={path} /> },
     }
 }
@@ -167,7 +178,21 @@ fn shell() -> Html {
         // a route the guard rejects is never painted (or fetched) for a frame.
         Html::default()
     } else {
-        html! { <Switch<Route> render={Callback::from(switch_route)} /> }
+        // The else arm is only reached with a loaded config; capture it (and
+        // the store + session fact) for the route switch, whose Setup and
+        // Authorize arms are the two views that read them.
+        match state.config.clone() {
+            Some(config) => {
+                let site = store.clone();
+                let admin_authenticated = state.admin_authenticated;
+                html! {
+                    <Switch<Route> render={Callback::from(move |route| {
+                        switch_route(route, config.clone(), site.clone(), admin_authenticated)
+                    })} />
+                }
+            }
+            None => Html::default(),
+        }
     };
 
     html! {

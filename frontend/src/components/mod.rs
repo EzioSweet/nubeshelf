@@ -1,4 +1,5 @@
 pub mod breadcrumb;
+pub mod enrollment_form;
 pub mod favorite_button;
 pub mod favorites_panel;
 pub mod file_card;

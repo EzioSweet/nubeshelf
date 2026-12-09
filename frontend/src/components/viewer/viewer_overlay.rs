@@ -50,11 +50,13 @@
 //! 最近访问 once per path (the store's five-minute dedup absorbs arrow
 //! steps). The heart renders only for the admin — its list fetch is
 //! admin-only, and a public heart could only ever say 收藏状态读取中.
-//! Progress reporting belongs to the media task (Task 8); the id it will
-//! report against comes from [`player_item_id`].
-//!
-//! Video and audio render clear placeholders here; Task 8 replaces them
-//! with native media. No dynamic chunk, no player library.
+//! Progress reporting belongs to the media players (`video_player` /
+//! `audio_bar`, over the shared `state::progress` controller); the id they
+//! report against comes from [`player_item_id`] here, and the saved row
+//! from the same listing entry. Video and audio are native elements — no
+//! dynamic chunk, no player library. Both are keyed by path, so switching
+//! files unmounts the old player (report → pause) before the new one
+//! mounts, exactly like the old keyed `Show`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -73,14 +75,18 @@ use crate::state::panel::PanelStore;
 use crate::state::recent::touch_recent;
 use crate::types::Item;
 
+use crate::state::progress::watched_label;
+
+use super::audio_bar::AudioBar;
 use super::image_lightbox::ImageLightbox;
 use super::image_nav::{image_sequence, next_image};
 use super::pdf_preview::PdfPreview;
 use super::preview::{
-    favorite_target, find_item, may_write_preview_state, recent_target, viewer_for,
-    viewer_for_path, viewer_label, watched_label, ViewerKind,
+    favorite_target, find_item, may_write_preview_state, player_item_id, recent_target, viewer_for,
+    viewer_for_path, viewer_label, ViewerKind,
 };
 use super::text_preview::TextPreview;
+use super::video_player::VideoPlayer;
 
 #[derive(Properties, PartialEq)]
 pub struct ViewerOverlayProps {
@@ -252,13 +258,6 @@ fn viewer_overlay_style() -> Style {
             font-size: 0.8rem;
         }
 
-        & .note {
-            margin: 0;
-            padding: var(--space-4);
-            color: var(--muted);
-            font-size: 0.9rem;
-        }
-
         & .actions {
             display: inline-flex;
             flex: none;
@@ -301,22 +300,6 @@ fn viewer_overlay_style() -> Style {
             background: var(--bg);
         }
 
-        /* --- audio placeholder bar (Task 8 replaces it with the real bar;
-               pinned to the bottom, page stays usable, no scroll lock) --- */
-        & .audiobar {
-            position: fixed;
-            right: 0;
-            bottom: 0;
-            left: 0;
-            z-index: 20;
-            display: flex;
-            align-items: center;
-            gap: var(--space-3);
-            padding: var(--space-2) var(--space-4);
-            border-top: 1px solid var(--border);
-            background: var(--surface);
-            box-shadow: var(--shadow);
-        }
         "##
     ))
     .expect("built-in component stylesheet must parse")
@@ -467,7 +450,12 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
         }
     };
     let has_neighbours = image_sequence(&props.items).len() > 1;
-    let watched = watched_label(entry.as_ref().and_then(|entry| entry.progress.as_ref()));
+    // The saved position and the id the players resume/report against,
+    // both straight off the listing entry (`""`/None for a deep link —
+    // the flag the players read to skip reporting entirely).
+    let saved_progress = entry.as_ref().and_then(|entry| entry.progress);
+    let player_id = player_item_id(entry.as_ref());
+    let watched = watched_label(saved_progress);
     let favorite = favorite_target(entry.as_ref(), &props.dir, &props.path);
     let download_href = if props.path.is_empty() {
         String::new()
@@ -489,6 +477,11 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
     let on_close_click = {
         let on_close = props.on_close.clone();
         Callback::from(move |_| on_close.emit(()))
+    };
+    // The audio bar's `on_close` is a unit callback, not a click handler.
+    let on_close_unit = {
+        let on_close = props.on_close.clone();
+        Callback::from(move |_: ()| on_close.emit(()))
     };
     let on_scrim = {
         let on_close = props.on_close.clone();
@@ -525,16 +518,29 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
     };
 
     if is_bar {
-        // 音频播放条的位置（Task 8 填真播放条）: a bottom strip, not a
-        // centred panel — the listing behind stays usable, which is the
-        // point of a bar rather than a modal.
+        // 音频播放条: a bottom strip, not a centred panel — the listing
+        // behind stays usable, which is the point of a bar rather than a
+        // modal. The bar carries its own heart/download/close, so the
+        // framed header's actions are not drawn here. Keyed by path (the
+        // old keyed `Show`): switching tracks unmounts the old bar —
+        // report, then pause — before the new one mounts.
+        let snapshot = if props.admin_authenticated {
+            Some(favorite.clone())
+        } else {
+            None
+        };
         return html! {
             <div class={style.get_class_name().to_string()}>
-                <div class="audiobar">
-                    <span class="name" title={props.path.clone()}>{ name.clone() }</span>
-                    <span class="note">{ "音频预览（迁移中）" }</span>
-                    { actions }
-                </div>
+                <AudioBar
+                    key={props.path.clone()}
+                    path={props.path.clone()}
+                    name={name.clone()}
+                    item_id={player_id.clone()}
+                    progress={saved_progress}
+                    admin_authenticated={props.admin_authenticated}
+                    {snapshot}
+                    on_close={on_close_unit.clone()}
+                />
             </div>
         };
     }
@@ -559,10 +565,19 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
                 />
             }
         }
-        // Task 8 replaces this placeholder with the native player; no
-        // dynamic chunk is loaded here.
+        // The native player, keyed by path so a switch unmounts the old
+        // one (report → pause) before the new one mounts. No dynamic
+        // chunk is loaded here.
         ViewerKind::Video => {
-            html! { <p class="note" role="status">{ "视频预览（迁移中）" }</p> }
+            html! {
+                <VideoPlayer
+                    key={props.path.clone()}
+                    path={props.path.clone()}
+                    item_id={player_id.clone()}
+                    progress={saved_progress}
+                    admin_authenticated={props.admin_authenticated}
+                />
+            }
         }
         ViewerKind::Pdf => {
             html! { <PdfPreview path={props.path.clone()} /> }

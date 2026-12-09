@@ -157,26 +157,20 @@ pub fn describe_preview_failure(error: &ApiError) -> String {
 }
 
 /// The share of the file watched, 0–100, clamped. An unknown duration (0)
-/// is 0: the only number a bar can draw without lying. (The card's `已看`
-/// line and the overlay's `已观看` caption share this one arithmetic; the
-/// full progress-reporting rules are the media task's.)
+/// is 0: the only number a bar can draw without lying.
+///
+/// This and [`watched_label`] are thin adapters over the canonical
+/// implementations in `state::progress` (which take the row by value, the
+/// shape `MediaProgress` wants); this module keeps the reference-taking
+/// spellings its existing callers and tests were written against.
 pub fn progress_percent(progress: &Progress) -> u32 {
-    if progress.duration_ms == 0 {
-        return 0;
-    }
-    let percent = (progress.position_ms as f64 / progress.duration_ms as f64 * 100.0).round();
-    percent.clamp(0.0, 100.0) as u32
+    crate::state::progress::progress_percent(Some(*progress)) as u32
 }
 
 /// `已观看 42%` for the overlay caption, or `""` when nothing is saved or
 /// the length is unknown (a duration of 0 is the live-stream case).
 pub fn watched_label(progress: Option<&Progress>) -> String {
-    match progress {
-        Some(progress) if progress.duration_ms > 0 => {
-            format!("已观看 {}%", progress_percent(progress))
-        }
-        _ => String::new(),
-    }
+    crate::state::progress::watched_label(progress.copied())
 }
 
 /// The snapshot 最近访问 records for this preview, or `None` while the

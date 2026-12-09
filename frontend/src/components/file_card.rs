@@ -21,8 +21,8 @@
 //! percentage (no saved row, or a duration of zero — a live stream), and both
 //! layouts skip the line on the same condition: a card either has a real bar
 //! or has no bar at all, never a 0% one claiming someone started something
-//! they did not. (The full progress-reporting rules live with the media task;
-//! the two pure helpers here are the display half of `stores/progress.ts`.)
+//! they did not. (The full progress-reporting rules live in `state::progress`;
+//! [`progress_label`] here is its display half.)
 //!
 //! In the row layout the bar sits inside the name column rather than as a
 //! sixth grid cell: the header in `FileList` labels exactly five columns,
@@ -38,10 +38,11 @@ use stylist::Style;
 use yew::prelude::*;
 
 use crate::api::thumb_url;
-use crate::components::viewer::preview::{progress_percent, wants_thumbnail};
+use crate::components::viewer::preview::wants_thumbnail;
 use crate::lib::format::{format_date, format_size, kind_icon, kind_label};
 use crate::lib::view_mode::ViewMode;
-use crate::types::{Item, Progress};
+use crate::state::progress::{progress_label, progress_percent};
+use crate::types::Item;
 
 #[derive(Properties, PartialEq)]
 pub struct FileCardProps {
@@ -57,21 +58,10 @@ pub struct FileCardProps {
     pub on_open: Callback<Item>,
 }
 
-// `wants_thumbnail` and `progress_percent` live in
-// `components::viewer::preview` — the one home the old `preview.ts` /
-// `progress.ts` arithmetic had — imported above rather than duplicated
-// here (Task 7 consolidation; the full progress rules are Task 8's).
-
-/// `已看 42%`, or `""` when there is nothing honest to say: no saved row, or
-/// a zero duration (a live stream the drive stores rather than deletes).
-fn progress_label(progress: Option<&Progress>) -> String {
-    match progress {
-        Some(progress) if progress.duration_ms > 0 => {
-            format!("已看 {}%", progress_percent(progress))
-        }
-        _ => String::new(),
-    }
-}
+// `wants_thumbnail` lives in `components::viewer::preview`;
+// `progress_label`/`progress_percent` are the canonical helpers in
+// `state::progress` (Task 8 consolidation — one home for the arithmetic,
+// so the card, the overlay caption and the players cannot drift).
 
 /// The visitor's own zone, minutes east of UTC — the component layer's half
 /// of `format_date` (JS `Date.getTimezoneOffset` counts west, hence the sign).
@@ -262,7 +252,7 @@ pub fn file_card(props: &FileCardProps) -> Html {
 
     let size = format_size(props.item.size);
     let modified = format_date(props.item.modified.as_deref(), offset);
-    let watched = progress_label(props.item.progress.as_ref());
+    let watched = progress_label(props.item.progress);
 
     let icon = if wants_thumbnail(props.item.kind) && !*thumb_failed {
         let on_error = {
@@ -282,12 +272,7 @@ pub fn file_card(props: &FileCardProps) -> Html {
     let progress_line = if watched.is_empty() {
         Html::default()
     } else {
-        let percent = props
-            .item
-            .progress
-            .as_ref()
-            .map(progress_percent)
-            .unwrap_or(0);
+        let percent = progress_percent(props.item.progress);
         html! {
             <span class="progress">
                 <span class="track" aria-hidden="true">
@@ -361,30 +346,30 @@ pub fn file_card(props: &FileCardProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ItemKind;
+    use crate::types::{ItemKind, Progress};
 
     #[test]
     fn progress_label_honest_cases() {
         assert_eq!(progress_label(None), "");
         assert_eq!(
-            progress_label(Some(&Progress {
+            progress_label(Some(Progress {
                 position_ms: 0,
                 duration_ms: 0
             })),
             ""
         );
         assert_eq!(
-            progress_label(Some(&Progress {
+            progress_label(Some(Progress {
                 position_ms: 42,
                 duration_ms: 100
             })),
             "已看 42%"
         );
         assert_eq!(
-            progress_percent(&Progress {
+            progress_percent(Some(Progress {
                 position_ms: 150,
                 duration_ms: 100
-            }),
+            })),
             100
         );
     }

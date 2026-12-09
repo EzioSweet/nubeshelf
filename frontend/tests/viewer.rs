@@ -365,17 +365,21 @@ async fn scrim_closes_and_restores_scroll() {
 }
 
 #[wasm_bindgen_test]
-async fn audio_placeholder_does_not_lock_scroll_but_escape_closes() {
+async fn audio_bar_does_not_lock_scroll_but_escape_closes() {
     let items = vec![item("song.mp3", ItemKind::Audio)];
     let (root, _nav, closes, _panels, handle) =
         mount_harness("viewer-audio-root", items, "/相册/song.mp3", false);
     ticks(20).await;
+    // Same scheduler-yield settle as the video test: the first media
+    // element can defer effect registration past the microtask ticks.
+    sleep_ms(50).await;
 
-    let text = root.text_content().unwrap_or_default();
     assert!(
-        text.contains("音频预览"),
-        "audio placeholder missing: {text}"
+        root.query_selector("audio").unwrap().is_some(),
+        "audio element missing"
     );
+    let text = root.text_content().unwrap_or_default();
+    assert!(text.contains("song.mp3"), "track name missing: {text}");
     assert_ne!(
         body_overflow(),
         "hidden",
@@ -390,26 +394,31 @@ async fn audio_placeholder_does_not_lock_scroll_but_escape_closes() {
 }
 
 #[wasm_bindgen_test]
-async fn video_placeholder_is_framed_and_locks_scroll() {
+async fn video_player_is_framed_and_locks_scroll() {
     let items = vec![item("clip.mp4", ItemKind::Video)];
     let (root, _nav, closes, _panels, handle) =
         mount_harness("viewer-video-root", items, "/相册/clip.mp4", false);
     ticks(20).await;
+    // A macrotask turn: creating the first <video> can push Yew's scheduler
+    // batch past its 16ms yield deadline, deferring effect registration
+    // (the Escape listener, the scroll lock) to a setTimeout the
+    // microtask-only ticks never fire.
+    sleep_ms(50).await;
 
-    let text = root.text_content().unwrap_or_default();
     assert!(
-        text.contains("视频预览"),
-        "video placeholder missing: {text}"
+        root.query_selector("video").unwrap().is_some(),
+        "video element missing"
     );
     assert!(
         root.query_selector("section[aria-label=\"clip.mp4\"]")
             .unwrap()
             .is_some(),
-        "video placeholder must sit in the framed overlay"
+        "video player must sit in the framed overlay"
     );
 
     dispatch_keydown("Escape");
     ticks(20).await;
+    sleep_ms(50).await;
     assert_eq!(closes.get(), 1);
     assert_eq!(body_overflow(), "", "video close must restore scroll");
     handle.destroy();

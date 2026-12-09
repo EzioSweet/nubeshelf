@@ -39,10 +39,12 @@ impl Default for SiteState {
 
 /// The store handed to every route through Yew context.
 ///
-/// `PartialEq` is by store identity (the shared [`RequestSeq`] cell), not by
-/// snapshot value: two snapshots of the one store are the same context even
-/// between loads, and a freshly created store is a different context even if
-/// its empty snapshot happens to equal the old one's.
+/// `PartialEq` is snapshot **and** identity: Yew's `ContextProvider` only
+/// notifies `use_context` consumers when the new context compares unequal to
+/// the old one, so equality must turn false the moment a load settles (the
+/// snapshot changes) or the shell would sit on its first render forever —
+/// while still keeping a freshly created store, whose empty snapshot equals
+/// the old one's, a different context (the shared [`RequestSeq`] cell differs).
 #[derive(Clone)]
 pub struct SiteStore {
     handle: UseStateHandle<SiteState>,
@@ -51,7 +53,7 @@ pub struct SiteStore {
 
 impl PartialEq for SiteStore {
     fn eq(&self, other: &Self) -> bool {
-        self.seq.same(&other.seq)
+        self.handle == other.handle && self.seq.same(&other.seq)
     }
 }
 

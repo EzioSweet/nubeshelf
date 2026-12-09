@@ -460,6 +460,18 @@ async fn stream_mode(state: &AppState) -> StreamMode {
 }
 
 /// The configured root folder snapshot, read once per handler like `stream_mode`.
+/// Starts (or joins) a search-index build for the currently published
+/// settings. Called at the moments configuration becomes real — setup
+/// confirmation, Microsoft authorization, credential/root changes — so
+/// an instance that boots unconfigured starts building as soon as setup
+/// finishes, not at its first search or next ten-minute tick.
+async fn kick_search_index(state: &AppState) {
+    let root = root_path(state).await;
+    state
+        .search_index
+        .kick(Arc::clone(&state.graph), Arc::clone(&state.caches), root);
+}
+
 async fn root_path(state: &AppState) -> String {
     state.settings.read().await.root_path.clone()
 }
@@ -883,6 +895,11 @@ pub async fn setup_confirm(
     *state.settings.write().await = settings.clone();
     state.tokens.update_settings(&settings);
     drop(write_guard);
+    // Setup is complete: start the first search-index crawl now rather
+    // than waiting for the loop's next tick or the first search. (It
+    // will fail until the Microsoft authorization lands; the callback
+    // kicks again, and the loop keeps the ten-minute cadence regardless.)
+    kick_search_index(&state).await;
     // A correct code is a successful authentication for this address, so its failures stop counting.
     state.auth_rate_limiter.record_success(&scope);
     state.auth_rate_limiter.record_success(GLOBAL_SCOPE);
@@ -1762,6 +1779,9 @@ pub async fn auth_callback(
         .exchange_code(&query.code, &redirect_uri(&req, &settings))
         .await
         .map_err(|error| ApiError::upstream(format!("换取访问令牌失败：{error}")))?;
+    // The drive is connected now — this is the moment a crawl can
+    // actually succeed, so build the first index right away.
+    kick_search_index(&state).await;
     Ok(HttpResponse::Found()
         .cookie(cleared_oauth_state_cookie(&req))
         .insert_header((header::LOCATION, "/"))
@@ -1995,6 +2015,14 @@ pub async fn put_settings(
     // Reached only when sled accepted the new settings, so the two views are updated together.
     *state.settings.write().await = settings.clone();
     state.tokens.update_settings(&settings);
+    if credentials_changed {
+        // The old table names the previous registration's drive: drop
+        // it before anything can serve it under the new credentials.
+        state.search_index.invalidate();
+    }
+    if credentials_changed || settings.root_path != current.root_path {
+        kick_search_index(&state).await;
+    }
 
     Ok(no_store(HttpResponse::Ok()).json(SettingsView::new(&settings)))
 }

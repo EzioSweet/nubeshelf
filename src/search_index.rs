@@ -128,6 +128,19 @@ impl SearchIndex {
         }
     }
 
+    /// Drops the current table without starting a build: used when the
+    /// Azure credentials change, so the previous registration's entries
+    /// can never be served to the new drive. The caller kicks the next
+    /// build (which needs the re-authorization that follows).
+    pub fn invalidate(&self) {
+        let mut state = self.state.write().expect("index state poisoned");
+        state.entries = Arc::new(Vec::new());
+        state.ready = false;
+        state.root = String::new();
+        state.complete = false;
+        state.failed = None;
+    }
+
     pub fn snapshot(&self) -> IndexSnapshot {
         let state = self.state.read().expect("index state poisoned");
         IndexSnapshot {

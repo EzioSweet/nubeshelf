@@ -102,7 +102,7 @@ async fn locked_at_reports_the_locking_ancestor() {
     fixture.mount_locked("/a", 1).await;
 
     assert_eq!(
-        fixture.guard.locked_at("/a/b", &[]).await.unwrap(),
+        fixture.guard.locked_at("/a/b", &[], "/").await.unwrap(),
         Some("/a".to_string())
     );
     assert_eq!(fixture.probe_count().await, 2);
@@ -115,7 +115,7 @@ async fn dir_with_its_own_password_is_locked() {
     fixture.mount_locked("/a", 1).await;
 
     assert_eq!(
-        fixture.guard.locked_at("/a", &[]).await.unwrap(),
+        fixture.guard.locked_at("/a", &[], "/").await.unwrap(),
         Some("/a".to_string())
     );
     assert_eq!(fixture.probe_count().await, 1);
@@ -128,7 +128,7 @@ async fn root_lock_blocks_the_root_listing() {
     fixture.mount_locked("/", 1).await;
 
     assert_eq!(
-        fixture.guard.locked_at("/", &[]).await.unwrap(),
+        fixture.guard.locked_at("/", &[], "/").await.unwrap(),
         Some("/".to_string())
     );
     assert_eq!(fixture.probe_count().await, 1);
@@ -142,7 +142,7 @@ async fn nearest_lock_sees_the_target_itself() {
     fixture.mount_locked("/a", 1).await;
 
     assert_eq!(
-        fixture.guard.nearest_lock("/a").await.unwrap(),
+        fixture.guard.nearest_lock("/a", "/").await.unwrap(),
         Some("/a".to_string())
     );
     assert_eq!(fixture.probe_count().await, 1);
@@ -157,7 +157,7 @@ async fn an_unlocked_dir_whose_own_password_was_entered_is_open() {
     assert_eq!(
         fixture
             .guard
-            .locked_at("/a", &unlocked(&["/a"]))
+            .locked_at("/a", &unlocked(&["/a"]), "/")
             .await
             .unwrap(),
         None
@@ -175,7 +175,7 @@ async fn a_parent_unlock_does_not_cover_a_nested_lock() {
     assert_eq!(
         fixture
             .guard
-            .locked_at("/a/b/x", &unlocked(&["/a"]))
+            .locked_at("/a/b/x", &unlocked(&["/a"]), "/")
             .await
             .unwrap(),
         Some("/a/b".to_string())
@@ -191,7 +191,7 @@ async fn the_deepest_lock_wins() {
     fixture.mount_locked("/", 0).await;
 
     assert_eq!(
-        fixture.guard.locked_at("/a/b", &[]).await.unwrap(),
+        fixture.guard.locked_at("/a/b", &[], "/").await.unwrap(),
         Some("/a".to_string())
     );
     assert_eq!(fixture.probe_count().await, 2);
@@ -206,7 +206,7 @@ async fn an_exactly_unlocked_directory_is_not_locked() {
     assert_eq!(
         fixture
             .guard
-            .locked_at("/a/b/x", &unlocked(&["/a"]))
+            .locked_at("/a/b/x", &unlocked(&["/a"]), "/")
             .await
             .unwrap(),
         None
@@ -220,8 +220,8 @@ async fn repeat_lookups_probe_graph_only_once() {
     let fixture = Fixture::new().await;
     fixture.mount_locked("/a", 1).await;
 
-    let first = fixture.guard.locked_at("/a/b", &[]).await.unwrap();
-    let second = fixture.guard.locked_at("/a/b", &[]).await.unwrap();
+    let first = fixture.guard.locked_at("/a/b", &[], "/").await.unwrap();
+    let second = fixture.guard.locked_at("/a/b", &[], "/").await.unwrap();
 
     assert_eq!(first, Some("/a".to_string()));
     assert_eq!(second, Some("/a".to_string()));
@@ -237,7 +237,7 @@ async fn a_child_unlock_does_not_unlock_its_parent() {
     assert_eq!(
         fixture
             .guard
-            .locked_at("/a/b/c", &unlocked(&["/a/b"]))
+            .locked_at("/a/b/c", &unlocked(&["/a/b"]), "/")
             .await
             .unwrap(),
         Some("/a".to_string())
@@ -253,7 +253,7 @@ async fn a_sibling_sharing_a_prefix_is_not_unlocked() {
     assert_eq!(
         fixture
             .guard
-            .locked_at("/a/bc/x", &unlocked(&["/a/b"]))
+            .locked_at("/a/bc/x", &unlocked(&["/a/b"]), "/")
             .await
             .unwrap(),
         Some("/a/bc".to_string())
@@ -266,7 +266,7 @@ async fn a_root_lock_covers_every_path() {
     fixture.mount_locked("/", 1).await;
 
     assert_eq!(
-        fixture.guard.locked_at("/a/b", &[]).await.unwrap(),
+        fixture.guard.locked_at("/a/b", &[], "/").await.unwrap(),
         Some("/".to_string())
     );
 }
@@ -275,8 +275,11 @@ async fn a_root_lock_covers_every_path() {
 async fn nothing_locked_reports_none() {
     let fixture = Fixture::new().await;
 
-    assert_eq!(fixture.guard.locked_at("/a/b", &[]).await.unwrap(), None);
-    assert_eq!(fixture.guard.locked_at("/", &[]).await.unwrap(), None);
+    assert_eq!(
+        fixture.guard.locked_at("/a/b", &[], "/").await.unwrap(),
+        None
+    );
+    assert_eq!(fixture.guard.locked_at("/", &[], "/").await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -290,7 +293,7 @@ async fn an_unreachable_probe_surfaces_the_error() {
         .await;
 
     assert!(matches!(
-        fixture.guard.locked_at("/a/b", &[]).await,
+        fixture.guard.locked_at("/a/b", &[], "/").await,
         Err(GraphError::Upstream(_))
     ));
 }
@@ -313,9 +316,9 @@ async fn a_failed_probe_is_not_cached() {
         .mount(&fixture.server)
         .await;
 
-    assert!(fixture.guard.locked_at("/a/b", &[]).await.is_err());
+    assert!(fixture.guard.locked_at("/a/b", &[], "/").await.is_err());
     assert_eq!(
-        fixture.guard.locked_at("/a/b", &[]).await.unwrap(),
+        fixture.guard.locked_at("/a/b", &[], "/").await.unwrap(),
         Some("/a".to_string())
     );
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -330,20 +333,20 @@ async fn nearest_lock_ignores_the_unlocked_list() {
     assert_eq!(
         fixture
             .guard
-            .locked_at("/a/b/x", &unlocked(&["/a/b"]))
+            .locked_at("/a/b/x", &unlocked(&["/a/b"]), "/")
             .await
             .unwrap(),
         Some("/a".to_string())
     );
     assert_eq!(
-        fixture.guard.nearest_lock("/a/b/x").await.unwrap(),
+        fixture.guard.nearest_lock("/a/b/x", "/").await.unwrap(),
         Some("/a/b".to_string())
     );
     assert_eq!(
-        fixture.guard.nearest_lock("/a/x").await.unwrap(),
+        fixture.guard.nearest_lock("/a/x", "/").await.unwrap(),
         Some("/a".to_string())
     );
-    assert_eq!(fixture.guard.nearest_lock("/z/x").await.unwrap(), None);
+    assert_eq!(fixture.guard.nearest_lock("/z/x", "/").await.unwrap(), None);
     // Self-inclusive walks: /a/b/x, /a/b, /a for the first call; /a/x; /z/x, /z, / for the last;
     // the repeated lookups for /a/b/x and /a are served from the probe cache.
     assert_eq!(fixture.probe_count().await, 7);
@@ -355,11 +358,11 @@ async fn case_and_trailing_slash_variants_share_one_probe() {
     fixture.mount_locked("/a", 1).await;
 
     assert_eq!(
-        fixture.guard.locked_at("/A/B", &[]).await.unwrap(),
+        fixture.guard.locked_at("/A/B", &[], "/").await.unwrap(),
         Some("/a".to_string())
     );
     assert_eq!(
-        fixture.guard.locked_at("/a/b/", &[]).await.unwrap(),
+        fixture.guard.locked_at("/a/b/", &[], "/").await.unwrap(),
         Some("/a".to_string())
     );
     // Each lookup probes `/a/b` itself and then `/a`; the case and trailing-slash variants share
@@ -375,10 +378,74 @@ async fn unlock_entries_match_after_normalisation() {
     assert_eq!(
         fixture
             .guard
-            .locked_at("/a/b", &unlocked(&["/A/"]))
+            .locked_at("/a/b", &unlocked(&["/A/"]), "/")
             .await
             .unwrap(),
         None
+    );
+}
+
+#[tokio::test]
+async fn locks_stop_at_the_root_and_report_virtual_dirs() {
+    let fixture = Fixture::new().await;
+    fixture.mount_locked("/media", 1).await;
+    // 虚拟 "/x" 的真实祖先是 /media/x（无锁）与 /media（有锁）：命中根自身，返回虚拟 "/"
+    assert_eq!(
+        fixture.guard.locked_at("/x", &[], "/media").await.unwrap(),
+        Some("/".to_string())
+    );
+    // 盘根的 .password 从未被探测
+    let requests = fixture.server.received_requests().await.unwrap();
+    assert!(requests
+        .iter()
+        .all(|r| r.url.path() != "/v1.0/me/drive/root:/.password"));
+}
+
+#[tokio::test]
+async fn a_lock_above_the_root_does_not_lock_the_virtual_tree() {
+    let fixture = Fixture::new().await;
+    fixture.mount_locked("/", 0).await; // 盘根有锁，但根之下没有
+    assert_eq!(
+        fixture.guard.locked_at("/x", &[], "/media").await.unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn nearest_lock_returns_the_virtual_ancestor_under_the_root() {
+    let fixture = Fixture::new().await;
+    fixture.mount_locked("/media/sub", 1).await;
+    assert_eq!(
+        fixture
+            .guard
+            .nearest_lock("/sub/deep/file", "/media")
+            .await
+            .unwrap(),
+        Some("/sub".to_string())
+    );
+}
+
+#[tokio::test]
+async fn unlocked_entries_are_real_paths_not_virtual_ones() {
+    let fixture = Fixture::new().await;
+    fixture.mount_locked("/media/sub", 1).await;
+    // 真实路径条目精确命中真实锁定目录
+    assert_eq!(
+        fixture
+            .guard
+            .locked_at("/sub/x", &unlocked(&["/media/sub"]), "/media")
+            .await
+            .unwrap(),
+        None
+    );
+    // 虚拟拼写 "/sub" 不匹配真实目录 /media/sub 本身（探测结果已被缓存，第二次只比对集合）
+    assert_eq!(
+        fixture
+            .guard
+            .locked_at("/sub/x", &unlocked(&["/sub"]), "/media")
+            .await
+            .unwrap(),
+        Some("/sub".to_string())
     );
 }
 

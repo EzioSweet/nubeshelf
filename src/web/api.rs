@@ -458,6 +458,11 @@ async fn stream_mode(state: &AppState) -> StreamMode {
     state.settings.read().await.stream_mode
 }
 
+/// The configured root folder snapshot, read once per handler like `stream_mode`.
+async fn root_path(state: &AppState) -> String {
+    state.settings.read().await.root_path.clone()
+}
+
 fn authorized(state: &AppState) -> Result<bool, ApiError> {
     state
         .store
@@ -2026,8 +2031,14 @@ pub async fn unlock(
     require_read(&req, &state)?;
     let path = normalize_path(&body.path)
         .map_err(|error| ApiError::bad_request(format!("路径无效：{error}")))?;
+    let root = root_path(&state).await;
 
-    let Some(locked) = state.guard.nearest_lock(&path).await.map_err(graph_error)? else {
+    let Some(locked) = state
+        .guard
+        .nearest_lock(&path, &root)
+        .await
+        .map_err(graph_error)?
+    else {
         return Err(ApiError::not_found("该目录没有设置密码"));
     };
 
@@ -2265,13 +2276,14 @@ pub async fn list(
     };
     let path =
         normalize_path(raw).map_err(|error| ApiError::bad_request(format!("路径无效：{error}")))?;
+    let root = root_path(&state).await;
 
     // The lock check comes first and its failure is never swallowed: a probe error must not let an
     // unfiltered listing through, and a locked directory must not be served from the list cache.
     let unlocked = unlocked_paths(&req, &state);
     if let Some(locked_at) = state
         .guard
-        .locked_at(&path, &unlocked)
+        .locked_at(&path, &unlocked, &root)
         .await
         .map_err(graph_error)?
     {
@@ -2316,11 +2328,12 @@ async fn file_path(
     };
     let path = normalize_path(requested)
         .map_err(|error| ApiError::bad_request(format!("路径无效：{error}")))?;
+    let root = root_path(state).await;
 
     let unlocked = unlocked_paths(req, state);
     if let Some(locked_at) = state
         .guard
-        .locked_at(&path, &unlocked)
+        .locked_at(&path, &unlocked, &root)
         .await
         .map_err(graph_error)?
     {
@@ -2583,6 +2596,7 @@ async fn locked_row_dirs(
     state: &AppState,
     unlocked: &[String],
     paths: &[String],
+    root: &str,
 ) -> Result<HashSet<String>, ApiError> {
     let mut locked = HashSet::new();
     // Parent → the stored paths that sit in it, so one probe answers every row in the same folder.
@@ -2607,7 +2621,7 @@ async fn locked_row_dirs(
     for (parent, rows) in by_parent {
         if state
             .guard
-            .locked_at(&parent, unlocked)
+            .locked_at(&parent, unlocked, root)
             .await
             .map_err(graph_error)?
             .is_some()
@@ -2733,10 +2747,12 @@ pub async fn list_favorites(
         .list_favorites()
         .map_err(|error| ApiError::internal(format!("读取收藏失败：{error}")))?;
     let mut rows: Vec<FavoriteDto> = favorites.into_iter().map(FavoriteDto::from).collect();
+    let root = root_path(&state).await;
     let locked = locked_row_dirs(
         &state,
         &unlocked_paths(&req, &state),
         &rows.iter().map(|row| row.path.clone()).collect::<Vec<_>>(),
+        &root,
     )
     .await?;
     hide_locked(&mut rows, &locked);
@@ -2793,10 +2809,12 @@ pub async fn list_recent(
         .list_recent()
         .map_err(|error| ApiError::internal(format!("读取最近访问失败：{error}")))?;
     let mut rows: Vec<RecentDto> = recents.into_iter().map(RecentDto::from).collect();
+    let root = root_path(&state).await;
     let locked = locked_row_dirs(
         &state,
         &unlocked_paths(&req, &state),
         &rows.iter().map(|row| row.path.clone()).collect::<Vec<_>>(),
+        &root,
     )
     .await?;
     hide_locked(&mut rows, &locked);

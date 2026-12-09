@@ -5,7 +5,7 @@ use std::time::Duration;
 use moka::future::Cache;
 
 use crate::graph::{Graph, GraphError, Item};
-use crate::util::{normalize_path, parent_dirs};
+use crate::util::{join_root, normalize_path, parent_dirs, strip_root};
 
 const PROBE_TTL: Duration = Duration::from_secs(5 * 60);
 
@@ -22,23 +22,26 @@ impl Guard {
         }
     }
 
-    /// Deepest-first walk over `path` itself and its ancestors; the first locked directory that is
-    /// not exactly listed in `unlocked` wins. Unlock membership is never inferred by prefix, so a
+    /// Deepest-first walk over the real ancestors of virtual `path` under `root`, from `path`
+    /// itself up to and including `root`; the first locked directory that is not exactly listed
+    /// in `unlocked` wins. `path` and the return value are virtual paths, while `unlocked` holds
+    /// real paths (the cookie contents). Unlock membership is never inferred by prefix, so a
     /// parent unlock cannot clear a child's own lock (and vice versa).
     pub async fn locked_at(
         &self,
         path: &str,
         unlocked: &[String],
+        root: &str,
     ) -> Result<Option<String>, GraphError> {
         let unlocked: HashSet<String> = unlocked.iter().map(|entry| normalized(entry)).collect();
-        self.first_lock(path, Some(&unlocked)).await
+        self.first_lock(path, root, Some(&unlocked)).await
     }
 
-    /// The deepest locked directory covering `path`, itself included, regardless of unlocks;
-    /// `POST /api/unlock` uses it to resolve which directory's `.password` to compare against, so
-    /// it must ignore the cookie (the cookie is what the caller is about to extend).
-    pub async fn nearest_lock(&self, path: &str) -> Result<Option<String>, GraphError> {
-        self.first_lock(path, None).await
+    /// The deepest locked directory covering virtual `path`, itself included, regardless of
+    /// unlocks; `POST /api/unlock` uses it to resolve which directory's `.password` to compare
+    /// against, so it must ignore the cookie (the cookie is what the caller is about to extend).
+    pub async fn nearest_lock(&self, path: &str, root: &str) -> Result<Option<String>, GraphError> {
+        self.first_lock(path, root, None).await
     }
 
     /// The rule both public walks share: probe a directory, then treat it as open when it is exactly
@@ -47,11 +50,18 @@ impl Guard {
     async fn first_lock(
         &self,
         path: &str,
+        root: &str,
         unlocked: Option<&HashSet<String>>,
     ) -> Result<Option<String>, GraphError> {
-        for dir in self_and_ancestors(path) {
+        let root = normalized(root);
+        let virtual_path = normalized(path);
+        let real_path = join_root(&root, &virtual_path);
+        for dir in self_and_ancestors_under_root(&real_path, &root) {
             if self.locked(&dir).await? && !unlocked.is_some_and(|set| set.contains(&dir)) {
-                return Ok(Some(dir));
+                // dir 构造上必在根下，strip_root 的 None 分支不可达；防御性回到根
+                return Ok(Some(
+                    strip_root(&root, &dir).unwrap_or_else(|| "/".to_string()),
+                ));
             }
         }
         Ok(None)
@@ -73,13 +83,23 @@ pub fn filter_hidden(items: Vec<Item>) -> Vec<Item> {
         .collect()
 }
 
-/// `path` itself first, then its parents up to the root, so the nearest lock wins and a directory's
-/// own `.password` locks that directory (spec §6.5): `/a/b/x` → `["/a/b/x", "/a/b", "/a", "/"]`,
-/// `/` → `["/"]`.
-fn self_and_ancestors(path: &str) -> Vec<String> {
-    let path = normalized(path);
-    let mut dirs = vec![path.clone()];
-    dirs.extend(parent_dirs(&path).into_iter().rev());
+/// Real `path` itself first, then its parents up to and including `root` (never above it), so the
+/// nearest lock wins and a directory's own `.password` locks that directory (spec §6.5/#root):
+/// real `/media/a/b/x` under root `/media` → `["/media/a/b/x", "/media/a/b", "/media/a", "/media"]`,
+/// `/media` itself → `["/media"]`.
+fn self_and_ancestors_under_root(real_path: &str, root: &str) -> Vec<String> {
+    let mut dirs = vec![real_path.to_string()];
+    let mut current = real_path.to_string();
+    while current != root {
+        let parent = parent_dirs(&current)
+            .pop()
+            .unwrap_or_else(|| "/".to_string());
+        dirs.push(parent.clone());
+        if parent == current {
+            break;
+        }
+        current = parent;
+    }
     dirs
 }
 

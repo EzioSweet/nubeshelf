@@ -38,9 +38,10 @@ use stylist::Style;
 use yew::prelude::*;
 
 use crate::api::thumb_url;
+use crate::components::viewer::preview::{progress_percent, wants_thumbnail};
 use crate::lib::format::{format_date, format_size, kind_icon, kind_label};
 use crate::lib::view_mode::ViewMode;
-use crate::types::{Item, ItemKind, Progress};
+use crate::types::{Item, Progress};
 
 #[derive(Properties, PartialEq)]
 pub struct FileCardProps {
@@ -56,21 +57,10 @@ pub struct FileCardProps {
     pub on_open: Callback<Item>,
 }
 
-/// Whether this entry should ask `/api/thumb` for a card thumbnail: only
-/// images and videos (the old `preview.ts` rule the view task revisits).
-fn wants_thumbnail(kind: ItemKind) -> bool {
-    matches!(kind, ItemKind::Image | ItemKind::Video)
-}
-
-/// The share of the file watched, 0–100, clamped. An unknown duration (0)
-/// is 0: the only number a bar can draw without lying.
-fn progress_percent(progress: &Progress) -> u32 {
-    if progress.duration_ms == 0 {
-        return 0;
-    }
-    let percent = (progress.position_ms as f64 / progress.duration_ms as f64 * 100.0).round();
-    percent.clamp(0.0, 100.0) as u32
-}
+// `wants_thumbnail` and `progress_percent` live in
+// `components::viewer::preview` — the one home the old `preview.ts` /
+// `progress.ts` arithmetic had — imported above rather than duplicated
+// here (Task 7 consolidation; the full progress rules are Task 8's).
 
 /// `已看 42%`, or `""` when there is nothing honest to say: no saved row, or
 /// a zero duration (a live stream the drive stores rather than deletes).
@@ -371,6 +361,7 @@ pub fn file_card(props: &FileCardProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ItemKind;
 
     #[test]
     fn progress_label_honest_cases() {

@@ -22,9 +22,13 @@
 //! The preview on screen is decided by [`preview_to_show`]: locked, login,
 //! reauthorize and unconfigured listing states suppress it (the query is
 //! left alone, so it comes back on its own once the state clears); a generic
-//! failure still allows it. The overlay itself is the viewer task's; until
-//! then a minimal placeholder renders in its place, with the same close
-//! behaviour.
+//! failure still allows it. The overlay is
+//! [`ViewerOverlay`](crate::components::viewer::viewer_overlay::ViewerOverlay),
+//! mounted last so it sits over the listing — and over nothing else, because
+//! the suppression above already refuses to name it while the lock modal or
+//! a gate state owns the page. Its admin flag comes from the site store in
+//! context (the old view's prop, read the Yew way). Stepping between images
+//! replaces the query through the same callback the placeholder used.
 //!
 //! Panel handoffs (favorites/recent jumping into a folder + preview) arrive
 //! through the shared `PanelStore`: a panel row writes one `pending`
@@ -47,6 +51,7 @@ use crate::lib::view_mode::{read_view_mode, write_view_mode, ViewMode};
 use crate::route::{preview_path_from_query, preview_query_string, Route};
 use crate::state::browser::{preview_to_show, use_browser_store, FailureKind};
 use crate::state::panel::PanelStore;
+use crate::state::site::SiteStore;
 use crate::types::{Item, ItemKind};
 
 /// The sort dropdown. `modified` is labelled 修改时间 because that is what a
@@ -325,20 +330,6 @@ fn browser_view_style() -> Style {
             opacity: 0.5;
         }
 
-        /* Minimal stand-in for the preview overlay until the viewer task lands. */
-        & .preview-placeholder {
-            position: fixed;
-            inset: 0;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            gap: var(--space-3);
-            padding: var(--space-4);
-            background: var(--overlay);
-            color: var(--text);
-            overflow-wrap: anywhere;
-            z-index: 20;
-        }
         "##
     ))
     .expect("built-in component stylesheet must parse")
@@ -353,6 +344,9 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
     let store = use_browser_store();
     let panels = use_context::<PanelStore>()
         .expect("面板状态未提供：BrowserView 必须渲染在 App 的 PanelStore Context 内。");
+    let site = use_context::<SiteStore>()
+        .expect("站点状态未提供：BrowserView 必须渲染在 App 的 SiteStore Context 内。");
+    let admin_authenticated = site.state().admin_authenticated;
     let navigator = use_navigator();
     let location = use_location();
 
@@ -455,10 +449,10 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
         })
     };
 
-    // Stepping between previewed files replaces the query (see module docs).
-    // The placeholder overlay has no stepping yet; the viewer task wires its
-    // arrows through this same callback.
-    let _show_preview = {
+    // Stepping between previewed files replaces the query (see module docs):
+    // the overlay's arrows and ← / → keys come back through this callback,
+    // so forty steps bury no history entries.
+    let show_preview = {
         let navigator = navigator.clone();
         let route = route_for(&drive_path);
         Callback::from(move |next: String| {
@@ -678,19 +672,20 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
         None => Html::default(),
     };
 
-    // The preview overlay placeholder, last so it sits over the listing — and
-    // over nothing else, because `preview_to_show` refuses to name a file
-    // while the lock modal or a gate state owns the page. The viewer task
-    // replaces this block (and wires `show_preview` to its arrows).
+    // The preview overlay, last so it sits over the listing — and over
+    // nothing else, because `preview_to_show` refuses to name a file while
+    // the lock modal or a gate state owns the page.
     let preview_overlay = match &preview_shown {
         Some(path) => {
             html! {
-                <div class="preview-placeholder" role="dialog" aria-label="预览">
-                    <span>{ format!("预览（迁移中）: {path}") }</span>
-                    <button class="action" type="button" onclick={close_preview.clone()}>
-                        { "关闭" }
-                    </button>
-                </div>
+                <crate::components::viewer::viewer_overlay::ViewerOverlay
+                    path={path.clone()}
+                    dir={state.path.clone()}
+                    items={state.items.clone()}
+                    {admin_authenticated}
+                    on_navigate={show_preview.clone()}
+                    on_close={close_preview.clone()}
+                />
             }
         }
         None => Html::default(),

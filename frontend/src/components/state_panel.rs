@@ -276,11 +276,14 @@ fn east_offset_minutes() -> i32 {
 /// the reason the preview overlay learned the same lesson: nothing inside a
 /// freshly opened panel has focus, so an element-scoped listener would miss
 /// every press. `stopPropagation` keeps the key from reaching anything
-/// under the panel — and when a preview is open behind it, the overlay's
-/// own capture handler (viewer task) defers to the open panel, so one press
-/// closes the panel (the topmost layer) and the next closes the file. The
-/// panel is only ever mounted while open (every wrapper gates on `open`),
-/// so this component's existence is the condition.
+/// under the panel. When a preview is also mounted, the preview is the
+/// topmost layer (z-index 20 against this panel's 15): its capture handler
+/// was bound first and closes the preview with `stopImmediatePropagation`,
+/// so one press closes the file and the next reaches this panel. (The old
+/// Solid overlay deferred to the panel instead, on the premise that the
+/// panel was topmost — its own z-indexes say otherwise.) The panel is only
+/// ever mounted while open (every wrapper gates on `open`), so this
+/// component's existence is the condition.
 #[function_component(PanelShell)]
 pub fn panel_shell(props: &PanelShellProps) -> Html {
     let style = state_panel_style();

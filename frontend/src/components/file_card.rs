@@ -29,20 +29,24 @@
 //! and a column nobody labelled would misalign every row against it (both
 //! read the shared `--listing-row-*` geometry variables).
 //!
-//! The heart toggle and the download link are deliberately **not** here: the
-//! card is a `<button>`, and nested interactive content is invalid HTML and
-//! unreachable by keyboard. Both live in the preview overlay's header.
+//! The heart toggle is deliberately **not** here: the card's open control
+//! is a `<button>`, and nested interactive content is invalid HTML and
+//! unreachable by keyboard; the heart lives in the preview overlay's
+//! header. The copy-link button, by contrast, is a **sibling** of the open
+//! button inside a plain wrapper — never nested — so it stays reachable
+//! by keyboard while the card surface remains one button.
 
 use stylist::css;
 use stylist::Style;
 use yew::prelude::*;
 
 use crate::api::thumb_url;
+use crate::components::copy_link_button::CopyLinkButton;
 use crate::components::viewer::preview::wants_thumbnail;
 use crate::lib::format::{format_date, format_size, kind_icon, kind_label};
 use crate::lib::view_mode::ViewMode;
 use crate::state::progress::{progress_label, progress_percent};
-use crate::types::Item;
+use crate::types::{Item, ItemKind};
 
 #[derive(Properties, PartialEq)]
 pub struct FileCardProps {
@@ -70,31 +74,46 @@ pub struct FileCardProps {
 fn file_card_style() -> Style {
     Style::new(css!(
         r##"
-        appearance: none;
-        border: 1px solid var(--hairline);
-        background: var(--surface);
+        position: relative;
+        border-radius: var(--radius);
+        background: var(--bg);
         color: var(--text);
-        font-family: inherit;
-        text-align: left;
-        cursor: pointer;
+        transition: box-shadow 200ms ease-out, transform 200ms ease-out;
 
         &:hover {
-            border-color: var(--border);
-            background: var(--surface-hover);
-        }
-
-        &:focus-visible {
-            outline: 2px solid var(--accent);
-            outline-offset: 1px;
+            box-shadow: var(--neu-raised-sm);
         }
 
         /* --- grid tile --- */
         &.tile {
+            padding: var(--space-3);
+            box-shadow: var(--neu-raised);
+        }
+
+        &.tile:hover {
+            transform: translateY(-2px);
+        }
+
+        /* The global sheet kills the transition; the displacement itself
+           must also go, or hover still jumps for reduced-motion visitors. */
+        @media (prefers-reduced-motion: reduce) {
+            &.tile:hover {
+                transform: none;
+            }
+        }
+
+        &.tile .open {
             display: flex;
             flex-direction: column;
             gap: var(--space-1);
-            padding: var(--space-3);
-            border-radius: var(--radius);
+            width: 100%;
+            height: 100%;
+        }
+
+        &.tile .copy-link {
+            position: absolute;
+            top: var(--space-2);
+            right: var(--space-2);
         }
 
         & .tile-body {
@@ -117,10 +136,16 @@ fn file_card_style() -> Style {
             text-overflow: ellipsis;
         }
 
-        /* --- list row --- */
+        /* --- list row ---
+           The wrapper owns the shared six-column grid (the header in
+           FileList reads the same variables); the open button spans the
+           first five columns with the same track list spelled out — the
+           first five tracks of `--listing-row-columns`, kept in sync by
+           hand because `subgrid` breaks stylist's stylesheet handling
+           (the wasm suite renders empty after the first card) — and the
+           copy button takes the sixth. */
         &.row {
             display: grid;
-            /* Shared listing geometry: the header in FileList reads the same variables. */
             grid-template-columns: var(--listing-row-columns);
             align-items: center;
             gap: var(--listing-row-gap);
@@ -128,11 +153,28 @@ fn file_card_style() -> Style {
             border-radius: var(--radius-sm);
         }
 
+        &.row:hover {
+            box-shadow: var(--neu-recessed-sm);
+        }
+
+        &.row .open {
+            grid-column: 1 / 6;
+            display: grid;
+            grid-template-columns: 1.5rem minmax(0, 1fr) 4rem 6rem 10rem;
+            align-items: center;
+            gap: var(--listing-row-gap);
+        }
+
+        &.row .copy-link {
+            grid-column: 6;
+            justify-self: end;
+        }
+
         /*
          * The name column's cell. It holds the name and, for a media item with a
          * saved position, the progress line under it — which is why it is a cell
          * of its own rather than the name span: the row's grid has exactly the
-         * five columns the shared geometry defines.
+         * columns the shared geometry defines.
          */
         & .row-name-cell {
             display: flex;
@@ -162,6 +204,29 @@ fn file_card_style() -> Style {
             font-variant-numeric: tabular-nums;
         }
 
+        /* --- the open button itself --- */
+        & .open {
+            appearance: none;
+            border: 0;
+            background: transparent;
+            color: inherit;
+            font-family: inherit;
+            text-align: left;
+            cursor: pointer;
+            padding: 0;
+            min-width: 0;
+        }
+
+        & .open:active {
+            box-shadow: var(--neu-recessed-sm);
+            border-radius: inherit;
+        }
+
+        & .open:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: -2px;
+        }
+
         /* --- progress --- */
         & .progress {
             display: flex;
@@ -171,9 +236,10 @@ fn file_card_style() -> Style {
             font-size: 0.7rem;
         }
 
-        /* The unfilled part is --track, the filled part --accent. `max-width`
-           matters in the list layout, where the name column can be a thousand
-           pixels wide and a track that long reads as a layout bug. */
+        /* The unfilled part sits recessed, the filled part keeps the accent
+           fill. `max-width` matters in the list layout, where the name
+           column can be a thousand pixels wide and a track that long reads
+           as a layout bug. */
         & .track {
             display: block;
             flex: 1;
@@ -181,7 +247,8 @@ fn file_card_style() -> Style {
             max-width: 16rem;
             height: 3px;
             border-radius: var(--radius-pill);
-            background: var(--track);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             overflow: hidden;
         }
 
@@ -331,16 +398,34 @@ pub fn file_card(props: &FileCardProps) -> Html {
         ),
     };
 
+    // Files (never folders — a folder has no download address) get a
+    // copy-link sibling after the open button, in that DOM order: the
+    // open control stays the card's first interactive element.
+    let copy_button = if props.item.kind == ItemKind::Folder {
+        Html::default()
+    } else {
+        html! {
+            <CopyLinkButton
+                class="copy-link"
+                path={props.path.clone()}
+                name={props.item.name.clone()}
+            />
+        }
+    };
+
     html! {
-        <button
-            type="button"
-            class={format!("{} {layout_class}", style.get_class_name())}
-            title={props.item.name.clone()}
-            onclick={on_open}
-        >
-            { icon }
-            { body }
-        </button>
+        <div class={format!("{} {layout_class}", style.get_class_name())}>
+            <button
+                type="button"
+                class="open"
+                title={props.item.name.clone()}
+                onclick={on_open}
+            >
+                { icon }
+                { body }
+            </button>
+            { copy_button }
+        </div>
     }
 }
 

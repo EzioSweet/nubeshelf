@@ -95,9 +95,9 @@ fn state_panel_style() -> Style {
             width: min(24rem, calc(100vw - 2 * var(--space-4)));
             max-height: min(70vh, 32rem);
             overflow: hidden;
-            border: 1px solid var(--border);
+            overscroll-behavior: contain;
             border-radius: var(--radius-lg);
-            background: var(--surface);
+            background: var(--bg);
             box-shadow: var(--shadow-lg);
         }
 
@@ -107,38 +107,49 @@ fn state_panel_style() -> Style {
             align-items: center;
             gap: var(--space-2);
             padding: var(--space-3);
-            border-bottom: 1px solid var(--hairline);
-            background: var(--surface-raised);
+            background: var(--bg);
         }
 
         & .title {
             color: var(--text);
             font-size: 0.9rem;
-            font-weight: 600;
+            font-weight: 500;
         }
 
         & .close {
             flex: none;
             margin-left: auto;
             padding: var(--space-1) var(--space-3);
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            background: transparent;
+            border: 0;
+            border-radius: var(--radius-sm);
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
             color: var(--muted);
             font-family: inherit;
             font-size: 0.85rem;
             cursor: pointer;
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
         & .close:hover {
-            background: var(--surface-hover);
+            box-shadow: var(--neu-raised-xs);
             color: var(--text);
+        }
+
+        & .close:active {
+            box-shadow: var(--neu-recessed-sm);
+        }
+
+        & .close:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
         }
 
         & .list {
             margin: 0;
             padding: var(--space-2);
             overflow-y: auto;
+            overscroll-behavior: contain;
             list-style: none;
         }
 
@@ -146,10 +157,11 @@ fn state_panel_style() -> Style {
             display: flex;
             align-items: stretch;
             border-radius: var(--radius);
+            transition: box-shadow 200ms ease-out;
         }
 
         & .row:hover {
-            background: var(--surface-hover);
+            box-shadow: var(--neu-recessed-sm);
         }
 
         & .open {
@@ -219,6 +231,7 @@ fn state_panel_style() -> Style {
             color: var(--muted);
             font-size: 0.75rem;
             white-space: nowrap;
+            font-variant-numeric: tabular-nums;
         }
 
         & .remove {
@@ -229,10 +242,11 @@ fn state_panel_style() -> Style {
             color: var(--danger);
             font-size: 1rem;
             cursor: pointer;
+            transition: color 200ms ease-out;
         }
 
         & .remove:hover {
-            color: var(--text);
+            color: var(--accent-hover);
         }
 
         & .note,
@@ -247,13 +261,13 @@ fn state_panel_style() -> Style {
         & .error {
             margin: var(--space-3);
             padding: var(--space-3);
-            border: 1px solid var(--danger);
             border-radius: var(--radius);
-            background: var(--danger-soft);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--danger);
             font-size: 0.85rem;
         }
-        "##
+    "##
     ))
     .expect("built-in component stylesheet must parse")
 }

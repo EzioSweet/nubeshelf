@@ -216,9 +216,9 @@ fn viewer_overlay_style() -> Style {
             display: flex;
             flex-direction: column;
             overflow: hidden;
-            border: 1px solid var(--border);
+            overscroll-behavior: contain;
             border-radius: var(--radius-lg);
-            background: var(--surface);
+            background: var(--bg);
             box-shadow: var(--shadow-lg);
         }
 
@@ -228,18 +228,18 @@ fn viewer_overlay_style() -> Style {
             align-items: center;
             gap: var(--space-3);
             padding: var(--space-2) var(--space-3);
-            border-bottom: 1px solid var(--hairline);
-            background: var(--surface-raised);
+            background: var(--bg);
         }
 
         & .kind {
             flex: none;
             padding: 2px var(--space-2);
             border-radius: var(--radius-pill);
-            background: var(--accent-soft);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--accent);
             font-size: 0.75rem;
-            font-weight: 600;
+            font-weight: 500;
         }
 
         & .name {
@@ -256,6 +256,7 @@ fn viewer_overlay_style() -> Style {
             color: var(--muted);
             font-family: var(--font-mono);
             font-size: 0.8rem;
+            font-variant-numeric: tabular-nums;
         }
 
         & .actions {
@@ -270,13 +271,15 @@ fn viewer_overlay_style() -> Style {
         & .download {
             flex: none;
             padding: var(--space-1) var(--space-3);
-            border: 1px solid var(--border);
+            border: 0;
             border-radius: var(--radius);
-            background: transparent;
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
             color: var(--muted);
             font-family: inherit;
             font-size: 0.85rem;
             cursor: pointer;
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
         & .download {
@@ -286,8 +289,19 @@ fn viewer_overlay_style() -> Style {
 
         & .close:hover,
         & .download:hover {
-            background: var(--surface-hover);
+            box-shadow: var(--neu-raised-xs);
             color: var(--text);
+        }
+
+        & .close:active,
+        & .download:active {
+            box-shadow: var(--neu-recessed-sm);
+        }
+
+        & .close:focus-visible,
+        & .download:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
         }
 
         & .stage {
@@ -297,7 +311,11 @@ fn viewer_overlay_style() -> Style {
             min-height: 0;
             align-items: center;
             justify-content: center;
+            margin: var(--space-3);
+            overflow: hidden;
+            border-radius: var(--radius-lg);
             background: var(--bg);
+            box-shadow: var(--neu-recessed);
         }
 
         "##

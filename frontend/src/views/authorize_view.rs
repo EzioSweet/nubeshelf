@@ -47,17 +47,17 @@ fn authorize_view_style() -> Style {
             width: 100%;
             max-width: 460px;
             padding: var(--space-5);
-            border: 1px solid var(--border);
             border-radius: var(--radius-lg);
-            background: var(--surface);
+            background: var(--bg);
             box-shadow: var(--shadow);
             align-self: center;
         }
 
         & .title {
             margin: 0;
-            font-size: 1.2rem;
-            font-weight: 600;
+            font-size: 1.15rem;
+            font-weight: 500;
+            text-wrap: balance;
         }
 
         & .text {
@@ -76,19 +76,31 @@ fn authorize_view_style() -> Style {
 
         & .primary {
             padding: var(--space-2) var(--space-5);
-            border: 1px solid transparent;
+            border: 0;
             border-radius: var(--radius);
-            background: var(--accent);
-            color: var(--accent-contrast);
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
+            color: var(--accent);
             font-family: inherit;
             font-size: 0.95rem;
-            font-weight: 600;
+            font-weight: 500;
             text-decoration: none;
             cursor: pointer;
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
         & .primary:hover {
-            background: var(--accent-hover);
+            box-shadow: var(--neu-raised-xs);
+            color: var(--accent-hover);
+        }
+
+        & .primary:active {
+            box-shadow: var(--neu-recessed-sm);
+        }
+
+        & .primary:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
         }
 
         & .link {
@@ -100,7 +112,12 @@ fn authorize_view_style() -> Style {
         & .link:hover {
             text-decoration: underline;
         }
-        "##
+
+        & .link:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
+        }
+    "##
     ))
     .expect("built-in component stylesheet must parse")
 }

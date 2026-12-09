@@ -374,16 +374,16 @@ fn admin_settings_style() -> Style {
             flex-direction: column;
             gap: var(--space-5);
             padding: var(--space-5);
-            border: 1px solid var(--border);
             border-radius: var(--radius-lg);
-            background: var(--surface);
+            background: var(--bg);
             box-shadow: var(--shadow);
         }
 
         & .title {
             margin: 0;
-            font-size: 1.2rem;
-            font-weight: 600;
+            font-size: 1.15rem;
+            font-weight: 500;
+            text-wrap: balance;
         }
 
         & .form {
@@ -396,19 +396,17 @@ fn admin_settings_style() -> Style {
             display: flex;
             flex-direction: column;
             gap: var(--space-3);
-            padding-top: var(--space-4);
-            border-top: 1px solid var(--hairline);
-        }
-
-        & .section > .section-title:first-child {
-            margin-top: calc(-1 * var(--space-1));
+            padding: var(--space-4);
+            border-radius: var(--radius-lg);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
         }
 
         & .section-title {
             margin: 0;
             color: var(--text);
-            font-size: 0.95rem;
-            font-weight: 600;
+            font-size: 0.9rem;
+            font-weight: 500;
             letter-spacing: 0.02em;
         }
 
@@ -436,24 +434,26 @@ fn admin_settings_style() -> Style {
 
         & .label {
             font-size: 0.9rem;
-            font-weight: 600;
+            font-weight: 500;
         }
 
         & .input {
             box-sizing: border-box;
             width: 100%;
             padding: var(--space-2) var(--space-3);
-            border: 1px solid var(--border);
+            border: 0;
             border-radius: var(--radius);
-            background: var(--surface-raised);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed);
             color: var(--text);
             font-family: inherit;
             font-size: 0.95rem;
+            transition: box-shadow 200ms ease-out;
         }
 
-        & .input:focus-visible {
-            border-color: var(--accent);
-            outline: 2px solid var(--accent-soft);
+        & .input:focus {
+            box-shadow: var(--neu-recessed-focus);
+            outline: none;
         }
 
         & .mono {
@@ -474,20 +474,20 @@ fn admin_settings_style() -> Style {
             align-items: center;
             gap: var(--space-2);
             padding: var(--space-2) var(--space-3);
-            border: 1px solid var(--hairline);
             border-radius: var(--radius);
-            background: var(--surface-raised);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             font-size: 0.85rem;
         }
 
         & .ok {
             color: var(--success);
-            font-weight: 600;
+            font-weight: 500;
         }
 
         & .off {
             color: var(--warning);
-            font-weight: 600;
+            font-weight: 500;
         }
 
         & .status-text {
@@ -499,19 +499,30 @@ fn admin_settings_style() -> Style {
         & .reauth {
             flex: none;
             padding: var(--space-1) var(--space-3);
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            background: transparent;
+            border: 0;
+            border-radius: var(--radius-sm);
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
             color: var(--accent);
             font-family: inherit;
             font-size: 0.85rem;
             cursor: pointer;
             text-decoration: none;
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
         & .reauth:hover {
-            background: var(--surface-hover);
+            box-shadow: var(--neu-raised-xs);
             color: var(--accent-hover);
+        }
+
+        & .reauth:active {
+            box-shadow: var(--neu-recessed-sm);
+        }
+
+        & .reauth:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
         }
 
         & .switch-row {
@@ -520,10 +531,15 @@ fn admin_settings_style() -> Style {
             align-items: center;
             gap: var(--space-2);
             padding: var(--space-2) var(--space-3);
-            border: 1px solid var(--border);
             border-radius: var(--radius);
-            background: var(--surface-raised);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             cursor: pointer;
+            transition: box-shadow 200ms ease-out;
+        }
+
+        & .switch-row:focus-within {
+            box-shadow: var(--neu-recessed-focus);
         }
 
         & .switch {
@@ -537,7 +553,7 @@ fn admin_settings_style() -> Style {
 
         & .switch-label {
             font-size: 0.9rem;
-            font-weight: 600;
+            font-weight: 500;
         }
 
         & .rules {
@@ -560,9 +576,9 @@ fn admin_settings_style() -> Style {
             align-items: flex-start;
             gap: var(--space-2);
             padding: var(--space-2) var(--space-3);
-            border: 1px solid var(--warning);
             border-radius: var(--radius);
-            background: var(--surface-raised);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--warning);
             font-size: 0.8rem;
             line-height: 1.5;
@@ -576,9 +592,9 @@ fn admin_settings_style() -> Style {
 
         & .saved {
             padding: var(--space-3);
-            border: 1px solid var(--success);
             border-radius: var(--radius);
-            background: var(--accent-soft);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--success);
             font-size: 0.85rem;
         }
@@ -588,9 +604,9 @@ fn admin_settings_style() -> Style {
             flex-direction: column;
             gap: var(--space-1);
             padding: var(--space-3);
-            border: 1px solid var(--warning);
             border-radius: var(--radius);
-            background: var(--surface-raised);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--warning);
             font-size: 0.85rem;
             line-height: 1.5;
@@ -598,7 +614,7 @@ fn admin_settings_style() -> Style {
 
         & .reauth-title {
             margin: 0;
-            font-weight: 600;
+            font-weight: 500;
         }
 
         & .reauth-notice p {
@@ -610,9 +626,9 @@ fn admin_settings_style() -> Style {
             flex-direction: column;
             gap: var(--space-3);
             padding: var(--space-4);
-            border: 1px solid var(--warning);
             border-radius: var(--radius);
-            background: var(--surface-raised);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
         }
 
         & .danger .section-title {
@@ -635,20 +651,34 @@ fn admin_settings_style() -> Style {
         & .secondary {
             align-self: flex-start;
             padding: var(--space-2) var(--space-4);
-            border: 1px solid var(--border);
+            border: 0;
             border-radius: var(--radius);
-            background: transparent;
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
             color: var(--text);
             font-family: inherit;
             font-size: 0.9rem;
+            font-weight: 500;
             cursor: pointer;
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
         & .secondary:hover:not(:disabled) {
-            background: var(--surface-hover);
+            box-shadow: var(--neu-raised-xs);
+            color: var(--accent);
+        }
+
+        & .secondary:active:not(:disabled) {
+            box-shadow: var(--neu-recessed-sm);
+        }
+
+        & .secondary:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
         }
 
         & .secondary:disabled {
+            box-shadow: var(--neu-recessed-sm);
             color: var(--text-faint);
             cursor: not-allowed;
         }
@@ -661,37 +691,50 @@ fn admin_settings_style() -> Style {
             bottom: 0;
             margin: 0 calc(-1 * var(--space-5)) calc(-1 * var(--space-5));
             padding: var(--space-3) var(--space-5);
-            border-top: 1px solid var(--hairline);
-            background: var(--surface);
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
+            border-radius: 0 0 var(--radius-lg) var(--radius-lg);
         }
 
         & .submit {
             padding: var(--space-2) var(--space-5);
-            border: 1px solid transparent;
+            border: 0;
             border-radius: var(--radius);
-            background: var(--accent);
-            color: var(--accent-contrast);
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
+            color: var(--accent);
             font-family: inherit;
             font-size: 0.95rem;
-            font-weight: 600;
+            font-weight: 500;
             cursor: pointer;
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
         & .submit:hover:not(:disabled) {
-            background: var(--accent-hover);
+            box-shadow: var(--neu-raised-xs);
+            color: var(--accent-hover);
+        }
+
+        & .submit:active:not(:disabled) {
+            box-shadow: var(--neu-recessed-sm);
+        }
+
+        & .submit:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
         }
 
         & .submit:disabled {
-            background: var(--surface-hover);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--text-faint);
             cursor: not-allowed;
         }
 
         & .error {
             padding: var(--space-3);
-            border: 1px solid var(--danger);
             border-radius: var(--radius);
-            background: var(--danger-soft);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--danger);
             font-size: 0.85rem;
         }
@@ -706,7 +749,7 @@ fn admin_settings_style() -> Style {
 
         & .saved-title {
             margin: 0;
-            font-weight: 600;
+            font-weight: 500;
         }
 
         & .saved-text {
@@ -726,14 +769,19 @@ fn admin_settings_style() -> Style {
         & .link {
             margin-left: var(--space-2);
             color: var(--accent);
-            font-weight: 600;
+            font-weight: 500;
             text-decoration: none;
         }
 
         & .link:hover {
             text-decoration: underline;
         }
-        "##
+
+        & .link:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
+        }
+    "##
     ))
     .expect("built-in component stylesheet must parse")
 }

@@ -57,23 +57,29 @@ fn theme_toggle_style() -> Style {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        width: 32px;
-        height: 32px;
+        width: 2.25rem;
+        height: 2.25rem;
         padding: 0;
-        border: 1px solid var(--border);
-        border-radius: var(--radius);
-        background: var(--surface-raised);
+        border: 0;
+        border-radius: var(--radius-sm);
+        background: var(--bg);
+        box-shadow: var(--neu-raised-sm);
         color: var(--muted);
         cursor: pointer;
+        transition: box-shadow 200ms ease-out, color 200ms ease-out;
 
         &:hover {
-            background: var(--surface-hover);
-            color: var(--text);
+            box-shadow: var(--neu-raised-xs);
+            color: var(--accent);
+        }
+
+        &:active {
+            box-shadow: var(--neu-recessed-sm);
         }
 
         &:focus-visible {
             outline: 2px solid var(--accent);
-            outline-offset: 1px;
+            outline-offset: 2px;
         }
 
         & svg {
@@ -103,6 +109,28 @@ fn apply_theme_attribute(theme: Theme) {
             let _ = element.set_attribute("data-theme", value);
         }
     }
+}
+
+/// Keeps `<meta name="theme-color">` equal to the painted base colour: the
+/// dark default's value is in the HTML head, the pre-paint script flips it
+/// for a remembered light theme, and this flips it on every click after.
+fn sync_theme_color(theme: Theme) {
+    let Some(meta) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| {
+            document
+                .query_selector("meta[name=\"theme-color\"]")
+                .ok()
+                .flatten()
+        })
+    else {
+        return;
+    };
+    let value = match theme {
+        Theme::Dark => "#2b2e35",
+        Theme::Light => "#ededed",
+    };
+    let _ = meta.set_attribute("content", value);
 }
 
 /// The moon shown in the dark state (the old component's `Moon`, verbatim)
@@ -146,6 +174,7 @@ pub fn theme_toggle() -> Html {
             let next = next_theme(*theme);
             theme.set(next);
             apply_theme_attribute(next);
+            sync_theme_color(next);
             write_theme(next, Some(&BrowserStorage));
         })
     };

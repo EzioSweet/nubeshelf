@@ -82,8 +82,7 @@ fn audio_bar_style() -> Style {
             align-items: center;
             gap: var(--space-3);
             padding: var(--space-2) var(--space-4);
-            border-top: 1px solid var(--border);
-            background: var(--surface);
+            background: var(--bg);
             box-shadow: var(--shadow);
         }
 
@@ -101,13 +100,15 @@ fn audio_bar_style() -> Style {
         & .download {
             flex: none;
             padding: var(--space-1) var(--space-3);
-            border: 1px solid var(--border);
+            border: 0;
             border-radius: var(--radius);
-            background: transparent;
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
             color: var(--muted);
             font-family: inherit;
             font-size: 0.85rem;
             cursor: pointer;
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
         & .download {
@@ -117,8 +118,7 @@ fn audio_bar_style() -> Style {
 
         & .play {
             min-width: 2.5rem;
-            border-color: var(--accent);
-            background: var(--accent-soft);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--accent);
             font-size: 1rem;
         }
@@ -126,8 +126,25 @@ fn audio_bar_style() -> Style {
         & .play:hover,
         & .close:hover,
         & .download:hover {
-            background: var(--surface-hover);
+            box-shadow: var(--neu-raised-xs);
             color: var(--text);
+        }
+
+        & .play:hover {
+            color: var(--accent-hover);
+        }
+
+        & .play:active,
+        & .close:active,
+        & .download:active {
+            box-shadow: var(--neu-recessed-sm);
+        }
+
+        & .play:focus-visible,
+        & .close:focus-visible,
+        & .download:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
         }
 
         & .time {
@@ -137,6 +154,7 @@ fn audio_bar_style() -> Style {
             font-family: var(--font-mono);
             font-size: 0.8rem;
             text-align: center;
+            font-variant-numeric: tabular-nums;
         }
 
         & .seek {
@@ -145,7 +163,8 @@ fn audio_bar_style() -> Style {
             height: 4px;
             margin: 0 var(--space-2);
             appearance: none;
-            background: var(--track);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             border-radius: var(--radius-pill);
             cursor: pointer;
         }
@@ -155,12 +174,19 @@ fn audio_bar_style() -> Style {
             opacity: 0.5;
         }
 
+        & .seek:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 4px;
+        }
+
         & .seek::-webkit-slider-thumb {
             width: 12px;
             height: 12px;
             appearance: none;
+            border: 0;
             background: var(--accent);
             border-radius: var(--radius-pill);
+            box-shadow: var(--neu-raised-sm);
         }
 
         & .seek::-moz-range-thumb {
@@ -169,6 +195,7 @@ fn audio_bar_style() -> Style {
             border: 0;
             background: var(--accent);
             border-radius: var(--radius-pill);
+            box-shadow: var(--neu-raised-sm);
         }
 
         & .error {
@@ -176,7 +203,7 @@ fn audio_bar_style() -> Style {
             color: var(--danger);
             font-size: 0.8rem;
         }
-        "##
+    "##
     ))
     .expect("built-in component stylesheet must parse")
 }

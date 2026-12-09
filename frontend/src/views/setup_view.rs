@@ -302,16 +302,16 @@ fn setup_view_style() -> Style {
             width: 100%;
             max-width: 640px;
             padding: var(--space-5);
-            border: 1px solid var(--border);
             border-radius: var(--radius-lg);
-            background: var(--surface);
+            background: var(--bg);
             box-shadow: var(--shadow);
         }
 
         & .title {
             margin: 0 0 var(--space-1);
-            font-size: 1.35rem;
-            font-weight: 600;
+            font-size: 1.2rem;
+            font-weight: 500;
+            text-wrap: balance;
         }
 
         & .subtitle {
@@ -351,7 +351,7 @@ fn setup_view_style() -> Style {
 
         & .label {
             font-size: 0.9rem;
-            font-weight: 600;
+            font-weight: 500;
         }
 
         & .optional {
@@ -364,18 +364,20 @@ fn setup_view_style() -> Style {
             box-sizing: border-box;
             width: 100%;
             padding: var(--space-2) var(--space-3);
-            border: 1px solid var(--border);
+            border: 0;
             border-radius: var(--radius);
-            background: var(--surface-raised);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed);
             color: var(--text);
             font-family: inherit;
             font-size: 0.95rem;
+            transition: box-shadow 200ms ease-out;
         }
 
-        & .input:focus-visible,
-        & .select:focus-visible {
-            border-color: var(--accent);
-            outline: 2px solid var(--accent-soft);
+        & .input:focus,
+        & .select:focus {
+            box-shadow: var(--neu-recessed-focus);
+            outline: none;
         }
 
         & .mono {
@@ -399,7 +401,7 @@ fn setup_view_style() -> Style {
         & .link {
             margin-left: var(--space-2);
             color: var(--accent);
-            font-weight: 600;
+            font-weight: 500;
             text-decoration: none;
         }
 
@@ -409,7 +411,7 @@ fn setup_view_style() -> Style {
 
         & .link-inline {
             color: var(--accent);
-            font-weight: 600;
+            font-weight: 500;
             text-decoration: none;
         }
 
@@ -427,33 +429,47 @@ fn setup_view_style() -> Style {
         & .submit,
         & .authorize {
             padding: var(--space-2) var(--space-5);
-            border: 1px solid transparent;
+            border: 0;
             border-radius: var(--radius);
-            background: var(--accent);
-            color: var(--accent-contrast);
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
+            color: var(--accent);
             font-family: inherit;
             font-size: 0.95rem;
-            font-weight: 600;
+            font-weight: 500;
             text-decoration: none;
             cursor: pointer;
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
         & .submit:hover:not(:disabled),
         & .authorize:hover {
-            background: var(--accent-hover);
+            box-shadow: var(--neu-raised-xs);
+            color: var(--accent-hover);
+        }
+
+        & .submit:active:not(:disabled),
+        & .authorize:active {
+            box-shadow: var(--neu-recessed-sm);
+        }
+
+        & .submit:focus-visible,
+        & .authorize:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
         }
 
         & .submit:disabled {
-            background: var(--surface-hover);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--text-faint);
             cursor: not-allowed;
         }
 
         & .error {
             padding: var(--space-3);
-            border: 1px solid var(--danger);
             border-radius: var(--radius);
-            background: var(--danger-soft);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--danger);
             font-size: 0.9rem;
         }
@@ -464,15 +480,15 @@ fn setup_view_style() -> Style {
             gap: var(--space-3);
             margin-top: var(--space-4);
             padding: var(--space-4);
-            border: 1px solid var(--success);
             border-radius: var(--radius);
-            background: var(--accent-soft);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed);
         }
 
         & .saved-title {
             margin: 0;
             color: var(--success);
-            font-weight: 600;
+            font-weight: 500;
         }
 
         & .saved-text {
@@ -480,7 +496,7 @@ fn setup_view_style() -> Style {
             color: var(--muted);
             font-size: 0.85rem;
         }
-        "##
+    "##
     ))
     .expect("built-in component stylesheet must parse")
 }

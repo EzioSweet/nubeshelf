@@ -41,12 +41,14 @@ use std::rc::Rc;
 
 use stylist::css;
 use stylist::Style;
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
 use yew_router::prelude::*;
 
 use crate::api::AUTH_START_PATH;
 use crate::lib::path::{child_path, normalize_drive_path, parent_path};
+use crate::lib::search::{filter_items, should_focus_search};
 use crate::lib::sort::{SortBy, SortDir};
 use crate::lib::theme::{StorageError, StorageLike};
 use crate::lib::view_mode::{read_view_mode, write_view_mode, ViewMode};
@@ -148,6 +150,14 @@ fn default_dir(by: SortBy) -> SortDir {
 /// locked subtree by any exit (返回上级, a breadcrumb, back) clears it, so a
 /// stale failure never resurrects on the next lock modal; staying locked
 /// keeps it for the visitor to read.
+/// Whether an overlay covering the listing (the file preview, or the
+/// lock modal) owns the keyboard: `/` must not focus the search box
+/// hidden underneath it, or typing would silently filter the listing
+/// behind the overlay.
+fn search_blocked_by_overlay(preview_active: bool, locked: bool) -> bool {
+    preview_active || locked
+}
+
 fn unlock_error_after_lock_change(locked_at: Option<&str>, error: &str) -> String {
     if locked_at.is_none() {
         String::new()
@@ -166,29 +176,39 @@ fn mode_toggle_style() -> Style {
     Style::new(css!(
         r##"
         display: inline-flex;
-        border: 1px solid var(--border);
+        gap: var(--space-1);
+        padding: var(--space-1);
         border-radius: var(--radius);
-        overflow: hidden;
+        background: var(--bg);
+        box-shadow: var(--neu-recessed-sm);
 
         & .mode,
         & .mode-active {
             padding: var(--space-1) var(--space-3);
             border: 0;
-            background: var(--surface);
+            border-radius: var(--radius-sm);
+            background: transparent;
             color: var(--muted);
             font-family: inherit;
             font-size: 0.85rem;
             cursor: pointer;
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
         & .mode-active {
-            background: var(--accent-soft);
-            color: var(--text);
-            font-weight: 600;
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
+            color: var(--accent);
+            font-weight: 500;
         }
 
         & .mode:hover {
-            background: var(--surface-hover);
+            color: var(--text);
+        }
+
+        & .mode:active,
+        & .mode-active:active {
+            box-shadow: var(--neu-recessed-sm);
         }
 
         & .mode:focus-visible,
@@ -239,6 +259,10 @@ fn browser_view_style() -> Style {
         flex: 1;
         flex-direction: column;
         gap: var(--space-3);
+        width: 100%;
+        max-width: 67.5rem;
+        margin: 0 auto;
+        box-sizing: border-box;
         padding: var(--space-4);
 
         & .crumbs {
@@ -253,7 +277,49 @@ fn browser_view_style() -> Style {
             align-items: center;
             justify-content: space-between;
             padding-bottom: var(--space-3);
-            border-bottom: 1px solid var(--hairline);
+        }
+
+        & .search {
+            display: inline-flex;
+            flex: 1;
+            align-items: center;
+            gap: var(--space-2);
+            min-width: 12rem;
+            max-width: 24rem;
+        }
+
+        & .search-label {
+            color: var(--muted);
+            font-size: 0.85rem;
+        }
+
+        & .search-input {
+            flex: 1;
+            min-width: 0;
+            padding: var(--space-2) var(--space-3);
+            border: 0;
+            border-radius: var(--radius-pill);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed);
+            color: var(--text);
+            font-family: inherit;
+            font-size: 0.85rem;
+            transition: box-shadow 200ms ease-out;
+        }
+
+        & .search-input:focus,
+        & .search-input:focus-visible {
+            box-shadow: var(--neu-recessed-focus);
+        }
+
+        & .search-input::placeholder {
+            color: var(--text-faint);
+        }
+
+        & .count {
+            color: var(--muted);
+            font-size: 0.75rem;
+            font-variant-numeric: tabular-nums;
         }
 
         & .sort {
@@ -270,19 +336,44 @@ fn browser_view_style() -> Style {
         & .sort-select,
         & .dir {
             padding: var(--space-1) var(--space-2);
-            border: 1px solid var(--border);
-            border-radius: var(--radius-sm);
-            background: var(--surface-raised);
+            border: 0;
+            border-radius: var(--radius-pill);
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
             color: var(--text);
             font-family: inherit;
             font-size: 0.85rem;
             cursor: pointer;
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
+        }
+
+        & .sort-select:hover,
+        & .dir:hover {
+            box-shadow: var(--neu-raised-xs);
+        }
+
+        & .dir:active {
+            box-shadow: var(--neu-recessed-sm);
         }
 
         & .sort-select:focus-visible,
         & .dir:focus-visible {
             outline: 2px solid var(--accent);
-            outline-offset: 1px;
+            outline-offset: 2px;
+        }
+
+        /* The 2000-item cap notice. `FileList` renders the same line for
+           the listing it owns; this copy exists for the states that
+           replace the listing (search-empty), so the cap is never hidden
+           exactly when a no-match would misread as "the file is absent". */
+        & .banner {
+            margin: 0 0 var(--space-3);
+            padding: var(--space-2) var(--space-3);
+            border-radius: var(--radius-sm);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
+            color: var(--warning);
+            font-size: 0.85rem;
         }
 
         /* --- states that replace the listing --- */
@@ -292,16 +383,17 @@ fn browser_view_style() -> Style {
             gap: var(--space-2);
             align-items: flex-start;
             padding: var(--space-5);
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            background: var(--surface);
+            border-radius: var(--radius-lg);
+            background: var(--bg);
+            box-shadow: var(--neu-raised);
         }
 
         & .state-title {
             margin: 0;
             color: var(--text);
             font-size: 1rem;
-            font-weight: 600;
+            font-weight: 500;
+            text-wrap: balance;
         }
 
         & .state-text {
@@ -325,18 +417,30 @@ fn browser_view_style() -> Style {
 
         & .action {
             padding: var(--space-1) var(--space-3);
-            border: 1px solid var(--border);
+            border: 0;
             border-radius: var(--radius);
-            background: var(--surface-raised);
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
             color: var(--text);
             font-family: inherit;
             font-size: 0.85rem;
             text-decoration: none;
             cursor: pointer;
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
         & .action:hover {
-            background: var(--surface-hover);
+            box-shadow: var(--neu-raised-xs);
+            color: var(--accent);
+        }
+
+        & .action:active {
+            box-shadow: var(--neu-recessed-sm);
+        }
+
+        & .action:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
         }
 
         /* The previous listing, kept on screen (and dimmed) while the next one is in flight. */
@@ -368,6 +472,79 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
     let sort_sel = use_state_eq(|| (SortBy::Name, SortDir::Asc));
     let unlock_busy = use_state_eq(|| false);
     let unlock_error = use_state_eq(String::new);
+    // The toolbar search box: local state over this directory's already
+    // loaded items (see `lib::search`), cleared whenever the directory
+    // itself changes — it filters here, it does not follow the visitor.
+    let query = use_state_eq(String::new);
+
+    {
+        let query = query.clone();
+        use_effect_with(drive_path.clone(), move |_| {
+            query.set(String::new());
+            || {}
+        });
+    }
+
+    // `/` focuses the search box from anywhere in the listing — except
+    // inside a field the visitor is typing in, where the slash is text,
+    // and except under the preview/lock overlay, which owns the keyboard
+    // (focusing the hidden input would silently filter behind it).
+    // Modifier chords (Ctrl/Cmd+/…) keep their browser meaning.
+    let overlay_active = {
+        let snapshot = store.state();
+        let preview_query = location
+            .as_ref()
+            .and_then(|location| preview_path_from_query(location.query_str()));
+        search_blocked_by_overlay(
+            preview_to_show(&snapshot, preview_query, &drive_path).is_some(),
+            snapshot.locked_at.is_some(),
+        )
+    };
+    {
+        use_effect_with(overlay_active, move |active| {
+            let callback = Closure::wrap(Box::new(move |event: web_sys::KeyboardEvent| {
+                if event.ctrl_key() || event.meta_key() || event.alt_key() {
+                    return;
+                }
+                let editable = event
+                    .target()
+                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                    .map(|el| {
+                        matches!(el.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT")
+                            || el.get_attribute("contenteditable").is_some()
+                    })
+                    .unwrap_or(false);
+                if should_focus_search(&event.key(), editable) {
+                    event.prevent_default();
+                    if let Some(input) = web_sys::window()
+                        .and_then(|w| w.document())
+                        .and_then(|d| d.get_element_by_id("fileSearch"))
+                    {
+                        if let Ok(el) = input.dyn_into::<web_sys::HtmlElement>() {
+                            let _ = el.focus();
+                        }
+                    }
+                }
+            }) as Box<dyn FnMut(web_sys::KeyboardEvent)>);
+            let target: Option<web_sys::EventTarget> = if *active {
+                None
+            } else {
+                web_sys::window().map(|w| w.unchecked_into())
+            };
+            if let Some(target) = &target {
+                let _ = target
+                    .add_event_listener_with_callback("keydown", callback.as_ref().unchecked_ref());
+            }
+            move || {
+                if let Some(target) = &target {
+                    let _ = target.remove_event_listener_with_callback(
+                        "keydown",
+                        callback.as_ref().unchecked_ref(),
+                    );
+                }
+            }
+        });
+    }
 
     // The route splat is the one loading source: folder clicks, back/forward,
     // refresh and deep links all re-run this effect with the same value.
@@ -424,6 +601,11 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
 
     let state = store.state();
     let (sort_by, sort_dir) = *sort_sel;
+
+    // The listing as filtered by the toolbar search (see `lib::search`):
+    // a blank query is the listing itself, in the store's sort order.
+    let visible_items = filter_items(&state.items, &query);
+    let searching = !query.trim().is_empty();
 
     // Clear a stale unlock failure the moment the lock itself leaves, by
     // whichever exit — the submit path clears at attempt time, but a
@@ -531,6 +713,22 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
             };
             apply_sort(sort_by, next);
         })
+    };
+
+    let on_search_input = {
+        let query = query.clone();
+        Callback::from(move |event: InputEvent| {
+            if let Some(input) = event
+                .target()
+                .and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok())
+            {
+                query.set(input.value());
+            }
+        })
+    };
+    let on_clear_search = {
+        let query = query.clone();
+        Callback::from(move |_| query.set(String::new()))
     };
 
     let on_reload = {
@@ -671,10 +869,37 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
                 html! { <p class="state-text">{ "此目录已加锁，请在浮层中输入口令。" }</p> }
             } else if state.loading && state.items.is_empty() {
                 html! { <p class="state-text">{ "加载中…" }</p> }
+            } else if searching && visible_items.is_empty() {
+                // The directory has entries; the filter does not. Say so,
+                // and offer the way back (clearing) right there. The cap
+                // banner rides along: on a truncated listing the search
+                // only ever saw the loaded prefix, and hiding that would
+                // misread a no-match as "the file is not there".
+                let banner = if state.truncated {
+                    html! { <p class="banner" role="status">{ "仅显示前 2000 项" }</p> }
+                } else {
+                    Html::default()
+                };
+                html! {
+                    <>
+                        { banner }
+                        <div class="state">
+                            <p class="state-title">{ "没有匹配的文件或目录" }</p>
+                            <p class="state-body">
+                                { "当前目录下未找到包含该关键词的资源，请尝试更换关键词。" }
+                            </p>
+                            <div class="actions">
+                                <button class="action" type="button" onclick={on_clear_search.clone()}>
+                                    { "清除搜索条件" }
+                                </button>
+                            </div>
+                        </div>
+                    </>
+                }
             } else {
                 html! {
                     <crate::components::file_list::FileList
-                        items={state.items.clone()}
+                        items={visible_items.clone()}
                         dir={state.path.clone()}
                         mode={*mode}
                         truncated={state.truncated}
@@ -741,6 +966,25 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
             </div>
 
             <div class="toolbar">
+                <div class="search">
+                    <label class="search-label" for="fileSearch">{ "搜索" }</label>
+                    <input
+                        id="fileSearch"
+                        class="search-input"
+                        type="search"
+                        name="q"
+                        autocomplete="off"
+                        spellcheck="false"
+                        placeholder="搜索当前目录文件名…"
+                        value={(*query).clone()}
+                        oninput={on_search_input}
+                    />
+                </div>
+                if searching {
+                    <span class="count" role="status">
+                        { format!("筛选出 {} 项", visible_items.len()) }
+                    </span>
+                }
                 <ViewModeToggle mode={*mode} on_change={choose_mode} />
 
                 <div class="sort">
@@ -781,6 +1025,14 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_shortcut_blocked_behind_overlay_or_lock() {
+        assert!(!search_blocked_by_overlay(false, false));
+        assert!(search_blocked_by_overlay(true, false));
+        assert!(search_blocked_by_overlay(false, true));
+        assert!(search_blocked_by_overlay(true, true));
+    }
 
     #[test]
     fn unlock_error_cleared_when_lock_leaves() {

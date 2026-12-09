@@ -22,7 +22,9 @@ pub use client::{
     api_url, get_config, get_me, parse_error_body, request, request_text, ApiError, Method,
     OkResponse,
 };
-pub use preview::{download_url, preview_url, raw_text, stream_url, thumb_url};
+pub use preview::{
+    absolute_download_url, download_url, preview_url, raw_text, stream_url, thumb_url,
+};
 pub use settings::{
     build_settings_payload, credential_changes, get_settings, is_blank, is_known_mode,
     put_settings, settings_form_from_view, CredentialField, SettingsForm, SettingsPayload,

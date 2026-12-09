@@ -230,16 +230,16 @@ fn admin_login_style() -> Style {
         flex-direction: column;
         gap: var(--space-4);
         padding: var(--space-5);
-        border: 1px solid var(--border);
         border-radius: var(--radius-lg);
-        background: var(--surface);
+        background: var(--bg);
         box-shadow: var(--shadow);
         align-self: center;
 
         & .title {
             margin: 0;
-            font-size: 1.2rem;
-            font-weight: 600;
+            font-size: 1.15rem;
+            font-weight: 500;
+            text-wrap: balance;
         }
 
         & .hint {
@@ -257,54 +257,68 @@ fn admin_login_style() -> Style {
 
         & .label {
             font-size: 0.9rem;
-            font-weight: 600;
+            font-weight: 500;
         }
 
         & .input {
             box-sizing: border-box;
             width: 100%;
             padding: var(--space-2) var(--space-3);
-            border: 1px solid var(--border);
+            border: 0;
             border-radius: var(--radius);
-            background: var(--surface-raised);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed);
             color: var(--text);
             font-family: var(--font-mono);
             font-size: 1rem;
+            transition: box-shadow 200ms ease-out;
         }
 
-        & .input:focus-visible {
-            border-color: var(--accent);
-            outline: 2px solid var(--accent-soft);
+        & .input:focus {
+            box-shadow: var(--neu-recessed-focus);
+            outline: none;
         }
 
         & .submit {
             align-self: flex-start;
             padding: var(--space-2) var(--space-5);
-            border: 1px solid transparent;
+            border: 0;
             border-radius: var(--radius);
-            background: var(--accent);
-            color: var(--accent-contrast);
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
+            color: var(--accent);
             font-family: inherit;
             font-size: 0.95rem;
-            font-weight: 600;
+            font-weight: 500;
             cursor: pointer;
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
         & .submit:hover:not(:disabled) {
-            background: var(--accent-hover);
+            box-shadow: var(--neu-raised-xs);
+            color: var(--accent-hover);
+        }
+
+        & .submit:active:not(:disabled) {
+            box-shadow: var(--neu-recessed-sm);
+        }
+
+        & .submit:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
         }
 
         & .submit:disabled {
-            background: var(--surface-hover);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--text-faint);
             cursor: not-allowed;
         }
 
         & .error {
             padding: var(--space-3);
-            border: 1px solid var(--danger);
             border-radius: var(--radius);
-            background: var(--danger-soft);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--danger);
             font-size: 0.9rem;
         }
@@ -319,7 +333,7 @@ fn admin_login_style() -> Style {
         & .link {
             margin-left: var(--space-2);
             color: var(--accent);
-            font-weight: 600;
+            font-weight: 500;
             text-decoration: none;
         }
 
@@ -327,14 +341,20 @@ fn admin_login_style() -> Style {
             text-decoration: underline;
         }
 
+        & .link:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
+        }
+
         & .code {
             padding: 0 var(--space-1);
             border-radius: var(--radius-sm);
-            background: var(--surface-raised);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             font-family: var(--font-mono);
             font-size: 0.85rem;
         }
-        "##
+    "##
     ))
     .expect("built-in component stylesheet must parse")
 }

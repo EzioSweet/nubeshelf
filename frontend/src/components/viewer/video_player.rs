@@ -88,23 +88,25 @@ fn video_player_style() -> Style {
             background: var(--bg);
         }
 
+        /* Media letterbox stays black in both themes: the one deliberate
+           non-token surface, like the QR code's white. */
         & .player {
             width: 100%;
             height: 100%;
             min-height: 0;
-            background: var(--bg);
+            background: #000000;
         }
 
         & .error {
             margin: 0;
             padding: var(--space-4);
-            border: 1px solid var(--danger);
             border-radius: var(--radius);
-            background: var(--danger-soft);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--danger);
             font-size: 0.9rem;
         }
-        "##
+    "##
     ))
     .expect("built-in component stylesheet must parse")
 }

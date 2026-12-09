@@ -27,8 +27,13 @@ pub struct BreadcrumbProps {
 fn breadcrumb_style() -> Style {
     Style::new(css!(
         r##"
+        display: inline-flex;
+        max-width: 100%;
         min-width: 0;
-        overflow: hidden;
+        padding: var(--space-1) var(--space-2);
+        border-radius: var(--radius);
+        background: var(--bg);
+        box-shadow: var(--neu-raised-sm);
 
         & .list {
             display: flex;
@@ -56,11 +61,11 @@ fn breadcrumb_style() -> Style {
             white-space: nowrap;
             overflow: hidden;
             text-overflow: ellipsis;
+            transition: color 200ms ease-out;
         }
 
         & .link:hover {
-            background: var(--surface-hover);
-            color: var(--text);
+            color: var(--accent);
         }
 
         & .link:focus-visible {
@@ -68,12 +73,15 @@ fn breadcrumb_style() -> Style {
             outline-offset: 1px;
         }
 
-        /* The directory on screen: same shape as a link, no affordance to click. */
+        /* The directory on screen: pressed into the bar, no affordance to click. */
         & .current {
             max-width: 16rem;
             padding: var(--space-1) var(--space-2);
+            border-radius: var(--radius-sm);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--text);
-            font-weight: 600;
+            font-weight: 500;
             white-space: nowrap;
             overflow: hidden;
             text-overflow: ellipsis;
@@ -82,7 +90,7 @@ fn breadcrumb_style() -> Style {
         & .sep {
             color: var(--text-faint);
         }
-        "##
+    "##
     ))
     .expect("built-in component stylesheet must parse")
 }

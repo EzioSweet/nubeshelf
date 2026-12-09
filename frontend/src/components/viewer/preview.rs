@@ -110,6 +110,14 @@ pub fn viewer_for_path(path: &str) -> ViewerKind {
     viewer_by_extension(display_name(path))
 }
 
+/// Whether the path names a Markdown document (`.md` / `.markdown`, any
+/// case) — the only text previews that offer a rendered/raw toggle. The
+/// check is on the final component, so `notes.md.bak` does not qualify.
+pub fn is_markdown_path(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
 /// The listing entry a preview path names, if this directory holds it.
 ///
 /// Matched by **name**, not `Item.id` (a Graph identifier, never a drive
@@ -427,6 +435,17 @@ mod tests {
         assert_eq!(viewer_label(ViewerKind::Audio), "音频");
         assert_eq!(viewer_label(ViewerKind::Pdf), "PDF");
         assert_eq!(viewer_label(ViewerKind::Text), "文本");
+    }
+
+    #[test]
+    fn markdown_path_detection() {
+        assert!(is_markdown_path("/docs/README.md"));
+        assert!(is_markdown_path("/docs/NOTES.MD"));
+        assert!(is_markdown_path("guide.markdown"));
+        assert!(!is_markdown_path("/docs/readme.md.bak"));
+        assert!(!is_markdown_path("/docs/readme.mdx"));
+        assert!(!is_markdown_path("/docs/plain.txt"));
+        assert!(!is_markdown_path("/docs/"));
     }
 
     #[test]

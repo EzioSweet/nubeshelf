@@ -164,9 +164,15 @@ async fn file_list_grid_list_empty_and_truncated_notice() {
 fn thumb_swap_harness() -> Html {
     let swapped = use_state_eq(|| false);
     let items = if *swapped {
-        vec![item("b.png", ItemKind::Image), item("a.png", ItemKind::Image)]
+        vec![
+            item("b.png", ItemKind::Image),
+            item("a.png", ItemKind::Image),
+        ]
     } else {
-        vec![item("a.png", ItemKind::Image), item("b.png", ItemKind::Image)]
+        vec![
+            item("a.png", ItemKind::Image),
+            item("b.png", ItemKind::Image),
+        ]
     };
     let on_open = Callback::from(|_: Item| {});
     let on_swap = {
@@ -197,16 +203,29 @@ async fn failed_thumbnail_does_not_stick_to_the_next_item_at_that_position() {
     ticks(10).await;
 
     let imgs = thumb_imgs(&root);
-    assert_eq!(imgs.len(), 2, "both cards start with a thumbnail: {}", root.text_content().unwrap_or_default());
+    assert_eq!(
+        imgs.len(),
+        2,
+        "both cards start with a thumbnail: {}",
+        root.text_content().unwrap_or_default()
+    );
     let first_src = imgs[0].get_attribute("src").unwrap_or_default();
-    assert!(first_src.contains("a.png"), "first card is a.png: {first_src}");
+    assert!(
+        first_src.contains("a.png"),
+        "first card is a.png: {first_src}"
+    );
 
     // a.png's thumbnail fails: its card falls back to the icon.
-    imgs[0].dispatch_event(&web_sys::Event::new("error").unwrap()).unwrap();
+    imgs[0]
+        .dispatch_event(&web_sys::Event::new("error").unwrap())
+        .unwrap();
     ticks(10).await;
     let imgs = thumb_imgs(&root);
     assert_eq!(imgs.len(), 1, "failed thumb must fall back to the icon");
-    assert!(imgs[0].get_attribute("src").unwrap_or_default().contains("b.png"));
+    assert!(imgs[0]
+        .get_attribute("src")
+        .unwrap_or_default()
+        .contains("b.png"));
 
     // b.png moves into a.png's old position (first card). The failure must
     // stay with a.png, not stick to the position: b.png keeps its thumbnail.
@@ -220,7 +239,10 @@ async fn failed_thumbnail_does_not_stick_to_the_next_item_at_that_position() {
     // [切换顺序, first card, second card]
     let first_card: web_sys::Element = buttons.item(1).unwrap().dyn_into().unwrap();
     assert!(
-        first_card.text_content().unwrap_or_default().contains("b.png"),
+        first_card
+            .text_content()
+            .unwrap_or_default()
+            .contains("b.png"),
         "first card after the swap must be b.png: {}",
         first_card.text_content().unwrap_or_default()
     );
@@ -229,7 +251,10 @@ async fn failed_thumbnail_does_not_stick_to_the_next_item_at_that_position() {
         .unwrap()
         .expect("b.png must keep its thumbnail after moving into a.png's position");
     let src = thumb.get_attribute("src").unwrap_or_default();
-    assert!(src.contains("b.png"), "surviving thumb must be b.png's: {src}");
+    assert!(
+        src.contains("b.png"),
+        "surviving thumb must be b.png's: {src}"
+    );
 }
 
 /// A harness supplying the mode state the real toggle reports back through.
@@ -519,5 +544,170 @@ async fn browser_sort_select_displays_state_default() {
         "name",
         "sort select must display the state value immediately after mount"
     );
-    assert_eq!(select.selected_index(), 0, "first sort option must be selected");
+    assert_eq!(
+        select.selected_index(),
+        0,
+        "first sort option must be selected"
+    );
+}
+
+/// Fetch stub for a truncated listing: one item, `truncated: true`.
+/// Installed per-test and restored afterwards so later suites in the same
+/// page keep seeing the real (failing) network.
+const LIST_STUB_BODY: &str = r#"
+const url = typeof input === 'string' ? input : input.url;
+(window.__listUrls = window.__listUrls || []).push(String(url));
+if (String(url).indexOf('/api/list') !== -1) {
+  return Promise.resolve(new Response(JSON.stringify({ path: '/', locked: false, lockedAt: null, truncated: true, items: [{ id: '1', name: 'alpha.txt', kind: 'file', size: 1, modified: null, progress: null }] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+}
+return Promise.resolve(new Response(JSON.stringify({ error: { code: 'not_found', message: 'nope' } }), { status: 404, headers: { 'Content-Type': 'application/json' } }));
+"#;
+
+/// Sleeps for `ms` of real time (a macrotask), so network fetches settle.
+async fn sleep_ms(ms: i32) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::task::{Poll, Waker};
+    use wasm_bindgen::JsCast;
+    struct State {
+        done: bool,
+        waker: Option<Waker>,
+    }
+    let state = Rc::new(RefCell::new(State {
+        done: false,
+        waker: None,
+    }));
+    let timer_state = state.clone();
+    let on_timeout = wasm_bindgen::closure::Closure::once(move || {
+        let mut state = timer_state.borrow_mut();
+        state.done = true;
+        if let Some(waker) = state.waker.take() {
+            waker.wake();
+        }
+    });
+    web_sys::window()
+        .unwrap()
+        .set_timeout_with_callback_and_timeout_and_arguments_0(
+            on_timeout.as_ref().unchecked_ref(),
+            ms,
+        )
+        .unwrap();
+    on_timeout.forget();
+    futures_util::future::poll_fn(move |cx| {
+        if state.borrow().done {
+            Poll::Ready(())
+        } else {
+            state.borrow_mut().waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+fn install_list_stub() {
+    let window = web_sys::window().unwrap();
+    let global = js_sys::global();
+    let ctor: js_sys::Function =
+        js_sys::Reflect::get(&global, &wasm_bindgen::JsValue::from("Function"))
+            .unwrap()
+            .dyn_into()
+            .unwrap();
+    let args = js_sys::Array::new();
+    args.push(&wasm_bindgen::JsValue::from("input"));
+    args.push(&wasm_bindgen::JsValue::from("init"));
+    args.push(&wasm_bindgen::JsValue::from(LIST_STUB_BODY));
+    let fetch_fn = js_sys::Reflect::construct(&ctor, &args).unwrap();
+    let original = js_sys::Reflect::get(
+        window.unchecked_ref(),
+        &wasm_bindgen::JsValue::from("fetch"),
+    )
+    .unwrap();
+    js_sys::Reflect::set(
+        window.unchecked_ref(),
+        &wasm_bindgen::JsValue::from("__origFetch"),
+        &original,
+    )
+    .unwrap();
+    js_sys::Reflect::set(
+        window.unchecked_ref(),
+        &wasm_bindgen::JsValue::from("fetch"),
+        &fetch_fn,
+    )
+    .unwrap();
+}
+
+fn restore_fetch() {
+    let window = web_sys::window().unwrap();
+    let original = js_sys::Reflect::get(
+        window.unchecked_ref(),
+        &wasm_bindgen::JsValue::from("__origFetch"),
+    )
+    .unwrap();
+    js_sys::Reflect::set(
+        window.unchecked_ref(),
+        &wasm_bindgen::JsValue::from("fetch"),
+        &original,
+    )
+    .unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn search_empty_state_keeps_truncated_banner() {
+    install_list_stub();
+    let root = root_with_id("browser-search-banner-root");
+    let _handle = yew::Renderer::<BrowserViewHarness>::with_root(root.clone().into()).render();
+
+    // Wait for the toolbar search box (the listing fetch settles behind it).
+    let mut input: Option<web_sys::HtmlInputElement> = None;
+    for _ in 0..100 {
+        if let Some(el) = root.query_selector("#fileSearch").unwrap() {
+            input = Some(el.dyn_into().unwrap());
+            break;
+        }
+        ticks(5).await;
+    }
+    let input = input.expect("search input never rendered");
+    // The stubbed listing settles on macrotasks; wait for the item itself.
+    for _ in 0..200 {
+        if root
+            .text_content()
+            .unwrap_or_default()
+            .contains("alpha.txt")
+        {
+            break;
+        }
+        sleep_ms(10).await;
+    }
+    let loaded = root.text_content().unwrap_or_default();
+    assert!(
+        loaded.contains("alpha.txt"),
+        "stubbed listing never landed: {loaded}"
+    );
+
+    // A query with no matches in the loaded (truncated) prefix.
+    input.set_value("zzz-no-match");
+    input
+        .dispatch_event(&web_sys::Event::new("input").unwrap())
+        .unwrap();
+    for _ in 0..200 {
+        if root
+            .text_content()
+            .unwrap_or_default()
+            .contains("没有匹配的文件或目录")
+        {
+            break;
+        }
+        sleep_ms(10).await;
+    }
+    let text = root.text_content().unwrap_or_default();
+    restore_fetch();
+
+    assert!(
+        text.contains("没有匹配的文件或目录"),
+        "search-empty state missing: {text}"
+    );
+    assert!(
+        text.contains("仅显示前 2000 项"),
+        "truncated banner must coexist with the search-empty state: {text}"
+    );
 }

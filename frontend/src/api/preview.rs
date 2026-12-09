@@ -36,6 +36,18 @@ pub fn download_url(path: &str) -> String {
     )
 }
 
+/// The download URL made absolute against `origin`, for copying into a
+/// clipboard or another tool. An empty origin (no `window.location`
+/// reachable) leaves the relative URL as-is rather than inventing a host.
+pub fn absolute_download_url(origin: &str, path: &str) -> String {
+    let relative = download_url(path);
+    if origin.is_empty() {
+        relative
+    } else {
+        format!("{}{relative}", origin.trim_end_matches('/'))
+    }
+}
+
 /// `GET /api/preview?path=…` — inline rendering, always proxied. The PDF goes here.
 pub fn preview_url(path: &str) -> String {
     api_url("/api/preview", &[path_param(path)])
@@ -70,6 +82,23 @@ mod tests {
         assert_eq!(stream_url(NASTY), format!("/api/stream?{ENCODED}"));
         assert_eq!(preview_url(NASTY), format!("/api/preview?{ENCODED}"));
         assert_eq!(thumb_url(NASTY), format!("/api/thumb?{ENCODED}"));
+    }
+
+    #[test]
+    fn absolute_download_url_joins_origin_and_keeps_encoding() {
+        assert_eq!(
+            absolute_download_url("https://drive.example", NASTY),
+            format!("https://drive.example/api/stream?{ENCODED}&download=1")
+        );
+        // Trailing slash on the origin must not double up.
+        assert_eq!(
+            absolute_download_url("https://drive.example/", NASTY),
+            format!("https://drive.example/api/stream?{ENCODED}&download=1")
+        );
+        assert_eq!(
+            absolute_download_url("", NASTY),
+            format!("/api/stream?{ENCODED}&download=1")
+        );
     }
 
     #[test]

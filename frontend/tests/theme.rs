@@ -8,7 +8,7 @@ wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
 use one_go_frontend::components::theme_toggle::ThemeToggle;
 use one_go_frontend::styles::GlobalTheme;
 
-const TOKENS: [&str; 9] = [
+const TOKENS: [&str; 17] = [
     "--bg",
     "--surface",
     "--text",
@@ -18,6 +18,14 @@ const TOKENS: [&str; 9] = [
     "--font-sans",
     "--font-mono",
     "--topbar-h",
+    "--neu-shadow",
+    "--neu-highlight",
+    "--neu-raised",
+    "--neu-raised-sm",
+    "--neu-raised-xs",
+    "--neu-recessed",
+    "--neu-recessed-sm",
+    "--neu-recessed-focus",
 ];
 
 fn mount() -> yew::AppHandle<GlobalTheme> {
@@ -47,7 +55,9 @@ fn computed_body_background() -> String {
     let document = window.document().unwrap();
     let body = document.body().unwrap();
     let style = window.get_computed_style(&body).unwrap().unwrap();
-    style.get_property_value("background-color").unwrap_or_default()
+    style
+        .get_property_value("background-color")
+        .unwrap_or_default()
 }
 
 /// Yields one microtask turn, letting Yew's scheduled first render run so
@@ -89,7 +99,10 @@ async fn both_themes_define_every_token_and_body_uses_them() {
     for token in TOKENS {
         let needle = format!("{token}:");
         let count = css.matches(&needle).count();
-        assert!(count >= 2, "{token} declared {count} time(s), expected both themes:\n{css}");
+        assert!(
+            count >= 2,
+            "{token} declared {count} time(s), expected both themes:\n{css}"
+        );
     }
 
     // body uses var(--font-sans): the computed family is the token's list, not
@@ -98,7 +111,9 @@ async fn both_themes_define_every_token_and_body_uses_them() {
     let document = window.document().unwrap();
     let body = document.body().unwrap();
     let computed = window.get_computed_style(&body).unwrap().unwrap();
-    let font_family = computed.get_property_value("font-family").unwrap_or_default();
+    let font_family = computed
+        .get_property_value("font-family")
+        .unwrap_or_default();
     assert!(!font_family.is_empty(), "body font-family is empty");
     assert!(
         font_family.contains("system-ui"),
@@ -107,7 +122,10 @@ async fn both_themes_define_every_token_and_body_uses_them() {
 
     // Switching the attribute flips the painted background.
     let dark_bg = computed_body_background();
-    assert!(!dark_bg.is_empty() && dark_bg != "transparent", "dark bg: {dark_bg}");
+    assert!(
+        !dark_bg.is_empty() && dark_bg != "transparent",
+        "dark bg: {dark_bg}"
+    );
     let html = document.document_element().unwrap();
     html.set_attribute("data-theme", "light").unwrap();
     let light_bg = computed_body_background();
@@ -164,11 +182,7 @@ fn stored_theme() -> Option<String> {
 }
 
 fn set_stored_theme(value: Option<&str>) {
-    let storage = web_sys::window()
-        .unwrap()
-        .local_storage()
-        .unwrap()
-        .unwrap();
+    let storage = web_sys::window().unwrap().local_storage().unwrap().unwrap();
     match value {
         Some(value) => storage.set_item("one-go:theme", value).unwrap(),
         None => storage.remove_item("one-go:theme").unwrap(),
@@ -233,7 +247,11 @@ async fn theme_toggle_click_flips_attribute_storage_and_label() {
         "dark state must render the moon glyph: {}",
         toggle_path_d(&root)
     );
-    assert_eq!(html_theme_attr(), None, "dark means no data-theme attribute");
+    assert_eq!(
+        html_theme_attr(),
+        None,
+        "dark means no data-theme attribute"
+    );
     assert_eq!(stored_theme(), None, "dark default stores nothing");
 
     // Click → light: attribute and storage written, label and glyph swap.

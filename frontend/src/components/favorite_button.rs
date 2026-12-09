@@ -50,39 +50,44 @@ fn favorite_button_style() -> Style {
         flex: none;
         align-items: center;
         justify-content: center;
-        width: 2rem;
-        height: 2rem;
-        border: 1px solid var(--border);
-        border-radius: var(--radius);
-        background: var(--surface);
+        width: 2.25rem;
+        height: 2.25rem;
+        border: 0;
+        border-radius: var(--radius-sm);
+        background: var(--bg);
+        box-shadow: var(--neu-raised-sm);
         color: var(--muted);
         font-family: inherit;
         font-size: 1rem;
         line-height: 1;
         cursor: pointer;
+        transition: box-shadow 200ms ease-out, color 200ms ease-out;
 
         &:hover:not(:disabled) {
-            background: var(--surface-hover);
-            color: var(--text);
+            box-shadow: var(--neu-raised-xs);
+            color: var(--danger);
+        }
+
+        &:active:not(:disabled) {
+            box-shadow: var(--neu-recessed-sm);
         }
 
         &:focus-visible {
             outline: 2px solid var(--accent);
-            outline-offset: 1px;
+            outline-offset: 2px;
         }
 
         &[aria-pressed="true"] {
-            border-color: var(--danger);
-            background: var(--danger-soft);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--danger);
         }
 
         &:disabled {
-            border-color: var(--hairline);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--text-faint);
             cursor: not-allowed;
         }
-        "##
+    "##
     ))
     .expect("built-in component stylesheet must parse")
 }

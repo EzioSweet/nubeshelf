@@ -31,40 +31,52 @@ pub fn global_stylesheet() -> GlobalStyle {
         :root {
             color-scheme: dark;
 
-            --bg: #0d1117;
-            --surface: #161b22;
-            --surface-raised: #1c2129;
-            --surface-hover: #22282f;
-            --overlay: rgba(6, 8, 12, 0.72);
+            --bg: #2b2e35;
+            --surface: #2b2e35;
+            --surface-raised: #2b2e35;
+            --surface-hover: #2b2e35;
+            --overlay: rgba(10, 11, 14, 0.72);
 
-            --text: #e6edf3;
-            --muted: #8b949e;
-            --text-faint: #6e7681;
+            --text: #eceef1;
+            --muted: #aab1ba;
+            --text-faint: #8f97a1;
 
-            --accent: #4c8dff;
-            --accent-hover: #6ea3ff;
-            --accent-soft: rgba(76, 141, 255, 0.16);
-            --accent-contrast: #08101d;
+            --accent: #e8a33d;
+            --accent-hover: #f2bc63;
+            --accent-soft: rgba(232, 163, 61, 0.16);
+            --accent-contrast: #2b2e35;
 
-            --danger: #f85149;
-            --danger-soft: rgba(248, 81, 73, 0.16);
-            --success: #3fb950;
-            --warning: #d29922;
+            --danger: #ff8a75;
+            --danger-soft: rgba(255, 138, 117, 0.14);
+            --success: #63c78a;
+            --warning: #e5b83c;
 
-            --border: #30363d;
-            --hairline: #21262d;
+            /* No borders in the neumorphic system: kept transparent so any
+               not-yet-migrated `1px solid var(--border)` paints nothing. */
+            --border: transparent;
+            --hairline: transparent;
 
-            --track: #262c33;
+            --track: #2b2e35;
 
-            --radius: 10px;
-            --radius-sm: 6px;
-            --radius-lg: 16px;
+            /* One top-left light source: highlight up-left, shadow down-right. */
+            --neu-shadow: #1b1d22;
+            --neu-highlight: #3c414b;
+            --neu-raised: 8px 8px 16px #1b1d22, -8px -8px 16px #3c414b;
+            --neu-raised-sm: 4px 4px 8px #1b1d22, -4px -4px 8px #3c414b;
+            --neu-raised-xs: 2px 2px 5px #1b1d22, -2px -2px 5px #3c414b;
+            --neu-recessed: inset 8px 8px 16px #1b1d22, inset -8px -8px 16px #3c414b;
+            --neu-recessed-sm: inset 4px 4px 8px #1b1d22, inset -4px -4px 8px #3c414b;
+            --neu-recessed-focus: inset 8px 8px 16px rgba(232, 163, 61, 0.35), inset -8px -8px 16px #3c414b;
+
+            --radius: 16px;
+            --radius-sm: 12px;
+            --radius-lg: 24px;
             --radius-pill: 999px;
 
             --topbar-h: 3.5rem;
 
-            --shadow: 0 8px 24px rgba(1, 4, 9, 0.55);
-            --shadow-lg: 0 20px 48px rgba(1, 4, 9, 0.7);
+            --shadow: 8px 8px 16px #1b1d22, -8px -8px 16px #3c414b;
+            --shadow-lg: 12px 12px 32px #1b1d22, -12px -12px 32px #3c414b;
 
             --space-1: 4px;
             --space-2: 8px;
@@ -73,10 +85,10 @@ pub fn global_stylesheet() -> GlobalStyle {
             --space-5: 24px;
             --space-6: 32px;
 
-            --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+            --font-sans: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
             --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
-            --listing-row-columns: 1.5rem minmax(0, 1fr) 4rem 6rem 10rem;
+            --listing-row-columns: 1.5rem minmax(0, 1fr) 4rem 6rem 10rem 2.5rem;
             --listing-row-gap: var(--space-3);
             --listing-row-padding: var(--space-2) var(--space-3);
         }
@@ -84,40 +96,49 @@ pub fn global_stylesheet() -> GlobalStyle {
         [data-theme="light"] {
             color-scheme: light;
 
-            --bg: #f6f8fa;
-            --surface: #ffffff;
-            --surface-raised: #ffffff;
-            --surface-hover: #eef1f4;
-            --overlay: rgba(27, 31, 36, 0.45);
+            --bg: #ededed;
+            --surface: #ededed;
+            --surface-raised: #ededed;
+            --surface-hover: #ededed;
+            --overlay: rgba(31, 41, 55, 0.45);
 
-            --text: #1f2328;
-            --muted: #59636e;
-            --text-faint: #818b96;
+            --text: #1f2937;
+            --muted: #525866;
+            --text-faint: #5d6672;
 
-            --accent: #1f6feb;
-            --accent-hover: #1a5fd0;
-            --accent-soft: rgba(31, 111, 235, 0.12);
+            --accent: #9a4a08;
+            --accent-hover: #92400e;
+            --accent-soft: rgba(154, 74, 8, 0.12);
             --accent-contrast: #ffffff;
 
-            --danger: #cf222e;
-            --danger-soft: rgba(207, 34, 46, 0.1);
-            --success: #1a7f37;
-            --warning: #9a6700;
+            --danger: #b91c1c;
+            --danger-soft: rgba(185, 28, 28, 0.1);
+            --success: #146c34;
+            --warning: #8a5a07;
 
-            --border: #d1d9e0;
-            --hairline: #e1e6eb;
+            --border: transparent;
+            --hairline: transparent;
 
-            --track: #e7ebef;
+            --track: #ededed;
 
-            --radius: 10px;
-            --radius-sm: 6px;
-            --radius-lg: 16px;
+            --neu-shadow: #c4c4c4;
+            --neu-highlight: #ffffff;
+            --neu-raised: 8px 8px 16px #c4c4c4, -8px -8px 16px #ffffff;
+            --neu-raised-sm: 4px 4px 8px #c4c4c4, -4px -4px 8px #ffffff;
+            --neu-raised-xs: 2px 2px 5px #c4c4c4, -2px -2px 5px #ffffff;
+            --neu-recessed: inset 8px 8px 16px #c4c4c4, inset -8px -8px 16px #ffffff;
+            --neu-recessed-sm: inset 4px 4px 8px #c4c4c4, inset -4px -4px 8px #ffffff;
+            --neu-recessed-focus: inset 8px 8px 16px rgba(154, 74, 8, 0.28), inset -8px -8px 16px #ffffff;
+
+            --radius: 16px;
+            --radius-sm: 12px;
+            --radius-lg: 24px;
             --radius-pill: 999px;
 
             --topbar-h: 3.5rem;
 
-            --shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
-            --shadow-lg: 0 20px 48px rgba(15, 23, 42, 0.18);
+            --shadow: 8px 8px 16px #c4c4c4, -8px -8px 16px #ffffff;
+            --shadow-lg: 12px 12px 32px #c4c4c4, -12px -12px 32px #ffffff;
 
             --space-1: 4px;
             --space-2: 8px;
@@ -126,12 +147,22 @@ pub fn global_stylesheet() -> GlobalStyle {
             --space-5: 24px;
             --space-6: 32px;
 
-            --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+            --font-sans: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
             --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
-            --listing-row-columns: 1.5rem minmax(0, 1fr) 4rem 6rem 10rem;
+            --listing-row-columns: 1.5rem minmax(0, 1fr) 4rem 6rem 10rem 2.5rem;
             --listing-row-gap: var(--space-3);
             --listing-row-padding: var(--space-2) var(--space-3);
+        }
+
+        html {
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        @media (pointer: fine) {
+            html {
+                overscroll-behavior: none;
+            }
         }
 
         body {
@@ -139,6 +170,18 @@ pub fn global_stylesheet() -> GlobalStyle {
             background: var(--bg);
             color: var(--text);
             font-family: var(--font-sans);
+        }
+
+        button, a, input, select, textarea, label {
+            touch-action: manipulation;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                transition: none !important;
+                animation: none !important;
+                scroll-behavior: auto !important;
+            }
         }
 
         .shell {
@@ -158,10 +201,11 @@ pub fn global_stylesheet() -> GlobalStyle {
             min-height: var(--topbar-h);
             gap: var(--space-3);
             padding: var(--space-3) var(--space-4);
-            border-bottom: 1px solid var(--hairline);
-            background: var(--surface);
-            font-weight: 600;
-            position: relative;
+            padding-left: max(var(--space-4), env(safe-area-inset-left));
+            padding-right: max(var(--space-4), env(safe-area-inset-right));
+            background: var(--bg);
+            position: sticky;
+            top: 0;
             z-index: 16;
         }
 
@@ -173,6 +217,7 @@ pub fn global_stylesheet() -> GlobalStyle {
             overflow: hidden;
             white-space: nowrap;
             text-overflow: ellipsis;
+            font-weight: 500;
         }
 
         /* The logo is free text from settings — an emoji or a word nobody should see spelled out in full. */
@@ -180,6 +225,10 @@ pub fn global_stylesheet() -> GlobalStyle {
             max-width: 8rem;
             overflow: hidden;
             text-overflow: ellipsis;
+            padding: var(--space-1);
+            border-radius: var(--radius-sm);
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
         }
 
         /*
@@ -192,7 +241,11 @@ pub fn global_stylesheet() -> GlobalStyle {
             height: 1.5rem;
             flex: none;
             object-fit: contain;
+            padding: var(--space-1);
             border-radius: var(--radius-sm);
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
+            box-sizing: content-box;
         }
 
         .navGroup {
@@ -208,41 +261,51 @@ pub fn global_stylesheet() -> GlobalStyle {
         .navActive {
             flex: none;
             padding: var(--space-1) var(--space-3);
-            border: 1px solid transparent;
+            border: 0;
             border-radius: var(--radius-pill);
-            background: transparent;
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
             color: var(--muted);
             font-family: inherit;
             font-size: 0.85rem;
+            font-weight: 500;
             white-space: nowrap;
             text-decoration: none;
             cursor: pointer;
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
         .nav:hover,
         .navActive:hover {
-            background: var(--surface-hover);
+            box-shadow: var(--neu-raised-xs);
             color: var(--text);
+        }
+
+        .nav:active,
+        .navActive:active {
+            box-shadow: var(--neu-recessed-sm);
         }
 
         .nav:focus-visible,
         .navActive:focus-visible {
             outline: 2px solid var(--accent);
-            outline-offset: 1px;
+            outline-offset: 2px;
         }
 
-        /* The open panel's own entry, marked the way the browser view marks its active layout control. */
+        /* The open panel's own entry: pressed in (recessed) with the accent word. */
         .navActive,
         .nav[aria-expanded="true"] {
-            border-color: var(--border);
-            background: var(--accent-soft);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--accent);
-            font-weight: 600;
+            font-weight: 500;
         }
 
         .notice {
-            margin: 0;
+            margin: var(--space-4);
             padding: var(--space-5);
+            border-radius: var(--radius-lg);
+            background: var(--bg);
+            box-shadow: var(--neu-raised);
             color: var(--muted);
             text-align: center;
         }
@@ -273,7 +336,9 @@ mod tests {
         // the WASM theme test then proves the same stylesheet actually paints.
         let css = global_stylesheet().get_style_str().to_string();
         let tokens_of = |selector: &str| -> Vec<String> {
-            let start = css.find(selector).unwrap_or_else(|| panic!("{selector} missing:\n{css}"));
+            let start = css
+                .find(selector)
+                .unwrap_or_else(|| panic!("{selector} missing:\n{css}"));
             let block = &css[start..];
             let open = block.find('{').unwrap();
             let close = block[open..].find('}').unwrap() + open;
@@ -301,13 +366,27 @@ mod tests {
             "--font-sans",
             "--font-mono",
             "--topbar-h",
+            "--neu-shadow",
+            "--neu-highlight",
+            "--neu-raised",
+            "--neu-raised-sm",
+            "--neu-raised-xs",
+            "--neu-recessed",
+            "--neu-recessed-sm",
+            "--neu-recessed-focus",
             "--listing-row-columns",
             "--listing-row-gap",
             "--listing-row-padding",
         ] {
-            assert!(dark.iter().any(|t| t == token), "{token} missing from :root");
+            assert!(
+                dark.iter().any(|t| t == token),
+                "{token} missing from :root"
+            );
         }
-        assert!(css.contains("font-family: var(--font-sans)"), "body base rule:\n{css}");
+        assert!(
+            css.contains("font-family: var(--font-sans)"),
+            "body base rule:\n{css}"
+        );
     }
 
     #[test]
@@ -329,24 +408,52 @@ mod tests {
         let logo = block_of(".logo {");
         assert!(logo.contains("max-width: 8rem"), ".logo block:\n{logo}");
         let logo_img = block_of(".logoImg {");
-        assert!(logo_img.contains("object-fit: contain"), ".logoImg block:\n{logo_img}");
-        assert!(logo_img.contains("width: 1.5rem"), ".logoImg block:\n{logo_img}");
+        assert!(
+            logo_img.contains("object-fit: contain"),
+            ".logoImg block:\n{logo_img}"
+        );
+        assert!(
+            logo_img.contains("width: 1.5rem"),
+            ".logoImg block:\n{logo_img}"
+        );
         // Centered nav group between brand and the trailing entries.
         let group = block_of(".navGroup {");
         assert!(group.contains("flex: 1"), ".navGroup block:\n{group}");
-        assert!(group.contains("justify-content: center"), ".navGroup block:\n{group}");
-        assert!(group.contains("display: inline-flex"), ".navGroup block:\n{group}");
+        assert!(
+            group.contains("justify-content: center"),
+            ".navGroup block:\n{group}"
+        );
+        assert!(
+            group.contains("display: inline-flex"),
+            ".navGroup block:\n{group}"
+        );
         // The open panel's entry, marked by class or aria-expanded: one rule
         // listing both selectors (`.navActive, .nav[aria-expanded="true"]`),
         // pinned through the aria selector, which only that rule carries.
         let active = block_of(".nav[aria-expanded=\"true\"] {");
-        assert!(active.contains("background: var(--accent-soft)"), ".navActive block:\n{active}");
-        assert!(active.contains("color: var(--accent)"), ".navActive block:\n{active}");
-        assert!(active.contains("font-weight: 600"), ".navActive block:\n{active}");
-        assert!(active.contains("border-color: var(--border)"), ".navActive block:\n{active}");
+        assert!(
+            active.contains("box-shadow: var(--neu-recessed-sm)"),
+            ".navActive block:\n{active}"
+        );
+        assert!(
+            active.contains("color: var(--accent)"),
+            ".navActive block:\n{active}"
+        );
+        assert!(
+            active.contains("font-weight: 500"),
+            ".navActive block:\n{active}"
+        );
+        assert!(
+            !active.contains("border"),
+            ".navActive must carry no border in the neumorphic system:\n{active}"
+        );
         assert!(
             css.contains(".nav[aria-expanded=\"true\"]"),
             "aria-expanded active hook missing:\n{css}"
+        );
+        assert!(
+            css.contains("prefers-reduced-motion"),
+            "reduced-motion guard missing:\n{css}"
         );
     }
 }

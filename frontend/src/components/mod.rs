@@ -1,4 +1,5 @@
 pub mod breadcrumb;
+pub mod copy_link_button;
 pub mod enrollment_form;
 pub mod favorite_button;
 pub mod favorites_panel;

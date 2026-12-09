@@ -53,6 +53,8 @@ fn image_lightbox_style() -> Style {
             max-height: 100%;
             min-height: 0;
             object-fit: contain;
+            border-radius: var(--radius-sm);
+            box-shadow: var(--neu-raised-sm);
         }
 
         & .arrow {
@@ -64,19 +66,30 @@ fn image_lightbox_style() -> Style {
             align-items: center;
             justify-content: center;
             padding: 0;
-            border: 1px solid var(--border);
+            border: 0;
             border-radius: var(--radius-pill);
-            background: var(--overlay);
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
             color: var(--text);
             font-size: 1.5rem;
             line-height: 1;
             cursor: pointer;
             transform: translateY(-50%);
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
         & .arrow:hover {
-            background: var(--accent-soft);
+            box-shadow: var(--neu-raised-xs);
             color: var(--accent);
+        }
+
+        & .arrow:active {
+            box-shadow: var(--neu-recessed-sm);
+        }
+
+        & .arrow:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
         }
 
         & .prev {
@@ -90,13 +103,13 @@ fn image_lightbox_style() -> Style {
         & .error {
             margin: 0;
             padding: var(--space-4);
-            border: 1px solid var(--danger);
             border-radius: var(--radius);
-            background: var(--danger-soft);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--danger);
             font-size: 0.9rem;
         }
-        "##
+    "##
     ))
     .expect("built-in component stylesheet must parse")
 }

@@ -40,11 +40,12 @@ pub struct FileListProps {
 
 /// The list layout's column labels, one per column of the shared row
 /// geometry — the icon column comes first and has no label.
-const HEADINGS: [(&str, bool); 4] = [
+const HEADINGS: [(&str, bool); 5] = [
     ("名称", false),
     ("类型", false),
     ("大小", true),
     ("修改时间", true),
+    ("操作", true),
 ];
 
 fn file_list_style() -> Style {
@@ -54,9 +55,9 @@ fn file_list_style() -> Style {
         & .banner {
             margin: 0 0 var(--space-3);
             padding: var(--space-2) var(--space-3);
-            border: 1px solid var(--warning);
             border-radius: var(--radius-sm);
-            background: var(--accent-soft);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--warning);
             font-size: 0.85rem;
         }
@@ -75,6 +76,10 @@ fn file_list_style() -> Style {
             display: flex;
             flex-direction: column;
             gap: 1px;
+            padding: var(--space-3);
+            border-radius: var(--radius-lg);
+            background: var(--bg);
+            box-shadow: var(--neu-raised);
         }
 
         /* The header labels the rows' columns, so it shares their geometry. */
@@ -83,7 +88,6 @@ fn file_list_style() -> Style {
             grid-template-columns: var(--listing-row-columns);
             gap: var(--listing-row-gap);
             padding: var(--listing-row-padding);
-            border-bottom: 1px solid var(--hairline);
             color: var(--text-faint);
             font-size: 0.75rem;
         }
@@ -96,6 +100,9 @@ fn file_list_style() -> Style {
         & .empty {
             margin: 0;
             padding: var(--space-6);
+            border-radius: var(--radius-lg);
+            background: var(--bg);
+            box-shadow: var(--neu-raised);
             color: var(--muted);
             text-align: center;
         }

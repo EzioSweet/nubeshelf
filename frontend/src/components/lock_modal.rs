@@ -63,17 +63,20 @@ fn lock_modal_style() -> Style {
         & .panel {
             width: 100%;
             max-width: 26rem;
+            max-height: 100%;
+            overflow-y: auto;
+            overscroll-behavior: contain;
             padding: var(--space-5);
-            border: 1px solid var(--border);
             border-radius: var(--radius-lg);
-            background: var(--surface);
+            background: var(--bg);
             box-shadow: var(--shadow-lg);
         }
 
         & .title {
             margin: 0 0 var(--space-2);
             font-size: 1.1rem;
-            font-weight: 600;
+            font-weight: 500;
+            text-wrap: balance;
         }
 
         /* The locked folder, stated as data rather than buried in a sentence: name big, path small. */
@@ -83,9 +86,9 @@ fn lock_modal_style() -> Style {
             gap: 2px;
             margin: 0 0 var(--space-4);
             padding: var(--space-3);
-            border: 1px solid var(--hairline);
             border-radius: var(--radius);
-            background: var(--surface-raised);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
         }
 
         & .folder-label {
@@ -96,7 +99,7 @@ fn lock_modal_style() -> Style {
         & .folder-name {
             color: var(--text);
             font-size: 1rem;
-            font-weight: 600;
+            font-weight: 500;
             word-break: break-all;
         }
 
@@ -121,29 +124,31 @@ fn lock_modal_style() -> Style {
 
         & .label {
             font-size: 0.9rem;
-            font-weight: 600;
+            font-weight: 500;
         }
 
         & .input {
             padding: var(--space-2) var(--space-3);
-            border: 1px solid var(--border);
+            border: 0;
             border-radius: var(--radius);
-            background: var(--surface-raised);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed);
             color: var(--text);
             font-family: inherit;
             font-size: 0.95rem;
+            transition: box-shadow 200ms ease-out;
         }
 
-        & .input:focus-visible {
-            border-color: var(--accent);
-            outline: 2px solid var(--accent-soft);
+        & .input:focus {
+            box-shadow: var(--neu-recessed-focus);
+            outline: none;
         }
 
         & .error {
             padding: var(--space-3);
-            border: 1px solid var(--danger);
             border-radius: var(--radius);
-            background: var(--danger-soft);
+            background: var(--bg);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--danger);
             font-size: 0.9rem;
         }
@@ -156,40 +161,56 @@ fn lock_modal_style() -> Style {
         & .submit,
         & .cancel {
             padding: var(--space-2) var(--space-4);
-            border: 1px solid transparent;
+            border: 0;
             border-radius: var(--radius);
+            background: var(--bg);
+            box-shadow: var(--neu-raised-sm);
             font-family: inherit;
             font-size: 0.95rem;
             cursor: pointer;
+            transition: box-shadow 200ms ease-out, color 200ms ease-out;
         }
 
         & .submit {
-            background: var(--accent);
-            color: var(--accent-contrast);
-            font-weight: 600;
+            color: var(--accent);
+            font-weight: 500;
         }
 
         & .submit:hover:not(:disabled) {
-            background: var(--accent-hover);
+            box-shadow: var(--neu-raised-xs);
+            color: var(--accent-hover);
+        }
+
+        & .submit:active:not(:disabled) {
+            box-shadow: var(--neu-recessed-sm);
         }
 
         & .submit:disabled {
-            background: var(--surface-hover);
+            box-shadow: var(--neu-recessed-sm);
             color: var(--text-faint);
             cursor: not-allowed;
         }
 
         & .cancel {
-            border-color: var(--border);
-            background: transparent;
             color: var(--muted);
         }
 
         & .cancel:hover {
-            background: var(--surface-hover);
+            box-shadow: var(--neu-raised-xs);
             color: var(--text);
         }
-        "##
+
+        & .cancel:active {
+            box-shadow: var(--neu-recessed-sm);
+        }
+
+        & .submit:focus-visible,
+        & .cancel:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
+        }
+
+    "##
     ))
     .expect("built-in component stylesheet must parse")
 }

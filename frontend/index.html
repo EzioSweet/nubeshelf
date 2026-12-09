@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" id="theme-color" content="#2b2e35" />
     <title>我的网盘</title>
     <script>
       // Apply the remembered theme before the bundle loads.
@@ -19,6 +20,8 @@
         try {
           if (localStorage.getItem("one-go:theme") === "light") {
             document.documentElement.dataset.theme = "light";
+            var meta = document.getElementById("theme-color");
+            if (meta) meta.setAttribute("content", "#ededed");
           }
         } catch (error) {
           // A storage that throws (private mode) simply keeps the dark default.

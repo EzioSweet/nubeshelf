@@ -77,7 +77,8 @@ async fn sleep_ms(ms: i32) {
 
 /// The topbar nav hooks as plain elements under the real global stylesheet:
 /// the open panel's entry (`navActive` class / `aria-expanded="true"`) must
-/// paint the accent-soft background, and the group must centre its entries.
+/// sit pressed-in (inset shadow on the shared base colour), and the group
+/// must centre its entries.
 #[function_component(NavActiveHarness)]
 fn nav_active_harness() -> Html {
     html! {
@@ -92,7 +93,7 @@ fn nav_active_harness() -> Html {
 }
 
 #[wasm_bindgen_test]
-async fn active_nav_entry_paints_accent_soft_and_group_centres() {
+async fn active_nav_entry_paints_recessed_and_group_centres() {
     let document = web_sys::window().unwrap().document().unwrap();
     let root = document.create_element("div").unwrap();
     root.set_id("shell-nav-active-root");
@@ -114,22 +115,45 @@ async fn active_nav_entry_paints_accent_soft_and_group_centres() {
             .get_property_value(prop)
             .unwrap_or_default()
     };
-    let active = root.query_selector(".navActive").unwrap().expect("active entry");
+    let active = root
+        .query_selector(".navActive")
+        .unwrap()
+        .expect("active entry");
     let bg = computed(&active, "background-color");
     assert!(
-        bg.contains("76, 141, 255"),
-        "active entry must paint --accent-soft (dark rgb 76,141,255), got {bg:?}"
+        bg.contains("43, 46, 53"),
+        "active entry must paint the shared dark base (rgb 43,46,53), got {bg:?}"
     );
-    assert_eq!(computed(&active, "font-weight"), "600", "active entry weight");
+    let shadow = computed(&active, "box-shadow");
+    assert!(
+        shadow.contains("inset"),
+        "active entry must sit pressed-in (inset shadow), got {shadow:?}"
+    );
+    assert_eq!(
+        computed(&active, "font-weight"),
+        "500",
+        "active entry weight"
+    );
 
-    let group = root.query_selector(".navGroup").unwrap().expect("nav group");
-    assert_eq!(computed(&group, "display"), "inline-flex", "nav group display");
+    let group = root
+        .query_selector(".navGroup")
+        .unwrap()
+        .expect("nav group");
+    assert_eq!(
+        computed(&group, "display"),
+        "inline-flex",
+        "nav group display"
+    );
     assert_eq!(
         computed(&group, "justify-content"),
         "center",
         "nav group must centre its entries"
     );
-    assert_eq!(computed(&group, "flex-grow"), "1", "nav group must take the middle space");
+    assert_eq!(
+        computed(&group, "flex-grow"),
+        "1",
+        "nav group must take the middle space"
+    );
 }
 
 fn mount_brand_logo(id: &str, value: &str) -> web_sys::Element {
@@ -162,7 +186,10 @@ async fn brand_logo_renders_emoji_text_image_and_nothing_for_empty() {
         }
     }
     let text = root.text_content().unwrap_or_default();
-    assert!(text.contains("🗂️"), "emoji logo must render as text: {text:?}");
+    assert!(
+        text.contains("🗂️"),
+        "emoji logo must render as text: {text:?}"
+    );
     assert!(
         root.query_selector("img").unwrap().is_none(),
         "emoji logo must not render an <img>"
@@ -190,7 +217,8 @@ async fn brand_logo_renders_emoji_text_image_and_nothing_for_empty() {
     );
 
     // A broken image address falls back to the text instead of a broken glyph.
-    img.dispatch_event(&web_sys::Event::new("error").unwrap()).unwrap();
+    img.dispatch_event(&web_sys::Event::new("error").unwrap())
+        .unwrap();
     for _ in 0..50 {
         tick().await;
         if root.query_selector(".logo").unwrap().is_some() {
@@ -202,7 +230,9 @@ async fn brand_logo_renders_emoji_text_image_and_nothing_for_empty() {
         "broken image logo must drop the <img>"
     );
     assert!(
-        root.text_content().unwrap_or_default().contains("https://cdn.example.com/logo.png"),
+        root.text_content()
+            .unwrap_or_default()
+            .contains("https://cdn.example.com/logo.png"),
         "broken image logo must fall back to its text"
     );
 
@@ -211,7 +241,11 @@ async fn brand_logo_renders_emoji_text_image_and_nothing_for_empty() {
     for _ in 0..20 {
         tick().await;
     }
-    assert_eq!(root.text_content().unwrap_or_default(), "", "empty logo renders nothing");
+    assert_eq!(
+        root.text_content().unwrap_or_default(),
+        "",
+        "empty logo renders nothing"
+    );
     assert!(root.query_selector("img").unwrap().is_none());
     assert!(root.query_selector(".logo").unwrap().is_none());
 }
@@ -235,7 +269,10 @@ async fn shell_does_not_mount_browser_before_guard_decides() {
             break;
         }
     }
-    assert!(text.contains("加载中"), "expected loading notice, got: {text}");
+    assert!(
+        text.contains("加载中"),
+        "expected loading notice, got: {text}"
+    );
     assert!(
         !text.contains("Browser"),
         "browser mounted before the guard decided: {text}"

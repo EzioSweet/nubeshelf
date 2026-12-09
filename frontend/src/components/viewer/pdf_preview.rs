@@ -33,6 +33,7 @@ fn pdf_preview_style() -> Style {
             width: 100%;
             height: 100%;
             min-height: 0;
+            overscroll-behavior: contain;
         }
 
         & .frame {
@@ -40,9 +41,9 @@ fn pdf_preview_style() -> Style {
             width: 100%;
             height: 100%;
             border: 0;
-            background: var(--surface);
+            background: var(--bg);
         }
-        "##
+    "##
     ))
     .expect("built-in component stylesheet must parse")
 }

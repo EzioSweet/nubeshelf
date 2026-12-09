@@ -72,6 +72,25 @@ impl Fixture {
         self.state.tokens.update_settings(&settings);
     }
 
+    /// 如 authorized，但把根设为 `root`（直接写内存设置，镜像 put_settings 发布后的状态）。
+    async fn authorized_rooted(&self, public_access: bool, stream_mode: StreamMode, root: &str) {
+        let settings = Settings {
+            tenant: TENANT.to_string(),
+            client_id: "client-id".to_string(),
+            client_secret: "client-secret".to_string(),
+            public_access,
+            stream_mode,
+            root_path: root.to_string(),
+            ..Settings::default()
+        };
+        self.state
+            .store
+            .set_str("meta:refresh_token", "rt1")
+            .expect("seed refresh token");
+        *self.state.settings.write().await = settings.clone();
+        self.state.tokens.update_settings(&settings);
+    }
+
     fn cdn_url(&self) -> String {
         format!("{}{}", self.server.uri(), CDN)
     }
@@ -1035,4 +1054,16 @@ async fn the_presigned_request_carries_only_the_range_header() {
     for name in ["cookie", "authorization", "x-forwarded-proto"] {
         assert!(!cdn.headers.contains_key(name), "{name} leaked upstream");
     }
+}
+
+#[actix_web::test]
+async fn file_queries_are_joined_under_the_root() {
+    let f = Fixture::new().await;
+    f.authorized_rooted(true, StreamMode::Redirect, "/media")
+        .await;
+    f.mount_download_url("/media/movie.mp4", 1).await;
+    f.forbid_download_url("/movie.mp4").await;
+    let res = f.get("/api/stream?path=/movie.mp4").await;
+    assert_eq!(res.status, StatusCode::FOUND);
+    assert_eq!(res.header("location"), f.cdn_url());
 }

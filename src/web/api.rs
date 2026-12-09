@@ -18,7 +18,7 @@ use crate::store::{
     ADMIN_LAST_TOTP_STEP_KEY, ADMIN_RECOVERY_TICKET_KEY, ADMIN_SESSION_VERSION_KEY,
     ADMIN_TOTP_SECRET_KEY, PUBLIC_ACCESS_KEY, SITE_PASSWORD_KEY,
 };
-use crate::util::{normalize_path, normalize_root_path, parent_dirs};
+use crate::util::{join_root, normalize_path, normalize_root_path, parent_dirs};
 use crate::web::cookies::{
     hmac_sha256, sign_session, sign_unlock, verify_session, verify_unlock, COOKIE_TTL_SECS,
     SESSION_COOKIE, UNLOCK_COOKIE,
@@ -2310,19 +2310,23 @@ pub async fn list(
         return Ok(HttpResponse::Ok().json(ListResponse::locked(path, locked_at)));
     }
 
-    let result = match state.caches.lists.get(&path).await {
+    // The Graph call and the list-cache key use the real path under the configured root, so a
+    // root change can never serve the previous root's listing under the same virtual path. The
+    // response below keeps the virtual `path` (and any `lockedAt` above is virtual too).
+    let real = join_root(&root, &path);
+    let result = match state.caches.lists.get(&real).await {
         Some(cached) => cached,
         None => {
             let fetched = state
                 .graph
-                .list_children(&path)
+                .list_children(&real)
                 .await
                 .map_err(graph_error)?;
             let fetched = Arc::new(fetched);
             state
                 .caches
                 .lists
-                .insert(path.clone(), Arc::clone(&fetched))
+                .insert(real.clone(), Arc::clone(&fetched))
                 .await;
             fetched
         }
@@ -2335,6 +2339,10 @@ pub async fn list(
 /// The order is fixed and security-relevant: session, then normalization, then the lock check.
 /// The lock walk runs before any Graph content call and its error is propagated — a failed probe
 /// must never be read as "unlocked".
+///
+/// The return value is the real, root-joined path: callers use it only for Graph requests, the
+/// extension (mime) and the basename, and must never echo it to the frontend — response paths
+/// always use the normalized virtual value.
 async fn file_path(
     req: &HttpRequest,
     state: &AppState,
@@ -2359,11 +2367,12 @@ async fn file_path(
     {
         return Err(ApiError::locked(locked_at));
     }
-    Ok(path)
+    Ok(join_root(&root, &path))
 }
 
 /// The presigned download URL of `path`, cached for 45 minutes as the CDN URLs stay valid for
-/// about an hour. Concurrent callers share one Graph request.
+/// about an hour. Concurrent callers share one Graph request. `path` is a real, root-joined path
+/// and is itself the cache key, so the previous root's URLs are never served after a root change.
 async fn download_url(state: &AppState, path: &str) -> Result<String, ApiError> {
     state
         .caches

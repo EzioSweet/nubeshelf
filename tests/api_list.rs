@@ -66,6 +66,24 @@ impl Fixture {
         self.state.tokens.update_settings(&settings);
     }
 
+    /// 如 authorized，但把根设为 `root`（直接写内存设置，镜像 put_settings 发布后的状态）。
+    async fn authorized_rooted(&self, root: &str) {
+        let settings = Settings {
+            tenant: TENANT.to_string(),
+            client_id: "client-id".to_string(),
+            client_secret: "client-secret".to_string(),
+            public_access: true,
+            root_path: root.to_string(),
+            ..Settings::default()
+        };
+        self.state
+            .store
+            .set_str("meta:refresh_token", "rt1")
+            .expect("seed refresh token");
+        *self.state.settings.write().await = settings.clone();
+        self.state.tokens.update_settings(&settings);
+    }
+
     async fn mount_children(&self, dir: &str, body: Value, times: u64) {
         Mock::given(method("GET"))
             .and(request_path(children_path(dir)))
@@ -774,4 +792,55 @@ async fn a_failed_lock_probe_never_serves_the_listing() {
     let res = f.get("/api/list?path=/").await;
     assert_eq!(res.status, StatusCode::BAD_GATEWAY);
     assert_eq!(res.error_code(), "upstream");
+}
+
+#[actix_web::test]
+async fn the_virtual_root_lists_the_configured_folder() {
+    let f = Fixture::new().await;
+    f.authorized_rooted("/media").await;
+    f.mount_children(
+        "/media",
+        json!({"value": [folder("1", "sub"), file("2", "a.txt")]}),
+        1,
+    )
+    .await;
+    let res = f.get("/api/list").await; // 前端根目录的发法：不带 path
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json()["path"], "/");
+    assert_eq!(res.names(), ["sub".to_string(), "a.txt".to_string()]);
+
+    f.mount_children("/media/sub", json!({"value": [file("3", "b.txt")]}), 1)
+        .await;
+    let res = f.get("/api/list?path=/sub").await;
+    assert_eq!(res.json()["path"], "/sub");
+    assert_eq!(res.names(), ["b.txt".to_string()]);
+}
+
+#[actix_web::test]
+async fn a_virtual_path_cannot_name_a_sibling_of_the_root() {
+    let f = Fixture::new().await;
+    f.authorized_rooted("/media").await;
+    // 虚拟 "/media" 被拼到根之下，成为 /media/media；兄弟目录 /media-other 不可达
+    f.mount_children("/media/media", json!({"value": [file("1", "x.txt")]}), 1)
+        .await;
+    f.forbid_children("/media-other").await;
+    let res = f.get("/api/list?path=/media").await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.json()["path"], "/media");
+    assert_eq!(res.names(), ["x.txt".to_string()]);
+}
+
+#[actix_web::test]
+async fn listing_after_root_change_is_not_served_from_the_old_root_cache() {
+    let f = Fixture::new().await;
+    f.authorized_rooted("/a").await;
+    f.mount_children("/a", json!({"value": [file("1", "old.txt")]}), 1)
+        .await;
+    assert_eq!(f.get("/api/list").await.names(), ["old.txt".to_string()]);
+    // 管理员在 /admin 改根（内存发布即 put_settings 发布的那一步；落盘已在 Task 4 测）
+    f.state.settings.write().await.root_path = "/b".to_string();
+    f.mount_children("/b", json!({"value": [file("2", "new.txt")]}), 1)
+        .await;
+    let res = f.get("/api/list").await;
+    assert_eq!(res.names(), ["new.txt".to_string()]);
 }

@@ -9,7 +9,7 @@ const LIST_TTL: Duration = Duration::from_secs(60);
 const URL_TTL: Duration = Duration::from_secs(45 * 60);
 const THUMB_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// In-process caches keyed by normalized path. Nothing here survives a restart.
+/// In-process caches keyed by real, root-joined path. Nothing here survives a restart.
 pub struct Caches {
     pub lists: Cache<String, Arc<ListResult>>,
     pub urls: Cache<String, String>,

@@ -27,7 +27,7 @@ use crate::lib::path::display_name;
 
 #[derive(Properties, PartialEq)]
 pub struct LockModalProps {
-    /// The ancestor directory that carries the `.password` — the one the password is checked against.
+    /// The protected ancestor directory — the admin-configured folder this password unlocks.
     pub locked_at: String,
     /// The directory the visitor actually asked for; differs from `locked_at` when they went deeper.
     pub target: String,
@@ -341,7 +341,7 @@ pub fn lock_modal(props: &LockModalProps) -> Html {
                 { hint }
 
                 <form class="form" onsubmit={on_submit}>
-                    <label class="label" for="lockPassword">{ "文件夹口令" }</label>
+                    <label class="label" for="lockPassword">{ "口令" }</label>
                     <input
                         ref={input_ref}
                         id="lockPassword"

@@ -85,8 +85,8 @@ impl Default for BrowserState {
 /// The store shape after a successful listing.
 ///
 /// `locked` is the branch that matters: the backend answers **200** with
-/// `locked: true`, an empty `items` and a `lockedAt` naming the ancestor that
-/// carries the `.password` — so the lock flow reads it from the body, never
+/// `locked: true`, an empty `items` and a `lockedAt` naming the protected
+/// ancestor — so the lock flow reads it from the body, never
 /// from an error. Setting `locked_at` is what opens the modal; a normal
 /// listing clears it, which is also what closes it after a successful unlock.
 ///

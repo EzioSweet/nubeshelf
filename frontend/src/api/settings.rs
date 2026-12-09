@@ -17,9 +17,9 @@ use crate::types::{SettingsView, StreamMode};
 
 use super::client::{json_body, request, ApiError, Method};
 
-/// The nine writable fields of `PUT /api/settings`, in the order the backend declares them.
+/// The eleven writable fields of `PUT /api/settings`, in the order the backend declares them.
 /// `sitePassword` is deliberately absent: `SettingsBody` has no such key.
-pub const SETTINGS_FIELDS: [&str; 9] = [
+pub const SETTINGS_FIELDS: [&str; 11] = [
     "siteTitle",
     "siteLogo",
     "rootPath",
@@ -29,6 +29,8 @@ pub const SETTINGS_FIELDS: [&str; 9] = [
     "clientId",
     "clientSecret",
     "redirectUri",
+    "protectedFolders",
+    "folderPassword",
 ];
 
 /// The four fields whose stored values decide whether a save forces re-authorization, in the
@@ -85,6 +87,13 @@ pub struct SettingsPayload {
     pub client_secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redirect_uri: Option<String>,
+    /// Present only when the textarea's lines differ from the stored list; `Some(vec![])`
+    /// clears protection, `None` keeps it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protected_folders: Option<Vec<String>>,
+    /// Present only when a new folder password was typed; blank means keep.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_password: Option<String>,
 }
 
 impl SettingsPayload {
@@ -99,6 +108,8 @@ impl SettingsPayload {
             && self.client_id.is_none()
             && self.client_secret.is_none()
             && self.redirect_uri.is_none()
+            && self.protected_folders.is_none()
+            && self.folder_password.is_none()
     }
 }
 
@@ -119,6 +130,10 @@ pub struct SettingsForm {
     /// Blank means "keep the stored secret"; the secret itself is never on the wire.
     pub client_secret: String,
     pub redirect_uri: String,
+    /// The protected-folder list as the owner typed it: one virtual path per line.
+    pub protected_folders_text: String,
+    /// Blank means "keep the stored folder password", like `client_secret`.
+    pub folder_password: String,
 }
 
 /// True when a field carries nothing the backend would treat as a value.
@@ -199,6 +214,25 @@ pub fn build_settings_payload(form: &SettingsForm, view: &SettingsView) -> Setti
     if !is_blank(&form.redirect_uri) && form.redirect_uri.trim() != view.redirect_uri {
         payload.redirect_uri = Some(form.redirect_uri.trim().to_string());
     }
+    // One folder per line: trim each line, drop blank ones, and compare against the stored
+    // (already server-normalized) list verbatim. A difference in spelling only (case, trailing
+    // slash) is therefore submitted once and normalized away server-side; an untouched textarea
+    // — rebuilt line-by-line from the view — compares equal and is omitted.
+    let protected_folders: Vec<String> = form
+        .protected_folders_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    if protected_folders != view.protected_folders {
+        payload.protected_folders = Some(protected_folders);
+    }
+    // A typed folder password goes verbatim (its spaces are real), like the client secret; a
+    // blank one is never submitted.
+    if !is_blank(&form.folder_password) {
+        payload.folder_password = Some(form.folder_password.clone());
+    }
     payload
 }
 
@@ -219,6 +253,8 @@ pub fn settings_form_from_view(view: &SettingsView) -> SettingsForm {
         client_id: view.client_id.clone(),
         client_secret: String::new(),
         redirect_uri: view.redirect_uri.clone(),
+        protected_folders_text: view.protected_folders.join("\n"),
+        folder_password: String::new(),
     }
 }
 
@@ -289,6 +325,8 @@ mod tests {
             client_id: "client-id".to_string(),
             has_client_secret: true,
             redirect_uri: String::new(),
+            protected_folders: Vec::new(),
+            has_folder_password: false,
         }
     }
 
@@ -472,6 +510,8 @@ mod tests {
         form.client_secret = "sec".to_string();
         form.redirect_uri = "https://x/api/auth/callback".to_string();
         form.root_path = "/photos".to_string();
+        form.protected_folders_text = "/photos\n/secret".to_string();
+        form.folder_password = "pw".to_string();
         let payload = build_settings_payload(&form, &stored());
         let value = payload_json(&payload);
         let mut keys: Vec<&str> = value
@@ -506,6 +546,8 @@ mod tests {
                 client_id: "client-id".to_string(),
                 client_secret: String::new(),
                 redirect_uri: "https://x/api/auth/callback".to_string(),
+                protected_folders_text: String::new(),
+                folder_password: String::new(),
             }
         );
         // The switch is carried, not assumed; an empty stored callback stays blank rather
@@ -553,6 +595,55 @@ mod tests {
                 .root_path
                 .as_deref(),
             Some("/Media")
+        );
+    }
+
+    #[test]
+    fn protected_folders_text_is_parsed_trimmed_and_diffed() {
+        let view = SettingsView {
+            protected_folders: vec!["/a".to_string(), "/b".to_string()],
+            has_folder_password: true,
+            ..stored()
+        };
+        // Untouched: the rebuilt textarea parses back to exactly the stored list.
+        let form = settings_form_from_view(&view);
+        assert_eq!(form.protected_folders_text, "/a\n/b");
+        assert!(build_settings_payload(&form, &view).protected_folders.is_none());
+        // Lines are trimmed and blank lines dropped before comparing and sending.
+        let mut form = settings_form_from_view(&view);
+        form.protected_folders_text = "  /a  \n\n/b\n/c\n".to_string();
+        assert_eq!(
+            build_settings_payload(&form, &view).protected_folders,
+            Some(vec!["/a".to_string(), "/b".to_string(), "/c".to_string()])
+        );
+        // Clearing the textarea clears the list — that is a real write, not a keep.
+        let mut form = settings_form_from_view(&view);
+        form.protected_folders_text = "\n  \n".to_string();
+        assert_eq!(
+            build_settings_payload(&form, &view).protected_folders,
+            Some(Vec::new())
+        );
+        // Against an empty stored list, an untouched (empty) textarea submits nothing.
+        assert!(build_settings_payload(&blank_form(), &stored())
+            .protected_folders
+            .is_none());
+    }
+
+    #[test]
+    fn folder_password_blank_keeps_and_typed_goes_verbatim() {
+        for blank in ["", "   "] {
+            let mut form = blank_form();
+            form.folder_password = blank.to_string();
+            assert!(
+                build_settings_payload(&form, &stored()).folder_password.is_none(),
+                "blank {blank:?} must keep"
+            );
+        }
+        let mut form = blank_form();
+        form.folder_password = " pw ".to_string();
+        assert_eq!(
+            build_settings_payload(&form, &stored()).folder_password.as_deref(),
+            Some(" pw ")
         );
     }
 

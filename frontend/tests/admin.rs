@@ -166,7 +166,7 @@ function resp(status, body) {
   return new Response(JSON.stringify(body), { status: status, headers: { 'Content-Type': 'application/json' } });
 }
 function err(code, message) { return { error: { code: code, message: message } }; }
-const SETTINGS = { siteTitle: '我的网盘', siteLogo: '', rootPath: '', publicAccess: true, streamMode: 'redirect', tenant: 'organizations', clientId: 'client-id', hasClientSecret: true, redirectUri: '' };
+const SETTINGS = { siteTitle: '我的网盘', siteLogo: '', rootPath: '', publicAccess: true, streamMode: 'redirect', tenant: 'organizations', clientId: 'client-id', hasClientSecret: true, redirectUri: '', protectedFolders: [], hasFolderPassword: false };
 const CONFIG = { siteTitle: '我的网盘', siteLogo: '', publicAccess: true, adminConfigured: true, setupRequired: false, migrationRequired: false, authorized: false };
 function enroll(qr) { return { qrDataUrl: 'data:image/png;base64,' + qr, expiresAt: 1893456000 }; }
 if (sc === 'slow-login' && url.indexOf('/api/login') !== -1) {

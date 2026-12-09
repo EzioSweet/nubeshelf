@@ -1805,7 +1805,7 @@ pub async fn get_settings(
 }
 
 /// An explicit callback address must be something Microsoft can actually send an authorization code
-/// back to: an absolute `https` URL with a host.
+/// back to: an absolute `https` URL with a host, or an `http` URL on a loopback host for local development.
 ///
 /// Without this an unusable `redirectUri` is stored verbatim and only surfaces much later — as a 500
 /// from `/api/auth/start` (when the address cannot become a `Location`), or as Microsoft rejecting
@@ -1814,8 +1814,12 @@ pub async fn get_settings(
 fn validate_redirect_uri(value: &str) -> Result<(), ApiError> {
     let parsed = url::Url::parse(value)
         .map_err(|error| ApiError::bad_request(format!("redirectUri 不是合法地址：{error}")))?;
-    if parsed.scheme() != "https" {
-        return Err(ApiError::bad_request("redirectUri 必须是 https 地址"));
+    let loopback_http = parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("localhost") | Some("127.0.0.1"));
+    if parsed.scheme() != "https" && !loopback_http {
+        return Err(ApiError::bad_request(
+            "redirectUri 必须是 https 地址（本地 localhost / 127.0.0.1 可使用 http）",
+        ));
     }
     // Checked explicitly rather than trusting `url`'s normalization: a parsed URL with no host cannot
     // become a callback Microsoft would accept.
@@ -2981,10 +2985,12 @@ mod tests {
     }
 
     #[test]
-    fn redirect_uri_validation_accepts_only_absolute_https_urls() {
+    fn redirect_uri_validation_accepts_https_and_loopback_http_urls() {
         for good in [
             "https://drive.example/api/auth/callback",
             "https://drive.example:8443/cb?x=1#frag",
+            "http://localhost:8080/api/auth/callback",
+            "http://127.0.0.1:3000/cb",
         ] {
             assert!(validate_redirect_uri(good).is_ok(), "should accept {good}");
         }
@@ -2999,6 +3005,9 @@ mod tests {
             "/api/auth/callback",
             "drive.example/cb",
             "http://drive.example/cb",
+            "http://localhost.example/cb",
+            "http://127.0.0.1.example/cb",
+            "http://[::1]:8080/cb",
             "ftp://drive.example/cb",
             "javascript:alert(1)",
             "https://drive example/cb",

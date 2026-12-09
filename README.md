@@ -27,7 +27,7 @@ one-go 用 Microsoft Graph 的授权码流程读取 OneDrive，需要你自己�
    https://你的域名/api/auth/callback
    ```
 
-   必须与 one-go 实际使用的回调地址逐字节一致（协议、主机、端口、路径）。**显式填写的回调地址必须是 `https`**：初始化向导和 `/admin` 都会校验，`http` 地址会被拒绝。本地试跑就把向导里预填的地址**清空**——留空时后端按访问域名和 `X-Forwarded-Proto` 推断，`http://127.0.0.1:8080` 也能用；正式部署请填公网 `https` 域名。
+   必须与 one-go 实际使用的回调地址逐字节一致（协议、主机、端口、路径）。**显式填写的回调地址通常必须是 `https`**；本地开发可以直接使用 `http://localhost:8080/api/auth/callback` 或 `http://127.0.0.1:8080/api/auth/callback`，初始化向导和 `/admin` 都会接受。其他 `http` 地址仍会被拒绝，IPv6 loopback `http://[::1]:...` 也不支持。也可以清空此字段，让后端按访问域名和 `X-Forwarded-Proto` 推断；正式部署请填公网 `https` 域名。
 4. 记下 **应用程序（客户端）ID** → 初始化向导里的 `client_id`。
 5. **证书与机密** → **新建客户端机密**，把 **值** 记下来 → `client_secret`。机密只显示一次，离开页面就再也看不到。
 6. **API 权限** → 添加权限 → **Microsoft Graph → 委托权限**，只勾这两项：
@@ -104,7 +104,7 @@ cargo test --release --test api_static
 
 1. 启动后打开首页。**从未配置过**（sled 里还没有 `client_id`）时会被自动送到 `/setup`。已经配置好、但还没拿到微软授权时，管理员会被送到**授权引导页** `/authorize`，匿名访客则看到"管理员还没有连接 OneDrive"的只读说明页。
 2. 第一阶段填表，全是 Azure 与站点信息：
-   - **回调地址**：预填为按当前访问域名推断的 `https://你的域名/api/auth/callback`。**先去 Azure 登记这个地址**（第 1 节第 3 步）。本地试跑可以清空此字段，留空即按访问域名推断。
+   - **回调地址**：预填为按当前访问域名推断的 `https://你的域名/api/auth/callback`。**先去 Azure 登记这个地址**（第 1 节第 3 步）。本地可以直接填 `http://localhost:8080/api/auth/callback` 或 `http://127.0.0.1:8080/api/auth/callback`；清空则按访问域名推断。
    - **tenant**：`organizations`（工作/学校/E5）、`consumers`（个人版 OneDrive），或选"自定义"直接填租户 ID。
    - **client_id / client_secret**：Azure 应用注册给的值。
    - **站点标题 / 站点 Logo**：顶栏文字，加一个 emoji 或图片地址（`https://…/logo.png`、`/logo.png` 都会渲染成图片，其它内容按文字显示）。
@@ -225,7 +225,7 @@ location / {
 
 - `proxy_set_header Host $host` 不能省。漏了它，`Host` 会变成 `127.0.0.1:8080`，推断出的回调地址和 Azure 里登记的就不一致，微软会拒绝授权。
 - `X-Forwarded-Proto` 决定 Cookie 是否带 `Secure`。漏了它，通过 https 访问时 Cookie 会被判为 http 场景，行为不一致。
-- 如果不想依赖推断，就在 `/admin` 里把 **回调地址** 显式填成 `https://你的域名/api/auth/callback`（显式值必须是 https，后端会校验）。
+- 如果不想依赖推断，就在 `/admin` 里把 **回调地址** 显式填成 `https://你的域名/api/auth/callback`。本地开发也可填 `http://localhost:端口/...` 或 `http://127.0.0.1:端口/...`；其他 HTTP 地址仍会被后端拒绝。
 - 大文件下载/播放是流式转发，`proxy_buffering off`（或 Nginx 的 `X-Accel-Buffering: no`）能避免内存堆积与首字节延迟。
 
 ## 7. 功能速览

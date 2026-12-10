@@ -200,6 +200,8 @@ docker build -t nubeshelf .
 docker run -d --name nubeshelf -p 8080:8080 -v nubeshelf:/data nubeshelf
 ```
 
+或者直接用仓库自带的 `docker-compose.yml`（镜像已发布到 `quay.io/eziosweet/nubeshelf:0.1.0`）：`docker compose up -d`。服务定义（端口、`/data` 卷、重启策略）见该文件。
+
 镜像是三阶段 Alpine/musl 构建（见 `Dockerfile`）：`rust:1.99.1-alpine`（装 wasm32 target + Trunk 0.22.2 后 `trunk build --release --locked`）构建前端 → `rust:1.92-alpine` 构建后端，产物为静态 `x86_64-unknown-linux-musl` 二进制 → `alpine:3.22` 运行。后端阶段精确钉在 MSRV 1.92（绿构建即契约），完整构建的 1.99.1 只用于前端阶段，见 2.1。前端产物在 `cargo build --release` **之前** 拷进后端构建阶段，原因同 2.1。
 
 运行时镜像里只有 `/usr/local/bin/nubeshelf` 和 `ca-certificates`；`/data` 是卷，sled 数据在里面。容器以 exec 形式启动，`docker stop` 会发 SIGTERM。

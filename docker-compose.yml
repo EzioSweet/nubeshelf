@@ -1,0 +1,22 @@
+# NubeShelf — single-binary OneDrive drive (Alpine/musl image, see Dockerfile).
+#
+#   docker compose up -d     # start (first run opens the /setup wizard)
+#   docker compose down      # stop (data in the `nubeshelf-data` volume survives)
+#
+# The app serves on host port 8080. Put it behind your own reverse proxy + TLS
+# (see README §6) and bind the port to localhost instead, e.g. "127.0.0.1:8080:8080".
+
+services:
+  nubeshelf:
+    image: quay.io/eziosweet/nubeshelf:0.1.0
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - nubeshelf-data:/data
+    # Optional: tune log verbosity (default: this site's + access logs at info).
+    # environment:
+    #   RUST_LOG: warn
+
+volumes:
+  nubeshelf-data:

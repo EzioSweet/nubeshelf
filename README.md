@@ -200,6 +200,8 @@ docker build -t nubeshelf .
 docker run -d --name nubeshelf -p 8080:8080 -v nubeshelf:/data nubeshelf
 ```
 
+Or skip building and use the shipped `docker-compose.yml` (image published at `quay.io/eziosweet/nubeshelf:0.1.0`): `docker compose up -d`. The service definition (port, `/data` volume, restart policy) lives in that file.
+
 The image is a three-stage Alpine/musl build (see `Dockerfile`): `rust:1.99.1-alpine` installs the wasm32 target + Trunk 0.22.2 and runs `trunk build --release --locked` for the frontend → `rust:1.92-alpine` builds the backend as a static `x86_64-unknown-linux-musl` binary → `alpine:3.22` runs it. The backend stage is pinned exactly to MSRV 1.92 (a green build is the contract); the full-build 1.99.1 toolchain is only for the frontend stage (see 2.1). Frontend output is copied into the backend stage **before** `cargo build --release` for the reason given in 2.1.
 
 The runtime image contains only `/usr/local/bin/nubeshelf` and `ca-certificates`; `/data` is a volume and sled data lives inside it. The container runs with exec form, so `docker stop` sends SIGTERM.

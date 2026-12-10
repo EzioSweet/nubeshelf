@@ -197,21 +197,18 @@ pub fn file_list(props: &FileListProps) -> Html {
                             let active = by == props.sort_by;
                             let (arrow, aria) = if active {
                                 match props.sort_dir {
-                                    SortDir::Asc => (
-                                        "↑",
-                                        format!("按{label}排序，当前升序，点击改为降序"),
-                                    ),
-                                    SortDir::Desc => (
-                                        "↓",
-                                        format!("按{label}排序，当前降序，点击改为升序"),
-                                    ),
+                                    SortDir::Asc => {
+                                        ("↑", format!("按{label}排序，当前升序，点击改为降序"))
+                                    }
+                                    SortDir::Desc => {
+                                        ("↓", format!("按{label}排序，当前降序，点击改为升序"))
+                                    }
                                 }
                             } else {
                                 ("", format!("按{label}排序"))
                             };
                             let on_sort = props.on_sort.clone();
-                            let onclick =
-                                Callback::from(move |_| on_sort.emit(by));
+                            let onclick = Callback::from(move |_| on_sort.emit(by));
                             let class = if *right {
                                 "head-sort right"
                             } else {

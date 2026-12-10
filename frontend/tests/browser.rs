@@ -573,7 +573,8 @@ async fn location_query_with_leading_question_mark_yields_preview() {
 
 /// The full `BrowserView` under the same three contexts `App` provides. Its
 /// mount-time listing fetch fails against the test server, but the toolbar
-/// (and the sort select) render regardless.
+/// renders regardless — and carries no sort select: sorting lives on the
+/// list headers now (see `browser_has_no_toolbar_sort`).
 #[function_component(BrowserViewHarness)]
 fn browser_view_harness() -> Html {
     let site: SiteStore = use_site_store();
@@ -587,35 +588,39 @@ fn browser_view_harness() -> Html {
 }
 
 #[wasm_bindgen_test]
-async fn browser_sort_select_displays_state_default() {
-    let root = root_with_id("browser-sort-select-root");
+async fn browser_has_no_toolbar_sort() {
+    let root = root_with_id("browser-no-toolbar-sort-root");
     let _handle = yew::Renderer::<BrowserViewHarness>::with_root(root.clone().into()).render();
 
-    let mut select: Option<web_sys::HtmlSelectElement> = None;
+    // Wait for the toolbar itself (the search box), so the absence below is
+    // about the sort controls and not about a half-mounted view.
     for _ in 0..100 {
-        if let Some(el) = root.query_selector("#sortBy").unwrap() {
-            select = Some(el.dyn_into().unwrap());
+        if root.query_selector("#fileSearch").unwrap().is_some() {
             break;
         }
         ticks(5).await;
     }
-    let select = select.expect("sort select never rendered");
     ticks(10).await;
 
-    // Default state is SortBy::Name (first option). Yew's `value=` on the
-    // <select> does not establish option selectedness, so without
-    // `selected=` the browser falls back to the LAST option (Task 12 fix
-    // round 1, defect 2) — assert the DOM selectedness, not the attribute.
-    assert_eq!(
-        select.value(),
-        "name",
-        "sort select must display the state value immediately after mount"
+    assert!(
+        root.query_selector("#sortBy").unwrap().is_none(),
+        "the toolbar sort select must be gone (sorting lives on the list headers)"
     );
-    assert_eq!(
-        select.selected_index(),
-        0,
-        "first sort option must be selected"
-    );
+    let buttons = root.query_selector_all("button").unwrap();
+    for i in 0..buttons.length() {
+        let el: web_sys::Element = buttons.item(i).unwrap().dyn_into().unwrap();
+        let label = el.text_content().unwrap_or_default();
+        assert_ne!(
+            label.trim(),
+            "↑",
+            "the standalone direction toggle must be gone"
+        );
+        assert_ne!(
+            label.trim(),
+            "↓",
+            "the standalone direction toggle must be gone"
+        );
+    }
 }
 
 /// Fetch stub for a truncated listing: one item, `truncated: true`.

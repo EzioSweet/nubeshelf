@@ -58,14 +58,6 @@ use crate::state::browser::{FailureKind, preview_to_show, use_browser_store};
 use crate::state::site::SiteStore;
 use crate::types::{Item, ItemKind};
 
-/// The sort dropdown. `modified` is labelled 修改时间 because that is what a
-/// visitor reads from it.
-const SORT_OPTIONS: [(SortBy, &str, &str); 3] = [
-    (SortBy::Name, "name", "名称"),
-    (SortBy::Size, "size", "大小"),
-    (SortBy::Modified, "modified", "修改时间"),
-];
-
 #[derive(Properties, PartialEq)]
 pub struct BrowserViewProps {
     /// The router splat for this page: the decoded drive path without its
@@ -102,22 +94,6 @@ fn route_for(drive_path: &str) -> Route {
     route_for_drive_path(drive_path)
 }
 
-fn sort_value(by: SortBy) -> &'static str {
-    match by {
-        SortBy::Name => "name",
-        SortBy::Size => "size",
-        SortBy::Modified => "modified",
-    }
-}
-
-fn sort_by_value(value: &str) -> SortBy {
-    match value {
-        "size" => SortBy::Size,
-        "modified" => SortBy::Modified,
-        _ => SortBy::Name,
-    }
-}
-
 /// `localStorage` behind the view-mode preference, swallowing every failure
 /// the way the pure layer expects (a throwing storage reads as the default
 /// and forgets writes).
@@ -150,17 +126,6 @@ fn initial_view_mode() -> ViewMode {
     // On the host this never runs (no component renders there); the adapter
     // maps a missing `localStorage` onto the default either way.
     read_view_mode(Some(&LocalStorage))
-}
-
-/// One dropdown for two choices, so the direction is never a control the
-/// visitor has to find separately: picking a key also applies the direction
-/// that key is usually wanted in (A→Z for a name, largest first for a size,
-/// newest first for a date). The arrow next to it reverses it.
-fn default_dir(by: SortBy) -> SortDir {
-    match by {
-        SortBy::Name => SortDir::Asc,
-        SortBy::Size | SortBy::Modified => SortDir::Desc,
-    }
 }
 
 /// What the unlock error becomes when the lock state changes: leaving the
@@ -339,46 +304,6 @@ fn browser_view_style() -> Style {
             color: var(--muted);
             font-size: 0.75rem;
             font-variant-numeric: tabular-nums;
-        }
-
-        & .sort {
-            display: inline-flex;
-            align-items: center;
-            gap: var(--space-2);
-        }
-
-        & .sort-label {
-            color: var(--muted);
-            font-size: 0.85rem;
-        }
-
-        & .sort-select,
-        & .dir {
-            padding: var(--space-1) var(--space-2);
-            border: 0;
-            border-radius: var(--radius-pill);
-            background: var(--bg);
-            box-shadow: var(--neu-raised-sm);
-            color: var(--text);
-            font-family: inherit;
-            font-size: 0.85rem;
-            cursor: pointer;
-            transition: box-shadow 200ms ease-out, color 200ms ease-out;
-        }
-
-        & .sort-select:hover,
-        & .dir:hover {
-            box-shadow: var(--neu-raised-xs);
-        }
-
-        & .dir:active {
-            box-shadow: var(--neu-recessed-sm);
-        }
-
-        & .sort-select:focus-visible,
-        & .dir:focus-visible {
-            outline: 2px solid var(--accent);
-            outline-offset: 2px;
         }
 
         /* The 2000-item cap notice. `FileList` renders the same line for
@@ -693,29 +618,6 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
             apply_sort(by, dir);
         })
     };
-    let on_sort_change = {
-        let apply_sort = apply_sort.clone();
-        Callback::from(move |event: yew::Event| {
-            if let Some(select) = event
-                .target()
-                .and_then(|target| target.dyn_into::<web_sys::HtmlSelectElement>().ok())
-            {
-                let by = sort_by_value(&select.value());
-                apply_sort(by, default_dir(by));
-            }
-        })
-    };
-    let on_toggle_dir = {
-        let apply_sort = apply_sort.clone();
-        Callback::from(move |_| {
-            let next = match sort_dir {
-                SortDir::Asc => SortDir::Desc,
-                SortDir::Desc => SortDir::Asc,
-            };
-            apply_sort(sort_by, next);
-        })
-    };
-
     let on_search_input = {
         let query = query.clone();
         Callback::from(move |event: InputEvent| {
@@ -1029,16 +931,6 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
     let stale = state.loading && !state.items.is_empty();
     let style = browser_view_style();
     let root_class = style.get_class_name().to_string();
-    // `selected=` per option, driven by the same `sort_by` the select's
-    // `value=` reflects: without it the browser falls back to the last
-    // option (Task 12 fix round 1, defect 2).
-    let sort_options: Vec<Html> = SORT_OPTIONS
-        .iter()
-        .map(|(by, value, label)| {
-            let selected = *by == sort_by;
-            html! { <option value={*value} selected={selected}>{ *label }</option> }
-        })
-        .collect();
 
     html! {
         <main class={root_class}>
@@ -1069,30 +961,6 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
                     </span>
                 }
                 <ViewModeToggle mode={*mode} on_change={choose_mode} />
-
-                <div class="sort">
-                    <label class="sort-label" for="sortBy">{ "排序" }</label>
-                    <select
-                        id="sortBy"
-                        class="sort-select"
-                        value={sort_value(sort_by)}
-                        onchange={on_sort_change}
-                    >
-                        { sort_options }
-                    </select>
-                    <button
-                        type="button"
-                        class="dir"
-                        title={if sort_dir == SortDir::Asc {
-                            "当前升序，点击改为降序"
-                        } else {
-                            "当前降序，点击改为升序"
-                        }}
-                        onclick={on_toggle_dir}
-                    >
-                        { if sort_dir == SortDir::Asc { "↑" } else { "↓" } }
-                    </button>
-                </div>
             </div>
 
             <div class={if stale { "stale" } else { "" }}>

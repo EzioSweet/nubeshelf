@@ -35,26 +35,26 @@
 
 use std::rc::Rc;
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
 use yew_router::prelude::*;
 
-use crate::api::download_url;
 use crate::api::AUTH_START_PATH;
-use crate::components::flat_icon::{icon_for_item, FlatIcon};
+use crate::api::download_url;
+use crate::components::flat_icon::{FlatIcon, icon_for_item};
 use crate::components::viewer::preview::viewer_for;
 use crate::lib::path::{child_path, normalize_drive_path, parent_path};
 use crate::lib::search::filter_items;
-use crate::lib::sort::{SortBy, SortDir};
+use crate::lib::sort::{SortBy, SortDir, sort_after_header_click};
 use crate::lib::theme::{StorageError, StorageLike};
-use crate::lib::view_mode::{read_view_mode, write_view_mode, ViewMode};
+use crate::lib::view_mode::{ViewMode, read_view_mode, write_view_mode};
 use crate::route::{
-    preview_path_from_query, preview_query_string, route_for_drive_path, search_query_from_query,
-    Route,
+    Route, preview_path_from_query, preview_query_string, route_for_drive_path,
+    search_query_from_query,
 };
-use crate::state::browser::{preview_to_show, use_browser_store, FailureKind};
+use crate::state::browser::{FailureKind, preview_to_show, use_browser_store};
 use crate::state::site::SiteStore;
 use crate::types::{Item, ItemKind};
 
@@ -682,6 +682,17 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
             store.set_sort(by, dir);
         })
     };
+    // A sortable list header was clicked: the pure click rule decides the
+    // new key/direction (toggle the active column, else its default), and
+    // `apply_sort` re-orders the loaded listing in place.
+    let on_sort_header = {
+        let apply_sort = apply_sort.clone();
+        let sort_sel = sort_sel.clone();
+        Callback::from(move |clicked: SortBy| {
+            let (by, dir) = sort_after_header_click(*sort_sel, clicked);
+            apply_sort(by, dir);
+        })
+    };
     let on_sort_change = {
         let apply_sort = apply_sort.clone();
         Callback::from(move |event: yew::Event| {
@@ -936,6 +947,9 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
                         mode={*mode}
                         truncated={state.truncated}
                         on_open={open.clone()}
+                        sort_by={sort_by}
+                        sort_dir={sort_dir}
+                        on_sort={on_sort_header.clone()}
                     />
                 }
             }

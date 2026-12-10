@@ -15,13 +15,14 @@
 //! empty folder is a normal thing to find. Loading and failure are
 //! `BrowserView`'s to render, and neither reaches this component.
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use yew::prelude::*;
 
 use crate::components::file_card::FileCard;
 use crate::lib::format::east_offset_minutes;
 use crate::lib::path::child_path;
+use crate::lib::sort::{SortBy, SortDir};
 use crate::lib::view_mode::ViewMode;
 use crate::types::Item;
 
@@ -36,16 +37,25 @@ pub struct FileListProps {
     #[prop_or_default]
     pub truncated: bool,
     pub on_open: Callback<Item>,
+    /// The active sort key, shown by the arrow on its header button.
+    pub sort_by: SortBy,
+    /// The active direction, shown by that arrow (`↑` asc, `↓` desc).
+    pub sort_dir: SortDir,
+    /// A sortable header was clicked; the caller decides the new sort
+    /// (toggle vs. the new key's default direction) and re-orders.
+    pub on_sort: Callback<SortBy>,
 }
 
 /// The list layout's column labels, one per column of the shared row
-/// geometry — the icon column comes first and has no label.
-const HEADINGS: [(&str, bool); 5] = [
-    ("名称", false),
-    ("类型", false),
-    ("大小", true),
-    ("修改时间", true),
-    ("操作", true),
+/// geometry — the icon column comes first and has no label. The third field
+/// is the column's sort key: `Some` renders a clickable header button,
+/// `None` a plain label (类型/操作 have no sort key).
+const HEADINGS: [(&str, bool, Option<SortBy>); 5] = [
+    ("名称", false, Some(SortBy::Name)),
+    ("类型", false, None),
+    ("大小", true, Some(SortBy::Size)),
+    ("修改时间", true, Some(SortBy::Modified)),
+    ("操作", true, None),
 ];
 
 fn file_list_style() -> Style {
@@ -94,6 +104,35 @@ fn file_list_style() -> Style {
 
         & .right {
             text-align: right;
+        }
+
+        /* Sortable headings are buttons that look like the labels around
+           them: no box of their own, the header's faint colour inherited,
+           and the cell's own alignment (start for 名称, end for the
+           right-aligned columns) so the label stays over its values. */
+        & .head-sort {
+            justify-self: start;
+            padding: 0;
+            border: 0;
+            background: transparent;
+            color: inherit;
+            font: inherit;
+            text-align: left;
+            cursor: pointer;
+        }
+
+        & .head-sort.right {
+            justify-self: end;
+            text-align: right;
+        }
+
+        & .head-sort:hover {
+            color: var(--text);
+        }
+
+        & .head-sort:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 1px;
         }
 
         /* --- empty --- */
@@ -152,11 +191,57 @@ pub fn file_list(props: &FileListProps) -> Html {
             ViewMode::List => {
                 let headings: Vec<Html> = HEADINGS
                     .iter()
-                    .map(|(label, right)| {
-                        if *right {
-                            html! { <span class="right">{ *label }</span> }
-                        } else {
-                            html! { <span>{ *label }</span> }
+                    .map(|(label, right, by)| match by {
+                        Some(by) => {
+                            let by = *by;
+                            let active = by == props.sort_by;
+                            let (arrow, aria) = if active {
+                                match props.sort_dir {
+                                    SortDir::Asc => (
+                                        "↑",
+                                        format!("按{label}排序，当前升序，点击改为降序"),
+                                    ),
+                                    SortDir::Desc => (
+                                        "↓",
+                                        format!("按{label}排序，当前降序，点击改为升序"),
+                                    ),
+                                }
+                            } else {
+                                ("", format!("按{label}排序"))
+                            };
+                            let on_sort = props.on_sort.clone();
+                            let onclick =
+                                Callback::from(move |_| on_sort.emit(by));
+                            let class = if *right {
+                                "head-sort right"
+                            } else {
+                                "head-sort"
+                            };
+                            let arrow = if active {
+                                html! {
+                                    <span aria-hidden="true">{ " " }{ arrow }</span>
+                                }
+                            } else {
+                                Html::default()
+                            };
+                            html! {
+                                <button
+                                    type="button"
+                                    class={class}
+                                    title={aria.clone()}
+                                    aria-label={aria}
+                                    {onclick}
+                                >
+                                    { *label }{ arrow }
+                                </button>
+                            }
+                        }
+                        None => {
+                            if *right {
+                                html! { <span class="right">{ *label }</span> }
+                            } else {
+                                html! { <span>{ *label }</span> }
+                            }
                         }
                     })
                     .collect();

@@ -14,10 +14,11 @@ use yew_router::prelude::*;
 use nubeshelf_frontend::components::breadcrumb::Breadcrumb;
 use nubeshelf_frontend::components::file_list::FileList;
 use nubeshelf_frontend::components::lock_modal::LockModal;
+use nubeshelf_frontend::lib::sort::{SortBy, SortDir};
 use nubeshelf_frontend::lib::view_mode::ViewMode;
 use nubeshelf_frontend::route::preview_path_from_query;
-use nubeshelf_frontend::state::site::use_site_store;
 use nubeshelf_frontend::state::SiteStore;
+use nubeshelf_frontend::state::site::use_site_store;
 use nubeshelf_frontend::types::{Item, ItemKind};
 use nubeshelf_frontend::views::browser_view::{BrowserView, ViewModeToggle, ViewModeToggleProps};
 
@@ -85,9 +86,29 @@ struct FileListHarnessProps {
 #[function_component(FileListHarness)]
 fn file_list_harness(props: &FileListHarnessProps) -> Html {
     let on_open = Callback::from(|_: Item| {});
+    // Echoes the last header click as `last-sort:<wire>` so tests can assert
+    // which sortable heading was clicked.
+    let last_sort = use_state_eq(String::new);
+    let on_sort = {
+        let last_sort = last_sort.clone();
+        Callback::from(move |by: SortBy| {
+            last_sort.set(
+                match by {
+                    SortBy::Name => "name",
+                    SortBy::Size => "size",
+                    SortBy::Modified => "modified",
+                }
+                .to_string(),
+            )
+        })
+    };
     html! {
-        <FileList items={props.items.clone()} dir="/相册" mode={props.mode}
-            truncated={props.truncated} {on_open} />
+        <>
+            <span>{ format!("last-sort:{}", *last_sort) }</span>
+            <FileList items={props.items.clone()} dir="/相册" mode={props.mode}
+                truncated={props.truncated} {on_open}
+                sort_by={SortBy::Name} sort_dir={SortDir::Asc} {on_sort} />
+        </>
     }
 }
 
@@ -118,6 +139,16 @@ async fn file_list_grid_list_empty_and_truncated_notice() {
         text.contains("仅显示前 2000 项"),
         "truncated notice missing: {text}"
     );
+    // Grid mode has no sortable header row: no button carries a heading label.
+    let grid_buttons = root.query_selector_all("button").unwrap();
+    for i in 0..grid_buttons.length() {
+        let el: web_sys::Element = grid_buttons.item(i).unwrap().dyn_into().unwrap();
+        let label = el.text_content().unwrap_or_default();
+        assert!(
+            !label.contains("修改时间"),
+            "grid mode must have no sort-header button: {label}"
+        );
+    }
 
     // List mode: headings appear.
     let root = root_with_id("browser-list-list-root");
@@ -139,6 +170,46 @@ async fn file_list_grid_list_empty_and_truncated_notice() {
         );
     }
     assert!(text.contains("100% #1 相册"), "row name missing: {text}");
+
+    // Sortable headings are buttons; the current one (Name/Asc) shows ↑ and
+    // says so in its aria-label.
+    let name_button = button_by_text(&root, "名称");
+    assert!(
+        name_button.text_content().unwrap_or_default().contains("↑"),
+        "active sort heading must show the ascending arrow: {}",
+        name_button.text_content().unwrap_or_default()
+    );
+    assert!(
+        name_button
+            .get_attribute("aria-label")
+            .unwrap_or_default()
+            .contains("升序"),
+        "active sort heading aria-label must name the direction"
+    );
+    for label in ["大小", "修改时间"] {
+        button_by_text(&root, label);
+    }
+    // 类型 and 操作 are plain labels, never buttons.
+    let buttons = root.query_selector_all("button").unwrap();
+    for i in 0..buttons.length() {
+        let el: web_sys::Element = buttons.item(i).unwrap().dyn_into().unwrap();
+        let label = el.text_content().unwrap_or_default();
+        assert!(
+            !label.contains("类型") && !label.contains("操作"),
+            "non-sortable heading rendered as a button: {label}"
+        );
+    }
+    // Clicking 大小 reports SortBy::Size through on_sort.
+    button_by_text(&root, "大小")
+        .dyn_into::<web_sys::HtmlElement>()
+        .unwrap()
+        .click();
+    ticks(10).await;
+    let text = root.text_content().unwrap_or_default();
+    assert!(
+        text.contains("last-sort:size"),
+        "clicking the 大小 header must emit SortBy::Size: {text}"
+    );
 
     // Empty directory states the fact, not an error.
     let root = root_with_id("browser-list-empty-root");
@@ -181,7 +252,8 @@ fn thumb_swap_harness() -> Html {
         <>
             <button type="button" onclick={on_swap}>{ "切换顺序" }</button>
             <FileList items={items} dir="/相册" mode={ViewMode::Grid}
-                truncated={false} {on_open} />
+                truncated={false} {on_open} sort_by={SortBy::Name}
+                sort_dir={SortDir::Asc} on_sort={Callback::from(|_: SortBy| {})} />
         </>
     }
 }
@@ -220,10 +292,12 @@ async fn failed_thumbnail_does_not_stick_to_the_next_item_at_that_position() {
     ticks(10).await;
     let imgs = thumb_imgs(&root);
     assert_eq!(imgs.len(), 1, "failed thumb must fall back to the icon");
-    assert!(imgs[0]
-        .get_attribute("src")
-        .unwrap_or_default()
-        .contains("b.png"));
+    assert!(
+        imgs[0]
+            .get_attribute("src")
+            .unwrap_or_default()
+            .contains("b.png")
+    );
 
     // b.png moves into a.png's old position (first card). The failure must
     // stay with a.png, not stick to the position: b.png keeps its thumbnail.
@@ -268,7 +342,8 @@ fn mode_harness() -> Html {
         <>
             <ViewModeToggle mode={*mode} {on_change} />
             <FileList items={vec![item("a.png", ItemKind::Image)]} dir="/相册"
-                mode={*mode} {on_open} />
+                mode={*mode} {on_open} sort_by={SortBy::Name} sort_dir={SortDir::Asc}
+                on_sort={Callback::from(|_: SortBy| {})} />
         </>
     }
 }

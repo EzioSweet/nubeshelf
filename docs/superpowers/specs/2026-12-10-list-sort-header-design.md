@@ -26,14 +26,16 @@
   不改后端 API；`类型`、`操作` 两列不可排序（没有对应的排序键）；不把列表改成 `<table>`
   （保持现有 div 网格 + 共享 `--listing-row-*` 几何变量）。
 - 反目标（出现即失败）：工具栏残留 `#sortBy` 下拉或方向按钮；表头按钮与行几何漂移（表头必须读
-  同一几何变量）；网格模式出现第二个排序入口。
+  同一几何变量）；网格模式出现第二个排序入口。（初版口径；后续修正后 `#sortBy` 仅允许出现在
+  网格模式，列表模式残留即失败。）
 
 ## 方案（已考虑三案，选定第 2 案）
 
 1. 表头排序 + 网格保留工具栏下拉：永不同时出现、能力无损，但留两套入口代码。**未选**——用户选了
    彻底搬移。
-2. **完全移除工具栏排序（选定）**：排序入口唯一化为列表表头；网格只沿用最后选择。界面最简，
-   代价是网格模式不可改排序。
+2. **完全移除工具栏排序（初版选定，后为修正取代）**：排序入口唯一化为列表表头；网格只沿用最后
+   选择。界面最简，代价是网格模式不可改排序。后续修正实际落地为第 1 案的形态（列表表头 +
+   网格工具栏，永不同时出现，共用同一排序状态）。
 3. 表头与工具栏并存：改动最小，但与“搬到表头”不符，列表里出现两个同步入口。未选。
 
 ## 设计
@@ -48,7 +50,8 @@ pub fn sort_after_header_click(current: (SortBy, SortDir), clicked: SortBy) -> (
 
 - 点击当前列：方向取反（Asc ↔ Desc）。
 - 点击其它列：切换到该键，并用现有默认方向（名称 Asc、大小 Desc、修改时间 Desc）。
-- `BrowserView` 的 `default_dir` 迁入该函数（工具栏删除后只剩这一处调用方）。
+- `BrowserView` 的 `default_dir` 迁入 `lib/sort.rs` 并改为 `pub`：表头点击经本函数用之，
+  后续修正恢复的网格工具栏下拉亦复用同一份默认方向。
 
 ### 表头（`frontend/src/components/file_list.rs`）
 
@@ -66,6 +69,10 @@ pub fn sort_after_header_click(current: (SortBy, SortDir), clicked: SortBy) -> (
   只在 `FileList` 内使用，不影响外部。
 
 ### 工具栏（`frontend/src/views/browser_view.rs`）
+
+最终形态（后续修正后）：工具栏排序块恢复，但整体包在 `mode == ViewMode::Grid` 条件内渲染，
+与列表表头共用 `sort_sel`/`apply_sort`。以下初版删除清单是已被取代的中间态（实现于 Task 3，
+Task 5 按模式条件恢复）：
 
 - 删除：`SORT_OPTIONS`、`sort_value`、`sort_by_value`、`on_sort_change`、`on_toggle_dir`、
   工具栏中的 `.sort` 块（label + select + 方向按钮）、`sort_options` 渲染代码，
@@ -87,11 +94,11 @@ pub fn sort_after_header_click(current: (SortBy, SortDir), clicked: SortBy) -> (
 - `lib/sort.rs` host 单测：点击当前列取反、点击其它列用默认方向（名称 Asc / 大小·修改 Desc）；
   既有 `sort_items` 测试全保留。
 - WASM 测试 `frontend/tests/browser.rs`：
-  - 删除 `browser_sort_select_displays_state_default`（`#sortBy` 不再存在）；`BrowserViewHarness`
-    注释同步。
+  - 删除 `browser_sort_select_displays_state_default`；`BrowserViewHarness` 注释同步。
+    （后续修正后改为 `browser_toolbar_sort_only_in_grid_mode`：网格下 `#sortBy` 存在、列表下消失。）
   - `FileListHarness` 补 `sort_by` / `sort_dir` / `on_sort` props（捕获回调）：
     断言列表模式下三列为按钮、当前列箭头正确、点击 `大小` 表头上报 `SortBy::Size`、
     `类型`/`操作` 不是按钮；网格模式下无表头按钮。
-  - 断言 `BrowserView` 渲染结果中不存在 `#sortBy`。
+  - 断言列表模式下 `BrowserView` 渲染结果中不存在 `#sortBy`（网格模式下存在）。
 - 验证命令：`cargo test --manifest-path frontend/Cargo.toml`（host），以及可行的情况下
   `trunk build --release --locked`（WASM 编译）；WASM 测试套件按现有方式抽查。

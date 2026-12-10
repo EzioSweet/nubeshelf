@@ -1,2 +1,18 @@
-.superpowers/
-/target
+# Rust build output (any level; frontend/target/ is also covered by frontend/.gitignore)
+target/
+
+# Frontend leftovers from the old Node toolchain (frontend/dist/ is covered by frontend/.gitignore)
+node_modules/
+
+# Runtime data: the sled database holds credentials and session keys — never commit it
+/data/
+
+# Local agent tooling state (Superpowers and friends), same class as .superpowers/
+/.superpowers/
+.agents/
+AGENTS.md
+skills-lock.json
+
+# Misc local files
+*.pid
+.DS_Store

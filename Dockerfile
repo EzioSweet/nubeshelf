@@ -1,5 +1,6 @@
 # nubeshelf — single-binary OneDrive drive: frontend built by Trunk (Rust/WASM), backend by Rust,
-# shipped on a slim Debian runtime (spec §8).
+# shipped on an Alpine (musl) runtime (spec §8). Every stage is Alpine: the host target of the
+# rust:*-alpine images is x86_64-unknown-linux-musl, so the backend is a static musl binary.
 #
 # THE ORDER IS THE CONTRACT. `rust-embed` reads `frontend/dist/` at *compile time* of the backend
 # crate, so the frontend stage must have produced a real bundle before `cargo build --release`
@@ -12,13 +13,17 @@
 # ----------------------------------------------------------------------------------------------
 # 1/3 前端 — Yew + Trunk → frontend/dist
 # ----------------------------------------------------------------------------------------------
-# The full build needs a much newer Rust than the backend's MSRV (see README §2.1): the frontend
-# crate's floor is 1.84 and the pinned toolchain here is 1.99.1, matching `rust-version` in
-# frontend/Cargo.toml's toolchain story and Cargo.lock's resolution. The backend stage below
-# deliberately keeps its own image so its 1.82 MSRV contract is unchanged.
-FROM rust:1.99.1-slim-bookworm AS frontend
+# Both crates carry the same MSRV (1.92, see README §2.1), but the full build still pins a much
+# newer toolchain for this stage: 1.99.1, matching the resolution Cargo.lock was written against.
+# The backend stage below deliberately keeps its own image, pinned to exactly the 1.92 MSRV, so
+# the backend contract is proven by the image that builds it.
+FROM rust:1.99.1-alpine AS frontend
 
 WORKDIR /app/frontend
+
+# build-base gives trunk's own compile a C toolchain on the musl host; perl is for ring (pulled in
+# transitively by the frontend dependency tree) assembly generation.
+RUN apk add --no-cache build-base perl
 
 # Trunk drives cargo for the wasm32 target and then runs wasm-bindgen/wasm-opt; both tools are
 # fetched by Trunk itself during the build. Trunk is pinned (--locked, exact version) so the
@@ -38,14 +43,17 @@ RUN trunk build --release --locked
 # ----------------------------------------------------------------------------------------------
 # 2/3 后端 — Rust + Actix → target/release/nubeshelf
 # ----------------------------------------------------------------------------------------------
-FROM rust:slim-bookworm AS backend
+FROM rust:1.92-alpine AS backend
 
 WORKDIR /app
 
-# No apt-get: the dependency tree is pure Rust on the TLS side (reqwest with `rustls-tls`, no
-# native-tls/openssl), and `rust:slim-bookworm` already carries the C toolchain the few crates that
-# need one (ring, zstd) require. Verified against the linked binary: it needs only libc, libm and
-# libgcc, so nothing has to be installed to build it and nothing to run it.
+# The dependency tree is pure Rust on the TLS side (reqwest with `rustls-tls` -- ring +
+# webpki-roots, no native-tls/openssl), so the musl build needs only ring's build-time tools:
+# a C compiler (build-base) and perl for its assembly generation, plus linux-headers for the
+# syscalls ring probes. The resulting x86_64-unknown-linux-musl binary is statically linked --
+# nothing has to be installed to run it. The image is pinned to the 1.92 MSRV on purpose --
+# a green build here is the MSRV contract.
+RUN apk add --no-cache build-base perl linux-headers
 
 # -- Layer-cached dependency build ---------------------------------------------------------------
 # Cargo can't fetch-and-build dependencies without a crate to build them for, so a stub crate with
@@ -72,29 +80,29 @@ COPY --from=frontend /app/frontend/dist ./frontend/dist
 # Without this the image builds green and the container exits 0 in silence.
 COPY src ./src
 COPY tests ./tests
-RUN find src tests -type f -exec touch {} + && \
+RUN find src tests -type f -exec touch {} \; && \
     rm -rf target/release/nubeshelf target/release/.fingerprint/nubeshelf-* target/release/deps/nubeshelf-* && \
     cargo build --release --bin nubeshelf && \
     # Fail the build rather than ship a stub: the real server is tens of megabytes once the SPA is
-    # embedded, and it must answer --help with clap's usage text.
-    test "$(stat -c %s target/release/nubeshelf)" -gt 4000000 && \
+    # embedded, and it must answer --help with clap's usage text. BusyBox wc, not GNU stat -c.
+    test "$(wc -c < target/release/nubeshelf)" -gt 4000000 && \
     ./target/release/nubeshelf --help | grep -q -- --data-dir
 
 # ----------------------------------------------------------------------------------------------
 # 3/3 运行时 — the shipped image
 # ----------------------------------------------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
+FROM alpine:3.22 AS runtime
 
-# ca-certificates is not needed by the binary itself (rustls ships webpki-roots), but a slim image
-# without any CA store makes every later debugging step — curl, wget — fail, and it costs one layer.
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
+# ca-certificates is not needed by the binary itself (rustls ships webpki-roots), but an Alpine
+# image without any CA store makes every later debugging step — wget, openssl — fail, and it
+# costs one layer. The musl binary is static, so nothing else has to be installed to run it.
+RUN apk add --no-cache ca-certificates
 
 COPY --from=backend /app/target/release/nubeshelf /usr/local/bin/nubeshelf
 
-# The only writable directory: sled's data dir lives here (spec §3 — no config file, no env vars,
-# the CLI takes only --listen and --data-dir).
+# The only writable directory: sled's data dir lives here (spec §3 — no config file and no env-var
+# settings, the CLI takes only --listen and --data-dir; RUST_LOG may still tune log verbosity, and
+# logs go to stderr, so `docker logs` shows startup and request lines).
 VOLUME /data
 
 EXPOSE 8080

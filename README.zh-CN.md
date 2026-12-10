@@ -50,7 +50,7 @@ NubeShelf 用 Microsoft Graph 的授权码流程读取 OneDrive，需要你自�
 注意 **MSRV 与完整构建工具链不是一回事**：
 
 - **前后端 MSRV 都是 1.92、edition 都是 2024**（根目录与 `frontend/` 的 `Cargo.toml` 的 `rust-version` / `edition`）。只构建后端时 1.92 即可，更旧的工具链会在编译时报一个看不出原因的错；依赖也是按 1.92 解析的（`cargo +1.92 update` 只会锁 1.92 兼容的版本）。
-- **完整构建（前端 + 后端）用 Rust 1.99.1**：本仓库锁定用 1.99.1 工具链 + Trunk 0.22.2 构建前端，Docker 前端阶段也是这个版本（后端的 MSRV 则由 Docker 后端阶段精确钉住的 `rust:1.92-slim-bookworm` 证明，见第 5 节）。前端构建不需要 Node。
+- **完整构建（前端 + 后端）用 Rust 1.99.1**：本仓库锁定用 1.99.1 工具链 + Trunk 0.22.2 构建前端，Docker 前端阶段也是这个版本（后端的 MSRV 则由 Docker 后端阶段精确钉住的 `rust:1.92-alpine` 证明，见第 5 节）。前端构建不需要 Node。
 
 ```bash
 # 一次性准备前端工具（已有 trunk 0.22.2 时可跳过第二行）
@@ -200,7 +200,7 @@ docker build -t nubeshelf .
 docker run -d --name nubeshelf -p 8080:8080 -v nubeshelf:/data nubeshelf
 ```
 
-镜像是三阶段构建（见 `Dockerfile`）：`rust:1.99.1-slim-bookworm`（装 wasm32 target + Trunk 0.22.2 后 `trunk build --release --locked`）构建前端 → `rust:1.92-slim-bookworm` 构建后端 → `debian:bookworm-slim` 运行。后端阶段精确钉在 MSRV 1.92（绿构建即契约），完整构建的 1.99.1 只用于前端阶段，见 2.1。前端产物在 `cargo build --release` **之前** 拷进后端构建阶段，原因同 2.1。
+镜像是三阶段 Alpine/musl 构建（见 `Dockerfile`）：`rust:1.99.1-alpine`（装 wasm32 target + Trunk 0.22.2 后 `trunk build --release --locked`）构建前端 → `rust:1.92-alpine` 构建后端，产物为静态 `x86_64-unknown-linux-musl` 二进制 → `alpine:3.22` 运行。后端阶段精确钉在 MSRV 1.92（绿构建即契约），完整构建的 1.99.1 只用于前端阶段，见 2.1。前端产物在 `cargo build --release` **之前** 拷进后端构建阶段，原因同 2.1。
 
 运行时镜像里只有 `/usr/local/bin/nubeshelf` 和 `ca-certificates`；`/data` 是卷，sled 数据在里面。容器以 exec 形式启动，`docker stop` 会发 SIGTERM。
 

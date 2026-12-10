@@ -50,7 +50,7 @@ NubeShelf reads OneDrive through the Microsoft Graph authorization-code flow, so
 Note that **the MSRV and the full build toolchain are not the same thing**:
 
 - **Both frontend and backend require MSRV 1.92, edition 2024** (`rust-version` / `edition` in the root and `frontend/` `Cargo.toml`). Building only the backend needs 1.92; an older toolchain fails at compile time with an error that gives no hint at the cause. Dependencies are also resolved for 1.92 (`cargo +1.92 update` pins 1.92-compatible versions).
-- **A full build (frontend + backend) uses Rust 1.99.1**: this repo pins toolchain 1.99.1 + Trunk 0.22.2 for the frontend build, and the Docker frontend stage uses the same version (the backend MSRV is proven by the `rust:1.92-slim-bookworm` image pinned exactly in the Docker backend stage; see section 5). The frontend build needs no Node.
+- **A full build (frontend + backend) uses Rust 1.99.1**: this repo pins toolchain 1.99.1 + Trunk 0.22.2 for the frontend build, and the Docker frontend stage uses the same version (the backend MSRV is proven by the `rust:1.92-alpine` image pinned exactly in the Docker backend stage; see section 5). The frontend build needs no Node.
 
 ```bash
 # One-time frontend tooling (skip the second line if trunk 0.22.2 is already installed)
@@ -200,7 +200,7 @@ docker build -t nubeshelf .
 docker run -d --name nubeshelf -p 8080:8080 -v nubeshelf:/data nubeshelf
 ```
 
-The image is a three-stage build (see `Dockerfile`): `rust:1.99.1-slim-bookworm` installs the wasm32 target + Trunk 0.22.2 and runs `trunk build --release --locked` for the frontend → `rust:1.92-slim-bookworm` builds the backend → `debian:bookworm-slim` runs it. The backend stage is pinned exactly to MSRV 1.92 (a green build is the contract); the full-build 1.99.1 toolchain is only for the frontend stage (see 2.1). Frontend output is copied into the backend stage **before** `cargo build --release` for the reason given in 2.1.
+The image is a three-stage Alpine/musl build (see `Dockerfile`): `rust:1.99.1-alpine` installs the wasm32 target + Trunk 0.22.2 and runs `trunk build --release --locked` for the frontend → `rust:1.92-alpine` builds the backend as a static `x86_64-unknown-linux-musl` binary → `alpine:3.22` runs it. The backend stage is pinned exactly to MSRV 1.92 (a green build is the contract); the full-build 1.99.1 toolchain is only for the frontend stage (see 2.1). Frontend output is copied into the backend stage **before** `cargo build --release` for the reason given in 2.1.
 
 The runtime image contains only `/usr/local/bin/nubeshelf` and `ca-certificates`; `/data` is a volume and sled data lives inside it. The container runs with exec form, so `docker stop` sends SIGTERM.
 

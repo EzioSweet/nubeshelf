@@ -58,6 +58,30 @@ fn compare_optional<T: Ord>(a: &Option<T>, b: &Option<T>, dir: SortDir) -> Order
     }
 }
 
+/// The direction a freshly chosen key starts in: A→Z for a name, largest
+/// first for a size, newest first for a date.
+fn default_dir(by: SortBy) -> SortDir {
+    match by {
+        SortBy::Name => SortDir::Asc,
+        SortBy::Size | SortBy::Modified => SortDir::Desc,
+    }
+}
+
+/// What a click on a sortable list header does to the current sort: clicking
+/// the active column reverses it; clicking another column switches to that
+/// key in its [`default_dir`].
+pub fn sort_after_header_click(current: (SortBy, SortDir), clicked: SortBy) -> (SortBy, SortDir) {
+    if clicked == current.0 {
+        let dir = match current.1 {
+            SortDir::Asc => SortDir::Desc,
+            SortDir::Desc => SortDir::Asc,
+        };
+        (clicked, dir)
+    } else {
+        (clicked, default_dir(clicked))
+    }
+}
+
 /// Sorts a listing for display.
 ///
 /// Returns a new vector — the caller keeps the response untouched so a re-sort cannot drift
@@ -230,6 +254,32 @@ mod tests {
         assert_eq!(
             names(&sort_items(&items, SortBy::Modified, SortDir::Desc)),
             vec!["c", "b", "a", "x"]
+        );
+    }
+
+    #[test]
+    fn header_click_toggles_current_column_and_uses_default_dir_for_new_column() {
+        // 当前列取反
+        assert_eq!(
+            sort_after_header_click((SortBy::Name, SortDir::Asc), SortBy::Name),
+            (SortBy::Name, SortDir::Desc)
+        );
+        assert_eq!(
+            sort_after_header_click((SortBy::Size, SortDir::Desc), SortBy::Size),
+            (SortBy::Size, SortDir::Asc)
+        );
+        // 新列用默认方向：名称升、大小/修改降
+        assert_eq!(
+            sort_after_header_click((SortBy::Size, SortDir::Desc), SortBy::Name),
+            (SortBy::Name, SortDir::Asc)
+        );
+        assert_eq!(
+            sort_after_header_click((SortBy::Name, SortDir::Asc), SortBy::Size),
+            (SortBy::Size, SortDir::Desc)
+        );
+        assert_eq!(
+            sort_after_header_click((SortBy::Name, SortDir::Asc), SortBy::Modified),
+            (SortBy::Modified, SortDir::Desc)
         );
     }
 

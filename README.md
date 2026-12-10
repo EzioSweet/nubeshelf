@@ -6,7 +6,7 @@
 
 - 后端：Rust + Actix Web + sled（嵌入式 KV，存全部持久状态）
 - 前端：Yew（Rust/WASM）+ Trunk + stylist，构建产物由 `rust-embed` 打进二进制
-- 无配置文件、无环境变量：CLI 只有 `--listen` 与 `--data-dir`（外加一个仅限本机的 `admin recovery` 维护子命令），其余设置全部走网页并写入 sled
+- 无配置文件、设置不读环境变量：CLI 只有 `--listen` 与 `--data-dir`（外加一个仅限本机的 `admin recovery` 维护子命令），其余设置全部走网页并写入 sled。唯一例外是日志级别可用 `RUST_LOG` 调整（默认输出本站与访问日志到 stderr，无需设置即可开箱看到启动与请求日志；`RUST_LOG=warn` 可收窄，`=debug` 可放宽到依赖库）
 
 设计文档见 `docs/superpowers/specs/2026-12-01-onedrive-drive-design.md`；管理员 TOTP 与公开只读访问见 `docs/superpowers/specs/2026-12-08-admin-totp-design.md`。
 
@@ -45,10 +45,10 @@ NubeShelf 用 Microsoft Graph 的授权码流程读取 OneDrive，需要你自�
 
 **必须先构建前端，再构建/测试后端。**
 
-这里有**两个不同的 Rust 版本下限，不要混**：
+注意 **MSRV 与完整构建工具链不是一回事**：
 
-- **后端 MSRV 是 1.82**（根目录 `Cargo.toml` 的 `rust-version`；代码用到 1.82 稳定的 `Option::is_none_or`）。只构建后端时 1.82 即可，更旧的工具链会在编译时报一个看不出原因的错。
-- **完整构建（前端 + 后端）用 Rust 1.99.1**：前端 crate（`frontend/Cargo.toml`）的 MSRV 是 1.84（Yew 0.23 等依赖的下限），而本仓库锁定用 1.99.1 工具链 + Trunk 0.22.2 构建前端，Docker 前端阶段也是这个版本。前端构建不需要 Node。
+- **前后端 MSRV 都是 1.92、edition 都是 2024**（根目录与 `frontend/` 的 `Cargo.toml` 的 `rust-version` / `edition`）。只构建后端时 1.92 即可，更旧的工具链会在编译时报一个看不出原因的错；依赖也是按 1.92 解析的（`cargo +1.92 update` 只会锁 1.92 兼容的版本）。
+- **完整构建（前端 + 后端）用 Rust 1.99.1**：本仓库锁定用 1.99.1 工具链 + Trunk 0.22.2 构建前端，Docker 前端阶段也是这个版本（后端的 MSRV 则由 Docker 后端阶段精确钉住的 `rust:1.92-slim-bookworm` 证明，见第 5 节）。前端构建不需要 Node。
 
 ```bash
 # 一次性准备前端工具（已有 trunk 0.22.2 时可跳过第二行）
@@ -101,7 +101,9 @@ cargo test --release --test api_static
 | `--listen <addr>` | `0.0.0.0:8080` | 监听地址与端口 |
 | `--data-dir <dir>` | `./data` | 唯一可写目录，sled 数据在 `<dir>/app.db/` |
 
-没有别的参数，没有配置文件，不读环境变量。站点标题、公开访问开关、播放模式、Azure 凭据全部在 `/admin` 里改，写进 sled。
+没有别的参数，没有配置文件，设置不读环境变量。站点标题、公开访问开关、播放模式、Azure 凭据全部在 `/admin` 里改，写进 sled。
+
+启动后控制台（stderr，Docker 里即 `docker logs`）会打印监听地址、每条请求的访问日志（方法、路径、状态、字节数、耗时），服务端/API 的 5xx 错误与后台搜索索引的重建结果也会记为错误/警告行；路径只记不含查询串，避免 OAuth 回调的 `code` 进日志。日志级别默认 `nubeshelf=info,actix_web=info`，可用 `RUST_LOG=warn` 收窄或 `RUST_LOG=debug` 放宽（排查时连依赖库日志一起看）。
 
 维护用的子命令只有一个，且必须在**服务已停止**时跑（sled 独占数据目录）：`nubeshelf admin recovery --data-dir <dir>`，见第 4 节「旧实例：迁移与恢复」。
 
@@ -184,7 +186,7 @@ cargo test --release --test api_static
 接口按门禁分三类，没有第四类：
 
 - **公开**：`GET /api/config`（七个字段：`siteTitle`、`siteLogo`、`publicAccess`、`adminConfigured`、`setupRequired`、`migrationRequired`、`authorized`；**不含 Azure prefill，`rootPath` 仅管理员可见**，完整设置（含 `rootPath`）只由 `/api/settings` 给管理员，公开的 `/api/config` 仍是七字段）、`GET /api/me`（`{adminAuthenticated, canRead}`，`canRead = publicAccess || adminAuthenticated`）。
-- **读**（`publicAccess` 开着就匿名可用）：`/api/list`、`/api/stream`、`/api/preview`、`/api/raw`、`/api/thumb`、`/api/unlock`。
+- **读**（`publicAccess` 开着就匿名可用）：`/api/list`、`/api/stream`、`/api/preview`、`/api/raw`、`/api/thumb`、`/api/unlock`、`/api/search`、`/api/search/refresh`。
 - **仅管理员**：`GET/PUT /api/settings`、`GET /api/auth/start`、`GET /api/auth/callback`、`/api/favorites`（GET/POST/DELETE）、`/api/recent`（GET/POST）、`PUT /api/progress`，以及全部绑定/迁移/恢复端点（`/api/admin/*`）。`POST /api/logout` 不属于任何一类：它只是清掉当前浏览器的会话 Cookie，对谁都返回 200。
 
 `POST /api/login`（`{code}`）验证 6 位动态码并签发会话，是日常唯一的登入口；除此之外还有三条不需要既有会话、但各自要另一种证明的写路径：`POST /api/setup`（仅未配置实例）、`POST /api/admin/migrate`（旧站点口令）、`POST /api/admin/recover`（本机恢复令牌）。`POST /api/setup` 只暂存、不提交；提交要 `POST /api/setup/confirm`，`/api/admin/enrollment/confirm` 同理。二维码、绑定状态、设置与会话相关响应都带 `Cache-Control: no-store`，且不返回 TOTP secret 或 `otpauth://` URI。登录、初始化确认、迁移、恢复、重置和目录保护解锁的失败都受限速：每个直接连接地址 5 分钟 5 次，整个实例 5 分钟 30 次，超限返回 `429 rate_limited`。`X-Forwarded-For` 一律不信任（来源地址取直接连接方）。成功认证会清掉本地址的计数；实例级计数只由初始化确认清零，普通登录不会把它清零。
@@ -196,7 +198,7 @@ docker build -t nubeshelf .
 docker run -d --name nubeshelf -p 8080:8080 -v nubeshelf:/data nubeshelf
 ```
 
-镜像是三阶段构建（见 `Dockerfile`）：`rust:1.99.1-slim-bookworm`（装 wasm32 target + Trunk 0.22.2 后 `trunk build --release --locked`）构建前端 → `rust:slim-bookworm` 构建后端 → `debian:bookworm-slim` 运行。后端阶段保持原样（MSRV 1.82 的契约不变，完整构建的 1.99.1 只用于前端阶段，见 2.1）。前端产物在 `cargo build --release` **之前** 拷进后端构建阶段，原因同 2.1。
+镜像是三阶段构建（见 `Dockerfile`）：`rust:1.99.1-slim-bookworm`（装 wasm32 target + Trunk 0.22.2 后 `trunk build --release --locked`）构建前端 → `rust:1.92-slim-bookworm` 构建后端 → `debian:bookworm-slim` 运行。后端阶段精确钉在 MSRV 1.92（绿构建即契约），完整构建的 1.99.1 只用于前端阶段，见 2.1。前端产物在 `cargo build --release` **之前** 拷进后端构建阶段，原因同 2.1。
 
 运行时镜像里只有 `/usr/local/bin/nubeshelf` 和 `ca-certificates`；`/data` 是卷，sled 数据在里面。容器以 exec 形式启动，`docker stop` 会发 SIGTERM。
 
@@ -253,7 +255,8 @@ location / {
 |---|---|
 | 访问模式 | 默认公开完整只读（浏览、预览、播放、下载）；`/admin` 的 **公开访问** 开关可关闭它，改成只有管理员能读 |
 | 管理员登录 | `/admin` 输入认证器 App 的 6 位 TOTP 动态码，签发 7 天会话；顶栏 **管理** 常驻，登录后多出 **退出登录** |
-| 目录浏览 | 面包屑、网格/列表切换、文件夹优先排序；单目录最多 2000 项，超出提示"仅显示前 2000 项" |
+| 目录浏览 | 面包屑、网格/列表切换、文件夹优先的排序（列表模式点表头：名称/大小/修改时间可点、当前列带方向箭头，点已选列切换方向、点其它列按其默认方向排序；网格模式用工具栏下拉+方向按钮，两者共用同一排序，切换模式保持）；单目录最多 2000 项，超出提示"仅显示前 2000 项" |
+| 全局搜索 | 顶栏搜索框全盘检索文件名（按 `/` 快捷键聚焦；后台索引每 10 分钟重建，也可经 `POST /api/search/refresh` 立即刷新；索引未就绪时提示等待并轮询），点结果进入所在目录（文件夹）或打开文件预览 |
 | 根文件夹 | 默认 `/`（整个 OneDrive）。初始化向导或 `/admin` 可把根设为文件夹路径（如 `/Photos`；填已存在的文件夹路径；系统不校验存在性，填不存在的路径时列表报错）；浏览器以虚拟路径浏览，根自身显示为 `/`、面包屑不显示上层、无法越出根。改根立即生效、无需重新授权，改回 `/` 即恢复整盘；换根不影响解锁状态（解锁 Cookie 只证明知道口令、带口令版本号，与路径和根都无关）；目录保护清单是虚拟路径，按新根重新解释。收藏/最近访问存虚拟路径快照，换根后旧记录可能失效（404 或指向新根下的同名相对路径），不会自动迁移；播放进度按文件 id 记录，不受换根影响 |
 | 预览 | 图片灯箱（同目录左右切换）、文本（≤1 MiB）、PDF 内嵌 |
 | 缩略图 | 图片与视频卡片取 `/api/thumb`；没有缩略图时退回类型图标 |
@@ -265,6 +268,7 @@ location / {
 | 下载 | 预览浮层（以及音频播放条）里的 **下载**，走 `GET /api/stream?path=…&download=1`，保留原始文件名（`Content-Disposition: filename*=UTF-8''…`），`# ? ' % 空格 中文 emoji` 都能正确保存。文件卡片本身是一个按钮，不能再嵌一个下载按钮，所以这个操作在浮层里 |
 | 目录锁（目录保护） | 在 `/admin`「目录保护」里列出受保护的文件夹（相对根的虚拟路径，一行一个）并设一个统一口令：命中的目录及其子树需要输这个口令，输一次 7 天内全部打开；口令只存 PBKDF2 哈希不存明文，连错 5 次限速（429）；所有 `.` 开头的文件在界面里隐藏。**公开访问不会绕过它**。**升级注意**：盘里原有的 `.password` 文件不再生效——要继续保护，先在新设置里列好目录并设口令 |
 | 主题 | 全部颜色/圆角/字体收敛在 `frontend/src/styles.rs`（stylist 全局样式），改这一个文件即可换肤；内置深色 + 亮色，切换记在 localStorage（键名在 `frontend/src/lib/theme.rs`，与 `frontend/index.html` 的预加载内联脚本一致） |
+| 许可证 | BSD 3-Clause，见根目录 `LICENSE` |
 
 ## 8. 手工验收清单
 
@@ -276,7 +280,7 @@ location / {
 4. 关掉公开访问前，用另一个没有会话的浏览器（或无痕窗口）打开同一地址：应能浏览、预览、播放、下载。
 5. `/admin`：未登录时显示 6 位动态码输入框；输入认证器上的当前码后进入设置页；顶栏出现 **退出登录**。
 6. `/admin` 关掉 **公开访问** → 匿名浏览器刷新应被要求管理员登录（`/api/*` 返回 401），管理员自己仍能读；再打开回来，匿名读取恢复。
-7. 浏览 / 面包屑 / 排序 / 网格切换；图片灯箱左右切换；视频播放并拖动进度；音频播放条；文本与 PDF 预览。
+7. 浏览 / 面包屑 / 网格切换；排序：列表模式点表头（名称/大小/修改时间）切换升降序、当前列箭头正确，网格模式用工具栏下拉+方向按钮，切换模式排序保持；图片灯箱左右切换；视频播放并拖动进度；音频播放条；文本与 PDF 预览。
 8. 特殊字符文件（`# ? ' % 空格 中文 emoji`）能打开与下载，下载文件名正确（下载入口在预览浮层右上角）。
 8b. 图片/视频卡片显示缩略图；微软没给缩略图的文件退回 emoji 图标，不出现破图。
 8c. 收藏 / 删除收藏；最近访问列出刚看过的文件；播放中途关闭再开 → 续播，列表显示"已看 xx%"。这些只在管理员会话下出现。
@@ -304,6 +308,6 @@ location / {
 - **页面路由的 405 是空响应体**（只有 `Allow: GET, HEAD`）。JSON 错误信封是 `/api/*` 的契约，页面路由不是 API；`/api/*` 下的任何错误（包括未知路径、错误方法、请求体与查询串解析失败）都仍是 JSON 信封。
 - **回调地址只能替换，不能改回"留空推断"。** 一旦存了显式地址，`/admin` 里清空再保存不会把它抹掉（空值 = 保持不变）。要改回按域名推断，就把推断出来的那个地址原样填回去（字段的提示里就写着它）。
 - **目录保护是全局单一口令**：输一次口令，7 天内所有受保护目录都打开（没有按目录分别解锁）；改口令会立即让全部旧解锁 Cookie 失效。清单为空、或只填了清单没设口令时不保护任何目录；保护对象只能由管理员在 `/admin` 设置，盘里的 `.password` 文件不再生效。
-- **只读**：没有上传、删除、改名、移动，也没有多账户、分享链接、WebDAV、全局搜索、Office 文档预览、视频转码与外挂字幕。
+- **只读**：没有上传、删除、改名、移动，也没有多账户、分享链接、WebDAV、Office 文档预览、视频转码与外挂字幕。
 - **收藏/最近访问存的是快照**：OneDrive 端改名或移动后，旧记录点进去会 404（v1 不做追更）。
 - **单实例**：sled 独占数据目录，同一目录不能起两个进程。

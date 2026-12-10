@@ -15,7 +15,8 @@
 use crate::types::{Item, ItemKind};
 use std::cmp::Ordering;
 
-/// The key a listing can be sorted by; the labels live in the view's dropdown.
+/// The key a listing can be sorted by; the labels live in `FileList`'s
+/// headings (list mode) and the browser view's grid-mode toolbar dropdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortBy {
     Name,
@@ -60,7 +61,7 @@ fn compare_optional<T: Ord>(a: &Option<T>, b: &Option<T>, dir: SortDir) -> Order
 
 /// The direction a freshly chosen key starts in: A→Z for a name, largest
 /// first for a size, newest first for a date.
-fn default_dir(by: SortBy) -> SortDir {
+pub fn default_dir(by: SortBy) -> SortDir {
     match by {
         SortBy::Name => SortDir::Asc,
         SortBy::Size | SortBy::Modified => SortDir::Desc,

@@ -573,8 +573,8 @@ async fn location_query_with_leading_question_mark_yields_preview() {
 
 /// The full `BrowserView` under the same three contexts `App` provides. Its
 /// mount-time listing fetch fails against the test server, but the toolbar
-/// renders regardless — and carries no sort select: sorting lives on the
-/// list headers now (see `browser_has_no_toolbar_sort`).
+/// renders regardless. Its sort select is grid-only: list mode sorts from
+/// the headers (see `browser_toolbar_sort_only_in_grid_mode`).
 #[function_component(BrowserViewHarness)]
 fn browser_view_harness() -> Html {
     let site: SiteStore = use_site_store();
@@ -588,23 +588,32 @@ fn browser_view_harness() -> Html {
 }
 
 #[wasm_bindgen_test]
-async fn browser_has_no_toolbar_sort() {
-    let root = root_with_id("browser-no-toolbar-sort-root");
+async fn browser_toolbar_sort_only_in_grid_mode() {
+    let root = root_with_id("browser-toolbar-sort-mode-root");
     let _handle = yew::Renderer::<BrowserViewHarness>::with_root(root.clone().into()).render();
 
-    // Wait for the toolbar itself (the search box), so the absence below is
-    // about the sort controls and not about a half-mounted view.
+    // Default mode is grid: the toolbar carries the sort select and the
+    // standalone direction button (grid has no headers to sort from).
+    let mut found = false;
     for _ in 0..100 {
-        if root.query_selector("#fileSearch").unwrap().is_some() {
+        if root.query_selector("#sortBy").unwrap().is_some() {
+            found = true;
             break;
         }
         ticks(5).await;
     }
-    ticks(10).await;
+    assert!(found, "grid mode must render the toolbar sort select");
+    button_by_text(&root, "↑");
 
+    // List mode sorts from the headers instead: the toolbar controls go.
+    button_by_text(&root, "列表")
+        .dyn_into::<web_sys::HtmlElement>()
+        .unwrap()
+        .click();
+    ticks(10).await;
     assert!(
         root.query_selector("#sortBy").unwrap().is_none(),
-        "the toolbar sort select must be gone (sorting lives on the list headers)"
+        "list mode must not render the toolbar sort select"
     );
     let buttons = root.query_selector_all("button").unwrap();
     for i in 0..buttons.length() {
@@ -613,14 +622,26 @@ async fn browser_has_no_toolbar_sort() {
         assert_ne!(
             label.trim(),
             "↑",
-            "the standalone direction toggle must be gone"
+            "list mode must not render the standalone direction toggle"
         );
         assert_ne!(
             label.trim(),
             "↓",
-            "the standalone direction toggle must be gone"
+            "list mode must not render the standalone direction toggle"
         );
     }
+
+    // Restore grid (the toggle persists the choice to localStorage, which
+    // later BrowserView harnesses in this page would otherwise inherit).
+    button_by_text(&root, "网格")
+        .dyn_into::<web_sys::HtmlElement>()
+        .unwrap()
+        .click();
+    ticks(10).await;
+    assert!(
+        root.query_selector("#sortBy").unwrap().is_some(),
+        "switching back to grid must bring the toolbar sort select back"
+    );
 }
 
 /// Fetch stub for a truncated listing: one item, `truncated: true`.

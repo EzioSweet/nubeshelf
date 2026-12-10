@@ -1,6 +1,6 @@
-use actix_web::http::{header, Method, StatusCode};
+use actix_web::http::{Method, StatusCode, header};
 use actix_web::web::Data;
-use actix_web::{test, App};
+use actix_web::{App, test};
 use nubeshelf::build_app_state;
 use serde_json::Value;
 

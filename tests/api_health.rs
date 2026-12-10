@@ -1,5 +1,5 @@
 use actix_web::http::header;
-use actix_web::{test, web::Data, App};
+use actix_web::{App, test, web::Data};
 use nubeshelf::build_app_state;
 
 #[actix_web::test]

@@ -8,16 +8,16 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use actix_web::cookie::{Cookie, SameSite};
-use actix_web::http::header::{self, HeaderMap};
 use actix_web::http::StatusCode;
+use actix_web::http::header::{self, HeaderMap};
 use actix_web::web::Data;
-use actix_web::{test, App};
+use actix_web::{App, test};
 use nubeshelf::admin::PendingEnrollment;
 use nubeshelf::store::{Settings, StreamMode};
 use nubeshelf::web::api::unix_now;
 use nubeshelf::web::cookies::verify_session;
-use nubeshelf::{build_app_state_with, AppState};
-use serde_json::{json, Value};
+use nubeshelf::{AppState, build_app_state_with};
+use serde_json::{Value, json};
 use wiremock::MockServer;
 
 const CLIENT_ID: &str = "client-id-123";
@@ -228,7 +228,7 @@ impl Fixture {
 
 /// The code a correct authenticator shows for `secret` right now.
 ///
-/// `TOTP::generate` takes *seconds since the epoch* and does the step arithmetic itself, which is why
+/// `Totp::generate` takes *seconds since the epoch* and does the step arithmetic itself, which is why
 /// this is not `generate(now / 30)`.
 fn code_for(secret: &str) -> String {
     code_at(unix_now().max(0) as u64 / 30, secret)
@@ -237,7 +237,7 @@ fn code_for(secret: &str) -> String {
 /// The code a correct authenticator shows during `step`, i.e. at `step * 30` seconds.
 fn code_at(step: u64, secret: &str) -> String {
     let totp = nubeshelf::admin::totp_for_secret(secret).expect("staged secret is usable");
-    totp.generate(step * 30)
+    totp.generate(step * 30).to_string()
 }
 
 fn with_setup(req: test::TestRequest, cookie: Option<&str>) -> test::TestRequest {
@@ -423,13 +423,14 @@ async fn setup_start_returns_a_qr_and_commits_nothing() {
         pending.token_hash,
         nubeshelf::admin::hash_token(&f.state.secret, &token)
     );
-    assert!(!f
-        .state
-        .store
-        .get_str(PENDING_KEY)
-        .unwrap()
-        .unwrap()
-        .contains(&token));
+    assert!(
+        !f.state
+            .store
+            .get_str(PENDING_KEY)
+            .unwrap()
+            .unwrap()
+            .contains(&token)
+    );
 
     // The QR is the only secret-bearing artifact, and it is a rendered image.
     res.no_store();
@@ -935,10 +936,12 @@ async fn setup_without_client_id_is_rejected() {
     let res = f.setup(body).await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST);
     assert_eq!(res.error_code(), "bad_request");
-    assert!(!res.json()["error"]["message"]
-        .as_str()
-        .unwrap_or_default()
-        .is_empty());
+    assert!(
+        !res.json()["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    );
     assert!(!f.pending_exists());
     assert_eq!(f.stored_settings().client_id, "");
 }
@@ -1695,10 +1698,12 @@ async fn malformed_json_is_reported_as_a_json_envelope() {
         res.content_type()
     );
     assert_eq!(res.error_code(), "bad_request");
-    assert!(!res.json()["error"]["message"]
-        .as_str()
-        .unwrap_or_default()
-        .is_empty());
+    assert!(
+        !res.json()["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    );
 }
 
 #[actix_web::test]
@@ -1771,10 +1776,12 @@ async fn a_rejected_query_is_reported_as_a_json_envelope() {
         res.content_type()
     );
     assert_eq!(res.error_code(), "bad_request");
-    assert!(!res.json()["error"]["message"]
-        .as_str()
-        .unwrap_or_default()
-        .is_empty());
+    assert!(
+        !res.json()["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    );
 }
 
 #[actix_web::test]

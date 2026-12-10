@@ -1,6 +1,6 @@
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
@@ -154,12 +154,14 @@ mod tests {
         assert!(verify_unlock(b"k", &old_shape, 999).is_none());
         // Missing `ver`, and unknown extra fields, are likewise rejected.
         assert!(verify_unlock(b"k", &sign(b"k", r#"unlock:{"exp":1000}"#), 999).is_none());
-        assert!(verify_unlock(
-            b"k",
-            &sign(b"k", r#"unlock:{"exp":1000,"ver":1,"x":2}"#),
-            999
-        )
-        .is_none());
+        assert!(
+            verify_unlock(
+                b"k",
+                &sign(b"k", r#"unlock:{"exp":1000,"ver":1,"x":2}"#),
+                999
+            )
+            .is_none()
+        );
     }
 
     #[test]

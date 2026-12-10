@@ -1,11 +1,11 @@
-use actix_web::cookie::{time, Cookie, SameSite};
-use actix_web::http::header::{self, HeaderMap};
+use actix_web::cookie::{Cookie, SameSite, time};
 use actix_web::http::StatusCode;
+use actix_web::http::header::{self, HeaderMap};
 use actix_web::web::Data;
-use actix_web::{test, App};
+use actix_web::{App, test};
 use nubeshelf::store::{Settings, StreamMode};
-use nubeshelf::{build_app_state_with, AppState};
-use serde_json::{json, Value};
+use nubeshelf::{AppState, build_app_state_with};
+use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use url::Url;
 use wiremock::matchers::{body_string_contains, method, path as request_path};
@@ -30,6 +30,7 @@ fn code_at(step: i64) -> String {
     nubeshelf::admin::totp_for_secret(ADMIN_SECRET)
         .expect("the fixture secret is usable")
         .generate((step * 30) as u64)
+        .to_string()
 }
 
 fn current_step() -> i64 {
@@ -1138,10 +1139,12 @@ async fn a_corrupt_session_version_refuses_both_login_and_an_existing_session() 
     let res = f.get_settings(Some(&token)).await;
     assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(res.error_code(), "internal");
-    assert!(res.json()["error"]["message"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("会话版本"));
+    assert!(
+        res.json()["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("会话版本")
+    );
 
     // Issuance: the correct code no longer mints a cookie, and the failure is a server fault rather
     // than a silently version-`0` session.

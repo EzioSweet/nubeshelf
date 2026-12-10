@@ -255,18 +255,35 @@ impl SearchIndex {
             state.failed = None;
         }
         let outcome = build_entries(graph, caches, root).await;
-        let mut state = self.state.write().expect("index state poisoned");
-        state.building = false;
-        match outcome {
-            Ok((entries, complete)) => {
-                state.entries = Arc::new(entries);
-                state.root = root.to_string();
-                state.complete = complete;
-                state.ready = true;
-                state.failed = None;
+        // Publish under the lock, log after it is dropped: the rebuild
+        // outcome is the one signal a silent background loop owes the
+        // operator (it runs every ten minutes with nobody watching).
+        let rebuild = {
+            let mut state = self.state.write().expect("index state poisoned");
+            state.building = false;
+            match outcome {
+                Ok((entries, complete)) => {
+                    let count = entries.len();
+                    state.entries = Arc::new(entries);
+                    state.root = root.to_string();
+                    state.complete = complete;
+                    state.ready = true;
+                    state.failed = None;
+                    Ok((count, complete))
+                }
+                Err(error) => {
+                    let message = graph_error_message(&error);
+                    state.failed = Some(message.clone());
+                    Err(message)
+                }
             }
-            Err(error) => {
-                state.failed = Some(graph_error_message(&error));
+        };
+        match rebuild {
+            Ok((count, complete)) => {
+                log::info!("search index rebuilt root={root} entries={count} complete={complete}");
+            }
+            Err(message) => {
+                log::warn!("search index rebuild failed root={root}: {message}");
             }
         }
     }

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use nubeshelf::graph::{Graph, GraphError, Item, ItemKind, OAuthEndpoints, TokenManager};
 use nubeshelf::store::{Settings, Store};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use wiremock::matchers::{bearer_token, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};

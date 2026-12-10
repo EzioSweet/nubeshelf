@@ -11,12 +11,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use actix_web::{get, HttpResponse, Responder};
+use actix_web::{HttpResponse, Responder, get};
 use anyhow::{Context, Result};
 use tokio::sync::RwLock;
 
 use crate::cache::Caches;
-use crate::graph::{Graph, OAuthEndpoints, TokenManager, DEFAULT_MAX_ITEMS, GRAPH_BASE};
+use crate::graph::{DEFAULT_MAX_ITEMS, GRAPH_BASE, Graph, OAuthEndpoints, TokenManager};
 use crate::search_index::SearchIndex;
 use crate::store::{Settings, Store};
 use crate::web::api::ApiError;

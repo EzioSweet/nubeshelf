@@ -1,10 +1,11 @@
 [package]
 name = "nubeshelf"
-version = "0.1.0"
-edition = "2021"
-# The oldest toolchain the code is known to build on. `Option::is_none_or` (src/web/api.rs) is
-# stabilised in 1.82, which is what sets the floor; everything else in use is older.
-rust-version = "1.82"
+version = "0.1.1"
+edition = "2024"
+# The project MSRV is 1.92 (the frontend crate carries the same floor). Edition 2024 alone
+# would need only 1.85; 1.92 is the declared floor, and every dependency below is resolved
+# against it (`cargo +1.92 update` / `cargo +1.92 check` must stay green).
+rust-version = "1.92"
 
 [dependencies]
 actix-web = "4"
@@ -14,23 +15,30 @@ serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 sled = "0.34"
 anyhow = "1"
-base64 = "0.22"
-hmac = "0.12"
-sha2 = "0.10"
-rand = "0.8"
+base64 = "0.23"
+hmac = "0.13"
+sha2 = "0.11"
+rand = "0.10"
 thiserror = "2"
+log = "0.4"
+# The binary initialises it with a fixed `info` default; `RUST_LOG` may still narrow or
+# widen it. 0.11 needs Rust 1.85, comfortably under the 1.92 floor above.
+env_logger = "0.11"
 unicode-normalization = "0.1"
 percent-encoding = "2"
+# Pinned to 0.12 on purpose: reqwest 0.13's `rustls` feature hardwires the aws-lc-rs provider
+# plus platform-verifier roots and offers no ring feature (the `rustls-tls` name is gone), so
+# staying on 0.12 keeps TLS on ring + webpki-roots. `form` needs no explicit feature on 0.12.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 url = "2"
 moka = { version = "0.12", features = ["future"] }
 mime_guess = "2"
 futures-util = "0.3"
 rust-embed = "8"
-# Pinned below the current majors on purpose: totp-rs 6 needs Rust 1.88 and qrcode 0.15 needs 1.85,
-# both above the 1.82 floor set above (the 5.x line of totp-rs needs only 1.66).
-totp-rs = { version = "5.2", features = ["gen_secret", "otpauth"] }
-qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+# totp-rs 6 needs Rust 1.88 and qrcode 0.15 needs 1.85 -- both fit the 1.92 floor above,
+# so the old MSRV-driven pins (5.2 / 0.14.1 for the 1.82 floor) are lifted.
+totp-rs = { version = "6", features = ["gen_secret", "otpauth"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -6,11 +6,11 @@
 
 use actix_web::http::StatusCode;
 use actix_web::web::Data;
-use actix_web::{test, App};
-use nubeshelf::store::{hash_folder_password, Settings};
+use actix_web::{App, test};
+use nubeshelf::store::{Settings, hash_folder_password};
 use nubeshelf::util::graph_escape;
-use nubeshelf::{build_app_state_with, AppState};
-use serde_json::{json, Value};
+use nubeshelf::{AppState, build_app_state_with};
+use serde_json::{Value, json};
 use wiremock::matchers::{method, path as request_path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

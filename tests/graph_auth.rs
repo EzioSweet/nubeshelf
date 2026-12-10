@@ -1,11 +1,11 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use nubeshelf::graph::{GraphError, OAuthEndpoints, TokenManager};
 use nubeshelf::store::{Settings, Store};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use url::Url;
 use wiremock::matchers::{body_string_contains, method, path};
@@ -402,8 +402,10 @@ async fn authorize_url_follows_tenant_changes() {
         OAuthEndpoints::microsoft(),
     );
     let production_url = production.authorize_url(REDIRECT_URI, "s");
-    assert!(production_url
-        .starts_with("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize?"));
+    assert!(
+        production_url
+            .starts_with("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize?")
+    );
 }
 
 #[tokio::test]

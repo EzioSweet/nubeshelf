@@ -16,9 +16,9 @@
 
 use std::borrow::Cow;
 
-use actix_web::http::header;
 use actix_web::http::Method;
-use actix_web::{web, HttpRequest, HttpResponse, Responder, ResponseError};
+use actix_web::http::header;
+use actix_web::{HttpRequest, HttpResponse, Responder, ResponseError, web};
 use rust_embed::RustEmbed;
 
 use crate::web::api::ApiError;
@@ -357,9 +357,11 @@ mod tests {
             header_of(&shell, header::CACHE_CONTROL.as_str()).as_deref(),
             Some(NO_CACHE)
         );
-        assert!(header_of(&shell, header::CONTENT_TYPE.as_str())
-            .unwrap()
-            .starts_with("text/html"));
+        assert!(
+            header_of(&shell, header::CONTENT_TYPE.as_str())
+                .unwrap()
+                .starts_with("text/html")
+        );
         assert_eq!(
             body_of(shell).await,
             "<!doctype html><div id=\"app\"></div>"

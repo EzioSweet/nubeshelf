@@ -4,15 +4,15 @@
 //! Nothing here touches HTTP. The handlers in later tasks own the status codes; this module only
 //! decides whether a code is valid, which time step it matched, and what a QR payload looks like.
 
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use qrcode::render::svg;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use qrcode::QrCode;
+use qrcode::render::svg;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use totp_rs::{Algorithm, Secret, TOTP};
+use totp_rs::{Algorithm, Builder, Secret, Totp};
 
-use crate::store::{now_secs, Settings, Store};
+use crate::store::{Settings, Store, now_secs};
 use crate::web::cookies::hmac_sha256;
 
 /// How long a pending enrollment (setup, migration, recovery, reset) stays confirmable.
@@ -203,27 +203,27 @@ pub fn new_secret() -> String {
 }
 
 /// The TOTP parameters for `secret`: SHA-1, 6 digits, 30 s, one period of skew, fixed label.
-pub fn totp_for_secret(secret: &str) -> Result<TOTP, AdminError> {
+pub fn totp_for_secret(secret: &str) -> Result<Totp, AdminError> {
     totp_from_bytes(decode_secret(secret)?)
 }
 
 /// Builds the TOTP from already-decoded secret bytes, so callers that need both do not decode twice.
-fn totp_from_bytes(bytes: Vec<u8>) -> Result<TOTP, AdminError> {
-    TOTP::new(
-        Algorithm::SHA1,
-        DIGITS,
-        SKEW,
-        PERIOD_SECS,
-        bytes,
-        Some(ISSUER.to_string()),
-        ACCOUNT_NAME.to_string(),
-    )
-    .map_err(|_| AdminError::InvalidSecret)
+fn totp_from_bytes(bytes: Vec<u8>) -> Result<Totp, AdminError> {
+    Builder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(DIGITS as u8)
+        .with_skew(SKEW as u16)
+        .with_step_duration(PERIOD_SECS)
+        .with_secret(bytes)
+        .with_issuer(Some(ISSUER))
+        .with_account_name(ACCOUNT_NAME)
+        .build()
+        .map_err(|_| AdminError::InvalidSecret)
 }
 
 fn decode_secret(secret: &str) -> Result<Vec<u8>, AdminError> {
-    Secret::Encoded(secret.to_string())
-        .to_bytes()
+    Secret::try_from_base32(secret)
+        .map(|secret| secret.as_bytes().to_vec())
         .map_err(|_| AdminError::InvalidSecret)
 }
 
@@ -252,7 +252,8 @@ pub fn verify_code(secret: &str, code: &str, now: i64, last_step: u64) -> Result
     // already spent is reported as replayed rather than silently matching a newer step.
     let first = current.saturating_sub(SKEW as u64);
     for step in first..=(current + SKEW as u64) {
-        if !codes_match(&secret_bytes, &totp.generate(step * PERIOD_SECS), code) {
+        let generated = totp.generate(step * PERIOD_SECS).to_string();
+        if !codes_match(&secret_bytes, &generated, code) {
             continue;
         }
         return if step <= last_step {
@@ -270,7 +271,8 @@ pub fn verify_code(secret: &str, code: &str, now: i64, last_step: u64) -> Result
 /// returned, so callers cannot leak it by serialising this value.
 pub fn qr_data_url(secret: &str) -> Result<String, AdminError> {
     let totp = totp_for_secret(secret)?;
-    let code = QrCode::new(totp.get_url()).map_err(|_| AdminError::QrEncoding)?;
+    let url = totp.to_url().map_err(|_| AdminError::QrEncoding)?;
+    let code = QrCode::new(url).map_err(|_| AdminError::QrEncoding)?;
     let svg = code
         .render::<svg::Color>()
         .min_dimensions(QR_MIN_PX, QR_MIN_PX)
@@ -345,11 +347,7 @@ pub fn hash_token(session_secret: &[u8], token: &str) -> String {
 
 /// Base32 (RFC 4648, unpadded), the encoding `otpauth://` and authenticator apps expect.
 fn to_base32(bytes: &[u8]) -> String {
-    match Secret::Raw(bytes.to_vec()).to_encoded() {
-        Secret::Encoded(encoded) => encoded,
-        // `to_encoded` only ever returns `Encoded`; the arm is here to keep the match total.
-        Secret::Raw(_) => unreachable!("Secret::to_encoded always returns Secret::Encoded"),
-    }
+    Secret::from(bytes.to_vec()).to_base32()
 }
 
 /// Compares two codes through fixed-width HMACs, so the loop always runs over exactly 32 bytes and
@@ -377,19 +375,20 @@ mod tests {
         totp_for_secret(SECRET)
             .unwrap()
             .generate((step * PERIOD_SECS as i64) as u64)
+            .to_string()
     }
 
     #[test]
     fn rfc6238_test_vectors() {
         let totp = totp_for_secret(SECRET).unwrap();
-        assert_eq!(totp.generate(59), "287082");
-        assert_eq!(totp.generate(1_111_111_109), "081804");
-        assert_eq!(totp.generate(1_234_567_890), "005924");
+        assert_eq!(totp.generate(59).to_string(), "287082");
+        assert_eq!(totp.generate(1_111_111_109).to_string(), "081804");
+        assert_eq!(totp.generate(1_234_567_890).to_string(), "005924");
     }
 
     #[test]
     fn otpauth_uri_uses_the_fixed_label() {
-        let url = totp_for_secret(SECRET).unwrap().get_url();
+        let url = totp_for_secret(SECRET).unwrap().to_url().unwrap();
         assert!(
             url.starts_with("otpauth://totp/nubeshelf:admin?secret="),
             "{url}"
@@ -474,10 +473,15 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(first.len(), 32, "20 bytes encode to 32 Base32 chars");
         assert!(!first.contains('='));
-        assert!(first
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c)));
-        assert_eq!(Secret::Encoded(first.clone()).to_bytes().unwrap().len(), 20);
+        assert!(
+            first
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c))
+        );
+        assert_eq!(
+            Secret::try_from_base32(&first).unwrap().as_bytes().len(),
+            20
+        );
         assert!(totp_for_secret(&second).is_ok());
     }
 

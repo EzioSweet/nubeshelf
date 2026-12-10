@@ -13,19 +13,19 @@
 //! read endpoint (`api_list`, `api_stream`, `api_unlock`, `api_state`, `api_auth`) cover their own
 //! matrices, and this file pins the rules that cut across all of them.
 
-use actix_web::cookie::{time, Cookie, SameSite};
-use actix_web::http::header::{self, HeaderMap};
+use actix_web::cookie::{Cookie, SameSite, time};
 use actix_web::http::StatusCode;
+use actix_web::http::header::{self, HeaderMap};
 use actix_web::web::Data;
-use actix_web::{test as web_test, App};
+use actix_web::{App, test as web_test};
 use nubeshelf::admin::{
-    clear_expired_pending, delete_pending, hash_token, load_pending, store_pending, EnrollmentKind,
-    PendingEnrollment, ENROLLMENT_TTL_SECS, PENDING_ENROLLMENT_KEY,
+    ENROLLMENT_TTL_SECS, EnrollmentKind, PENDING_ENROLLMENT_KEY, PendingEnrollment,
+    clear_expired_pending, delete_pending, hash_token, load_pending, store_pending,
 };
 use nubeshelf::store::Settings;
 use nubeshelf::web::cookies::verify_session;
-use nubeshelf::{build_app_state_with, AppState};
-use serde_json::{json, Value};
+use nubeshelf::{AppState, build_app_state_with};
+use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use wiremock::matchers::{method, path as request_path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -153,12 +153,13 @@ async fn an_expired_record_is_removed_when_it_is_read() {
         ..setup_record(nubeshelf::web::api::unix_now())
     };
     store_pending(&f.state.store, &record).expect("store an expired record");
-    assert!(f
-        .state
-        .store
-        .get_str(PENDING_ENROLLMENT_KEY)
-        .unwrap()
-        .is_some());
+    assert!(
+        f.state
+            .store
+            .get_str(PENDING_ENROLLMENT_KEY)
+            .unwrap()
+            .is_some()
+    );
 
     assert_eq!(load_pending(&f.state.store).unwrap(), None);
     assert!(
@@ -243,6 +244,7 @@ fn code_at(step: i64, secret: &str) -> String {
     nubeshelf::admin::totp_for_secret(secret)
         .expect("the fixture secret is usable")
         .generate((step * 30) as u64)
+        .to_string()
 }
 
 fn current_step() -> i64 {

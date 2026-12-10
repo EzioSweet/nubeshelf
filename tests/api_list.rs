@@ -1,11 +1,11 @@
 use actix_web::cookie::Cookie;
 use actix_web::http::StatusCode;
 use actix_web::web::Data;
-use actix_web::{test, App};
-use nubeshelf::store::{hash_folder_password, Settings};
+use actix_web::{App, test};
+use nubeshelf::store::{Settings, hash_folder_password};
 use nubeshelf::util::graph_escape;
-use nubeshelf::{build_app_state_with, AppState};
-use serde_json::{json, Value};
+use nubeshelf::{AppState, build_app_state_with};
+use serde_json::{Value, json};
 use wiremock::matchers::{method, path as request_path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -490,10 +490,12 @@ async fn a_missing_refresh_token_is_a_503_unconfigured() {
     let res = f.get("/api/list?path=/").await;
     assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(res.error_code(), "unconfigured");
-    assert!(res.json()["error"]["message"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("授权"));
+    assert!(
+        res.json()["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("授权")
+    );
 }
 
 #[actix_web::test]
@@ -516,10 +518,12 @@ async fn a_rejected_refresh_token_asks_for_reauthorization_without_a_401() {
     // The code, not only the status, has to say "re-authorize": a routine token expiry must stay
     // distinguishable from a genuine server bug (`internal`).
     assert_eq!(res.error_code(), "reauthorize");
-    assert!(res.json()["error"]["message"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("重新授权"));
+    assert!(
+        res.json()["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("重新授权")
+    );
 }
 
 #[actix_web::test]
@@ -741,10 +745,12 @@ async fn a_throttled_listing_stays_a_retryable_502_upstream() {
     let res = f.get("/api/list?path=/").await;
     assert_eq!(res.status, StatusCode::BAD_GATEWAY);
     assert_eq!(res.error_code(), "upstream");
-    assert!(res.json()["error"]["message"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("429"));
+    assert!(
+        res.json()["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("429")
+    );
 }
 
 #[actix_web::test]

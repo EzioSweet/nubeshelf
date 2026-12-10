@@ -1,10 +1,10 @@
 use actix_web::cookie::Cookie;
 use actix_web::http::StatusCode;
 use actix_web::web::Data;
-use actix_web::{test, App};
+use actix_web::{App, test};
 use nubeshelf::store::Settings;
-use nubeshelf::{build_app_state_with, AppState};
-use serde_json::{json, Value};
+use nubeshelf::{AppState, build_app_state_with};
+use serde_json::{Value, json};
 use wiremock::matchers::{method, path as request_path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

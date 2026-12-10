@@ -1,11 +1,11 @@
 use std::sync::{Arc, Mutex as SyncMutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::Client;
 use serde::Deserialize;
 use tokio::sync::{Mutex, RwLock};
-use url::{form_urlencoded, Url};
+use url::{Url, form_urlencoded};
 
 use crate::store::{Settings, Store};
 

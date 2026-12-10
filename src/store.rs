@@ -5,8 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use base64::Engine;
-use hmac::{Hmac, Mac};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
 use sled::Db;
 
@@ -49,11 +49,7 @@ pub(crate) const ADMIN_RECOVERY_TICKET_KEY: &str = "meta:admin_recovery_ticket";
 /// commit, and the legacy migration that has to materialise the flag before it deletes the site
 /// password `Settings::load` would otherwise derive it from.
 pub(crate) fn public_access_literal(value: bool) -> &'static [u8] {
-    if value {
-        b"true"
-    } else {
-        b"false"
-    }
+    if value { b"true" } else { b"false" }
 }
 
 const PROGRESS_PREFIX: &str = "progress:";

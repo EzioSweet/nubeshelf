@@ -11,19 +11,19 @@
 //! through the enrollment door without the admin session that started it.
 
 use actix_web::cookie::Cookie;
-use actix_web::http::header::{self, HeaderMap};
 use actix_web::http::StatusCode;
+use actix_web::http::header::{self, HeaderMap};
 use actix_web::web::Data;
-use actix_web::{test as web_test, App};
+use actix_web::{App, test as web_test};
 use nubeshelf::admin::{
-    hash_token, issue_recovery_token, store_pending, totp_for_secret, EnrollmentKind,
-    PendingEnrollment, ENROLLMENT_TTL_SECS, RECOVERY_TTL_SECS,
+    ENROLLMENT_TTL_SECS, EnrollmentKind, PendingEnrollment, RECOVERY_TTL_SECS, hash_token,
+    issue_recovery_token, store_pending, totp_for_secret,
 };
 use nubeshelf::store::{Settings, Store};
 use nubeshelf::web::api::unix_now;
 use nubeshelf::web::cookies::{sign_session, verify_session};
-use nubeshelf::{build_app_state_with, AppState};
-use serde_json::{json, Value};
+use nubeshelf::{AppState, build_app_state_with};
+use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use wiremock::MockServer;
 
@@ -56,6 +56,7 @@ fn code_at(step: i64, secret: &str) -> String {
     totp_for_secret(secret)
         .expect("the fixture secret is usable")
         .generate((step * 30) as u64)
+        .to_string()
 }
 
 fn current_step() -> i64 {

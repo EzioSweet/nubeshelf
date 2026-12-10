@@ -3,34 +3,34 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use actix_web::cookie::{time, Cookie, CookieBuilder, SameSite};
+use actix_web::cookie::{Cookie, CookieBuilder, SameSite, time};
 use actix_web::http::header;
 use actix_web::{
-    delete, get, post, put, web, HttpRequest, HttpResponse, HttpResponseBuilder, ResponseError,
+    HttpRequest, HttpResponse, HttpResponseBuilder, ResponseError, delete, get, post, put, web,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::AppState;
 use crate::admin;
 use crate::graph::{GraphError, Item, ItemKind, ListResult, REFRESH_TOKEN_KEY, TOO_LARGE};
 use crate::search_index::{lock_allows_file, lock_allows_folder, name_matches, parent_of};
 use crate::store::{
-    hash_folder_password, now_secs, public_access_literal, verify_folder_password, Progress,
-    Settings, StreamMode, ADMIN_LAST_TOTP_STEP_KEY, ADMIN_RECOVERY_TICKET_KEY,
-    ADMIN_SESSION_VERSION_KEY, ADMIN_TOTP_SECRET_KEY, MAX_FOLDER_PASSWORD_LEN, PUBLIC_ACCESS_KEY,
-    SITE_PASSWORD_KEY,
+    ADMIN_LAST_TOTP_STEP_KEY, ADMIN_RECOVERY_TICKET_KEY, ADMIN_SESSION_VERSION_KEY,
+    ADMIN_TOTP_SECRET_KEY, MAX_FOLDER_PASSWORD_LEN, PUBLIC_ACCESS_KEY, Progress, SITE_PASSWORD_KEY,
+    Settings, StreamMode, hash_folder_password, now_secs, public_access_literal,
+    verify_folder_password,
 };
 use crate::util::{join_root, normalize_path, normalize_root_path};
 use crate::web::cookies::{
-    hmac_sha256, sign_session, sign_unlock, verify_session, verify_unlock, COOKIE_TTL_SECS,
-    SESSION_COOKIE, UNLOCK_COOKIE,
+    COOKIE_TTL_SECS, SESSION_COOKIE, UNLOCK_COOKIE, hmac_sha256, sign_session, sign_unlock,
+    verify_session, verify_unlock,
 };
 use crate::web::guard::filter_hidden;
 use crate::web::rate_limit::GLOBAL_SCOPE;
 use crate::web::stream::{
     content_disposition, download_name, fetch, inline_view, preview_view, proxy,
 };
-use crate::AppState;
 
 const DEFAULT_TENANT: &str = "organizations";
 
@@ -231,6 +231,18 @@ impl ResponseError for ApiError {
     }
 
     fn error_response(&self) -> HttpResponse {
+        // 5xx is the server's fault (or upstream's): leave a line an
+        // operator can find in `docker logs`. The message logged is the
+        // one already returned to the client, so nothing new is exposed.
+        // 4xx stays in the access log only — it is the caller's mistake.
+        if self.status.is_server_error() {
+            log::error!(
+                "api {} {}: {}",
+                self.status.as_u16(),
+                self.code,
+                self.message
+            );
+        }
         let mut error = json!({ "code": self.code, "message": self.message });
         if let Some(locked_at) = self.locked_at.as_ref() {
             error["lockedAt"] = json!(locked_at);
@@ -661,7 +673,7 @@ fn pending_unlocked_by(
     {
         admin::PendingStatus::Live(record) => *record,
         admin::PendingStatus::Expired => {
-            return Err(ApiError::enrollment_expired("绑定已过期，请重新开始"))
+            return Err(ApiError::enrollment_expired("绑定已过期，请重新开始"));
         }
         admin::PendingStatus::Absent => return Err(ApiError::unauthorized("没有进行中的绑定")),
     };
@@ -865,7 +877,7 @@ pub async fn setup_confirm(
         }
         // The staged secret is one we generated, so this is a server fault, not the caller's.
         Err(admin::AdminError::InvalidSecret) | Err(admin::AdminError::QrEncoding) => {
-            return Err(ApiError::internal("绑定状态无效"))
+            return Err(ApiError::internal("绑定状态无效"));
         }
     };
 
@@ -1306,7 +1318,7 @@ pub async fn admin_otp_start(
         }
         // The committed secret is one this instance generated, so this is a server fault.
         Err(admin::AdminError::InvalidSecret) | Err(admin::AdminError::QrEncoding) => {
-            return Err(ApiError::internal("管理员认证状态无效"))
+            return Err(ApiError::internal("管理员认证状态无效"));
         }
     };
 
@@ -1454,7 +1466,7 @@ pub async fn admin_enrollment_confirm(
         }
         // The staged secret is one we generated, so this is a server fault, not the caller's.
         Err(admin::AdminError::InvalidSecret) | Err(admin::AdminError::QrEncoding) => {
-            return Err(ApiError::internal("绑定状态无效"))
+            return Err(ApiError::internal("绑定状态无效"));
         }
     };
 
@@ -1635,7 +1647,7 @@ pub async fn login(
         }
         // The stored secret is one we generated, so this is a server fault, not the caller's.
         Err(admin::AdminError::InvalidSecret) | Err(admin::AdminError::QrEncoding) => {
-            return Err(ApiError::internal("管理员认证状态无效"))
+            return Err(ApiError::internal("管理员认证状态无效"));
         }
     };
     // Persisted *durably* before the session is minted: a code that authenticated one request must

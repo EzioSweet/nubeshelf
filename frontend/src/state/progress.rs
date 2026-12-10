@@ -22,7 +22,7 @@
 //! must not be called finished anywhere in this file: the frontend would
 //! promise a deletion the server will not perform.
 
-use crate::api::{put_progress, ApiError};
+use crate::api::{ApiError, put_progress};
 use crate::types::Progress;
 
 /// The interval the spec names for a progress report while playing (§7.3).

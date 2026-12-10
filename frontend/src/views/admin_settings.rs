@@ -35,8 +35,8 @@
 //! [`reset_start_outcome`], [`reset_confirm_outcome`], [`guarded_payload`])
 //! so the rules are host-testable; the component only runs the calls.
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -44,11 +44,11 @@ use yew_router::prelude::*;
 use crate::api::admin::{confirm_admin_enrollment, keeps_qr_on_failure, start_otp_reset};
 use crate::api::client::{ApiError, OkResponse};
 use crate::api::settings::{
-    build_settings_payload, credential_changes, get_settings, is_blank, is_known_mode,
-    put_settings, settings_form_from_view, CredentialField, SettingsForm, SettingsPayload,
+    CredentialField, SettingsForm, SettingsPayload, build_settings_payload, credential_changes,
+    get_settings, is_blank, is_known_mode, put_settings, settings_form_from_view,
 };
 use crate::api::setup::{
-    default_redirect_uri, join_tenant, split_tenant, TenantChoice, TenantField, AUTH_START_PATH,
+    AUTH_START_PATH, TenantChoice, TenantField, default_redirect_uri, join_tenant, split_tenant,
 };
 use crate::components::enrollment_form::EnrollmentForm;
 use crate::lib::totp_code::{is_six_digits, normalize_code};
@@ -371,9 +371,15 @@ fn admin_settings_style() -> Style {
         flex-direction: column;
         align-items: center;
         overflow-y: auto;
+        overscroll-behavior: contain;
         padding: var(--space-6) var(--space-4);
 
         & .card {
+            /* Named container for the settings grid: the two-column
+               field rows answer to the card the fields actually sit in
+               (content-box), not to the viewport behind the page. */
+            container-type: inline-size;
+            container-name: admin-card;
             display: flex;
             width: 100%;
             max-width: 736px;
@@ -422,9 +428,19 @@ fn admin_settings_style() -> Style {
             gap: var(--space-4);
         }
 
-        @media (min-width: 640px) {
+        @container admin-card (min-width: 576px) {
             & .grid {
                 grid-template-columns: 1fr 1fr;
+            }
+        }
+
+        /* Narrow card: sections shed their inner padding first, so the
+           fields keep the room the card no longer has. (The card's own
+           padding is the container's, and a container never styles
+           itself — hence the sections, its descendants.) */
+        @container admin-card (max-width: 420px) {
+            & .section {
+                padding: var(--space-3);
             }
         }
 
@@ -1213,7 +1229,7 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
     let body = match (*loaded).clone() {
         None => {
             if error.is_empty() {
-                html! { <p class="loading">{ "加载中…" }</p> }
+                html! { <p class="loading" role="status">{ "加载中…" }</p> }
             } else {
                 html! { <div class="error" role="alert">{ (*error).clone() }</div> }
             }
@@ -1239,12 +1255,15 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
             let custom_tenant = if current.tenant.choice == TenantChoice::Custom {
                 html! {
                     <input
+                        id="tenantCustom"
+                        name="tenant_custom"
                         class="input mono"
                         type="text"
                         placeholder="contoso.onmicrosoft.com"
                         value={current.tenant.custom.clone()}
                         oninput={on_tenant_custom.clone()}
                         autocomplete="off"
+                        spellcheck="false"
                         aria-label="租户 ID"
                     />
                 }
@@ -1267,6 +1286,7 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                     <label class="confirm">
                         <input
                             id="confirmReauth"
+                            name="confirm_reauth"
                             type="checkbox"
                             checked={*confirm_reauth}
                             onchange={on_confirm_reauth.clone()}
@@ -1378,6 +1398,7 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                                 html! {
                                     <input
                                         id="resetCurrentCode"
+                                        name="reset_current_code"
                                         class="input mono"
                                         type="text"
                                         value={(*reset_code).clone()}
@@ -1386,6 +1407,7 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                                         pattern="[0-9]{6}"
                                         maxlength="6"
                                         autocomplete="one-time-code"
+                                        spellcheck="false"
                                     />
                                 },
                             ) }
@@ -1443,10 +1465,12 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                                     html! {
                                         <input
                                             id="siteTitle"
+                                            name="site_title"
                                             class="input"
                                             type="text"
                                             value={current.form.site_title.clone()}
                                             oninput={on_site_title.clone()}
+                                            autocomplete="off"
                                         />
                                     },
                                 ) }
@@ -1458,10 +1482,13 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                                     html! {
                                         <input
                                             id="siteLogo"
+                                            name="site_logo"
                                             class="input"
                                             type="text"
                                             value={current.form.site_logo.clone()}
                                             oninput={on_site_logo.clone()}
+                                            autocomplete="off"
+                                            spellcheck="false"
                                             placeholder="🗂️"
                                         />
                                     },
@@ -1474,6 +1501,7 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                                     html! {
                                         <select
                                             id="streamMode"
+                                            name="stream_mode"
                                             class="input"
                                             value={current.form.stream_mode.clone()}
                                             onchange={on_stream_mode.clone()}
@@ -1491,6 +1519,7 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                                 html! {
                                     <input
                                         id="rootPath"
+                                        name="root_path"
                                         class="input mono"
                                         type="text"
                                         value={current.form.root_path.clone()}
@@ -1508,6 +1537,7 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                             <label class="switch-row" for="publicAccess">
                                 <input
                                     id="publicAccess"
+                                    name="public_access"
                                     class="switch"
                                     type="checkbox"
                                     checked={current.form.public_access}
@@ -1549,6 +1579,7 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                                 html! {
                                     <textarea
                                         id="protectedFolders"
+                                        name="protected_folders"
                                         class="input mono"
                                         rows="4"
                                         value={current.form.protected_folders_text.clone()}
@@ -1566,11 +1597,13 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                                 html! {
                                     <input
                                         id="folderPassword"
+                                        name="folder_password"
                                         class="input mono"
                                         type="password"
                                         value={current.form.folder_password.clone()}
                                         oninput={on_folder_password.clone()}
                                         autocomplete="off"
+                                        spellcheck="false"
                                         placeholder={folder_password_placeholder}
                                     />
                                 },
@@ -1594,6 +1627,7 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                                         <>
                                             <select
                                                 id="tenant"
+                                                name="tenant"
                                                 class="input"
                                                 value={tenant_value.to_string()}
                                                 onchange={on_tenant_choice.clone()}
@@ -1612,6 +1646,7 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                                     html! {
                                         <input
                                             id="clientId"
+                                            name="client_id"
                                             class="input mono"
                                             type="text"
                                             value={current.form.client_id.clone()}
@@ -1629,11 +1664,13 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                                     html! {
                                         <input
                                             id="clientSecret"
+                                            name="client_secret"
                                             class="input mono"
                                             type="password"
                                             value={current.form.client_secret.clone()}
                                             oninput={on_client_secret.clone()}
                                             autocomplete="off"
+                                            spellcheck="false"
                                             placeholder={secret_placeholder.to_string()}
                                         />
                                     },
@@ -1646,6 +1683,7 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
                                     html! {
                                         <input
                                             id="redirectUri"
+                                            name="redirect_uri"
                                             class="input mono"
                                             type="text"
                                             value={current.form.redirect_uri.clone()}
@@ -1678,7 +1716,7 @@ pub fn admin_settings(props: &AdminSettingsProps) -> Html {
     };
 
     html! {
-        <main class={style.get_class_name().to_string()}>
+        <main id="main-content" class={style.get_class_name().to_string()}>
             <div class="card">
                 <h1 class="title">{ "管理员设置" }</h1>
                 { unconnected_notice }
@@ -1729,6 +1767,19 @@ mod tests {
 
     fn ok_enrollment() -> Result<crate::api::client::OkResponse, ApiError> {
         Ok(crate::api::client::OkResponse { ok: true })
+    }
+
+    #[test]
+    fn settings_grid_splits_by_the_card_container() {
+        let css = admin_settings_style().get_style_str().to_string();
+        assert!(
+            css.contains("container-name: admin-card") && css.contains("@container admin-card"),
+            "admin-card container query missing:\n{css}"
+        );
+        assert!(
+            !css.contains("@media (min-width:"),
+            "viewport breakpoint must be gone:\n{css}"
+        );
     }
 
     #[test]
@@ -1795,7 +1846,9 @@ mod tests {
     fn save_is_blocked_until_a_credential_change_is_confirmed() {
         assert_eq!(
             save_blocked(&[CredentialField::ClientSecret], false),
-            Some("本次保存会修改 Azure 凭据并清除已保存的授权，需要重新登录 Microsoft。请勾选下方确认框。")
+            Some(
+                "本次保存会修改 Azure 凭据并清除已保存的授权，需要重新登录 Microsoft。请勾选下方确认框。"
+            )
         );
         assert_eq!(save_blocked(&[CredentialField::ClientSecret], true), None);
         assert_eq!(save_blocked(&[], false), None);

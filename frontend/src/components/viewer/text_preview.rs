@@ -24,12 +24,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use yew::prelude::*;
 
 use crate::api::raw_text;
-use crate::lib::markdown::{parse_blocks, Block, Inline};
+use crate::lib::markdown::{Block, Inline, parse_blocks};
 
 use super::preview::{describe_preview_failure, is_markdown_path};
 
@@ -88,6 +88,7 @@ fn text_preview_style() -> Style {
             width: 100%;
             height: 100%;
             overflow: auto;
+            overscroll-behavior: contain;
             padding: var(--space-4);
             box-sizing: border-box;
         }
@@ -399,7 +400,7 @@ pub fn text_preview(props: &TextPreviewProps) -> Html {
     // One branch at a time: while a new path is in flight the panel shows
     // 加载中… and never the previous file's body underneath it.
     let body = match &*outcome {
-        Outcome::Loading => html! { <p class="note">{ "加载中…" }</p> },
+        Outcome::Loading => html! { <p class="note" role="status">{ "加载中…" }</p> },
         Outcome::Ready(body) => {
             if markdown && *mode == PreviewMode::Rendered {
                 let blocks: Vec<Html> = parse_blocks(body).iter().map(render_block).collect();

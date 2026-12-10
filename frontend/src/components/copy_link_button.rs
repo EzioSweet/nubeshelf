@@ -11,8 +11,8 @@
 //! `navigator.clipboard` is absent outside secure contexts, and a
 //! rejected write is reported with a next step instead of pretending.
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use wasm_bindgen_futures::JsFuture;
 use yew::prelude::*;
 

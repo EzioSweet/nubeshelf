@@ -43,10 +43,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use stylist::css;
 use stylist::Style;
-use wasm_bindgen::closure::Closure;
+use stylist::css;
 use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
 use yew::prelude::*;
 
 use crate::api::download_url;
@@ -62,7 +62,7 @@ use super::image_lightbox::ImageLightbox;
 use super::image_nav::{image_sequence, next_image};
 use super::pdf_preview::PdfPreview;
 use super::preview::{
-    find_item, player_item_id, viewer_for, viewer_for_path, viewer_label, ViewerKind,
+    ViewerKind, find_item, player_item_id, viewer_for, viewer_for_path, viewer_label,
 };
 use super::text_preview::TextPreview;
 use super::video_player::VideoPlayer;
@@ -186,8 +186,17 @@ fn viewer_overlay_style() -> Style {
         }
 
         & .frame {
+            /* Named container for the frame's own header: the bar's
+               secondary labels answer to the frame width the stage
+               actually has (viewport minus insets, safe areas included),
+               not to the viewport behind the scrim. */
+            container-type: inline-size;
+            container-name: viewer;
             position: fixed;
-            inset: var(--space-4);
+            top: max(var(--space-4), env(safe-area-inset-top));
+            right: max(var(--space-4), env(safe-area-inset-right));
+            bottom: max(var(--space-4), env(safe-area-inset-bottom));
+            left: max(var(--space-4), env(safe-area-inset-left));
             z-index: 20;
             display: flex;
             flex-direction: column;
@@ -318,6 +327,29 @@ fn viewer_overlay_style() -> Style {
             color: var(--text);
             font-size: 1rem;
             font-weight: 500;
+        }
+
+        /* Narrow frame: the position counter goes first, then the kind
+           chip — the file name and the download/close actions are the
+           parts a narrow frame cannot lose. */
+        @container viewer (max-width: 512px) {
+            & .position {
+                display: none;
+            }
+        }
+
+        @container viewer (max-width: 384px) {
+            & .kind {
+                display: none;
+            }
+
+            & .bar {
+                gap: var(--space-2);
+            }
+
+            & .stage {
+                margin: var(--space-2);
+            }
         }
 
         "##
@@ -584,7 +616,7 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
         <div class={style.get_class_name().to_string()}>
             // The scrim is its own element, not the frame's background: a
             // click on the picture must not bubble into a close.
-            <div class="scrim" onclick={on_scrim} />
+            <div class="scrim" aria-hidden="true" onclick={on_scrim} />
             <section class="frame" role="dialog" aria-modal="true" aria-label={name.clone()}>
                 <header class="bar">
                     <span class="kind">
@@ -601,5 +633,19 @@ pub fn viewer_overlay(props: &ViewerOverlayProps) -> Html {
                 </div>
             </section>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewer_bar_reflows_by_the_frame_container() {
+        let css = viewer_overlay_style().get_style_str().to_string();
+        assert!(
+            css.contains("container-name: viewer") && css.contains("@container viewer"),
+            "viewer container query missing:\n{css}"
+        );
     }
 }

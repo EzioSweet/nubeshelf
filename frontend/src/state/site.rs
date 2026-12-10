@@ -10,7 +10,7 @@
 //! ticket may write: a slow earlier answer cannot resurrect session state a
 //! faster later one already replaced.
 
-use futures_util::future::{join, LocalBoxFuture};
+use futures_util::future::{LocalBoxFuture, join};
 use yew::prelude::*;
 
 use crate::api::{get_config, get_me};

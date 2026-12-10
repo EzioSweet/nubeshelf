@@ -38,13 +38,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
 use yew::prelude::*;
 
 use crate::state::progress::{
-    media_duration_ms, media_position_ms, report_progress, resume_seek_target_seconds,
-    MediaProgress,
+    MediaProgress, media_duration_ms, media_position_ms, report_progress,
+    resume_seek_target_seconds,
 };
 use crate::types::Progress;
 

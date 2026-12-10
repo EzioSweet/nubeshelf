@@ -10,8 +10,8 @@
 //! itself (a name carrying `#`, `?`, `%` or a space survives), and the splat
 //! comes back decoded — the two halves agree with `BrowserView`'s join.
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use yew::prelude::*;
 use yew_router::prelude::*;
 
@@ -119,7 +119,7 @@ pub fn breadcrumb(props: &BreadcrumbProps) -> Html {
             if index == last {
                 html! {
                     <li class="item">
-                        <span class="current">{ crumb.name.clone() }</span>
+                        <span class="current" aria-current="page">{ crumb.name.clone() }</span>
                     </li>
                 }
             } else {

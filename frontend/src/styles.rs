@@ -16,8 +16,8 @@
 //! `App.module.scss` as plain global classes for now; component-scoped
 //! `stylist::css!` classes will take over as each view lands.
 
-use stylist::global_style;
 use stylist::GlobalStyle;
+use stylist::global_style;
 use yew::prelude::*;
 
 /// The whole global stylesheet: both token sets, the listing geometry, the
@@ -194,6 +194,13 @@ pub fn global_stylesheet() -> GlobalStyle {
         }
 
         .topbar {
+            /* Named query container for the bar's own children: the search
+               pill's reflow below is a function of the bar's width, not the
+               viewport's, so the same bar keeps working in a narrow pane,
+               a split screen, or at 200% zoom. Descendant rules query it by
+               name (`@container topbar …`); a container never styles itself. */
+            container-type: inline-size;
+            container-name: topbar;
             display: flex;
             flex-wrap: wrap;
             align-items: center;
@@ -251,9 +258,48 @@ pub fn global_stylesheet() -> GlobalStyle {
         }
 
         .brandTitle {
+            /* The site title is the document's one `<h1>` (the shell's
+               brand); reset the heading defaults the UA sheet would add. */
+            margin: 0;
+            font-size: inherit;
+            font-weight: inherit;
+            line-height: inherit;
             min-width: 0;
             overflow: hidden;
             text-overflow: ellipsis;
+        }
+
+        /* Anchor exits (the skip link's `#main-content`) must land below
+           the sticky top bar, not under it. `scroll-margin-top` on the
+           landmark is what keeps the focused content visible. */
+        main {
+            scroll-margin-top: calc(var(--topbar-h) + var(--space-3));
+        }
+
+        /* Skip link: off-screen until keyboard focus, then pinned above
+           the top bar (z-index over its 16). No transition — reduced-motion
+           visitors get the jump, and a focus reveal must never lag. */
+        .skipLink {
+            position: fixed;
+            left: var(--space-3);
+            top: var(--space-2);
+            z-index: 30;
+            padding: var(--space-2) var(--space-3);
+            border-radius: var(--radius);
+            background: var(--bg);
+            box-shadow: var(--neu-raised);
+            color: var(--text);
+            font-family: var(--font-sans);
+            font-size: 0.9rem;
+            font-weight: 500;
+            text-decoration: none;
+            transform: translateY(calc(-100% - var(--space-4)));
+        }
+
+        .skipLink:focus-visible {
+            transform: none;
+            outline: 2px solid var(--accent);
+            outline-offset: 2px;
         }
 
         /* Visually hidden but present for assistive tech (the search
@@ -327,7 +373,7 @@ pub fn global_stylesheet() -> GlobalStyle {
             line-height: 1;
         }
 
-        @media (max-width: 767px) {
+        @container topbar (max-width: 767px) {
             .topSearch {
                 order: 5;
                 flex-basis: 100%;
@@ -490,7 +536,7 @@ mod tests {
         // The topbar's whole-drive search box: a recessed pill between
         // the brand and the trailing entries (the favorites/recent group
         // it replaced is gone with those features).
-        // First occurrence: the `@media` narrow-screen `.topSearch` rule
+        // First occurrence: the `@container` narrow-bar `.topSearch` rule
         // legitimately reuses the selector later in the sheet.
         let search_start = css
             .find(".topSearch {")
@@ -515,6 +561,17 @@ mod tests {
         assert!(
             css.contains("prefers-reduced-motion"),
             "reduced-motion guard missing:\n{css}"
+        );
+        // The top search reflows by the top bar's own width (a named
+        // container), never by the viewport: the same rule must survive
+        // stylist's stylesheet pass verbatim, media query gone.
+        assert!(
+            css.contains("container-name: topbar") && css.contains("@container topbar"),
+            "topbar container query missing:\n{css}"
+        );
+        assert!(
+            !css.contains("@media (max-width: 767px)"),
+            "viewport breakpoint for .topSearch must be gone:\n{css}"
         );
     }
 }

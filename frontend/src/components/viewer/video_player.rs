@@ -42,16 +42,16 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use yew::prelude::*;
 
 use crate::api::stream_url;
 use crate::types::Progress;
 
 use super::media::{
-    flush_finished, flush_position, handle_seeked, handle_seeking, issue_resume_seek,
-    media_duration, media_position, use_visibility_flush_and_teardown, MediaShared, ReportCtx,
+    MediaShared, ReportCtx, flush_finished, flush_position, handle_seeked, handle_seeking,
+    issue_resume_seek, media_duration, media_position, use_visibility_flush_and_teardown,
 };
 
 #[derive(Properties, PartialEq)]
@@ -276,7 +276,7 @@ pub fn video_player(props: &VideoPlayerProps) -> Html {
                 onerror={on_error}
             />
             if *failed {
-                <p class="error">{ "视频无法播放。这个浏览器可能不支持该视频的编码格式。" }</p>
+                <p class="error" role="status">{ "视频无法播放。这个浏览器可能不支持该视频的编码格式。" }</p>
             }
         </>
     };

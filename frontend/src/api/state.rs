@@ -6,7 +6,7 @@
 
 use serde::Serialize;
 
-use super::client::{json_body, request, ApiError, Method, OkResponse};
+use super::client::{ApiError, Method, OkResponse, json_body, request};
 
 /// The body of `PUT /api/progress`.
 #[derive(Debug, Serialize)]

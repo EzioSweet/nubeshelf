@@ -36,13 +36,13 @@
 //! button inside a plain wrapper — never nested — so it stays reachable
 //! by keyboard while the card surface remains one button.
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use yew::prelude::*;
 
 use crate::api::thumb_url;
 use crate::components::copy_link_button::CopyLinkButton;
-use crate::components::flat_icon::{icon_for_item, FlatIcon};
+use crate::components::flat_icon::{FlatIcon, icon_for_item};
 use crate::components::viewer::preview::{viewer_for, wants_thumbnail};
 use crate::lib::format::{format_date, format_size, kind_label};
 use crate::lib::view_mode::ViewMode;
@@ -146,6 +146,15 @@ fn file_card_style() -> Style {
            (the wasm suite renders empty after the first card) — and the
            copy button takes the sixth. */
         &.row {
+            /* A row is exactly as wide as the listing it sits in, so the
+               row itself is the query container for its columns: where
+               the row goes, its header (the `listing` container in
+               `FileList`, same thresholds) goes with it. Only the row
+               layout is a container — a grid tile's width says nothing
+               about the listing, and size containment there would be
+               pure cost. */
+            container-type: inline-size;
+            container-name: file-row;
             display: grid;
             grid-template-columns: var(--listing-row-columns);
             align-items: center;
@@ -203,6 +212,47 @@ fn file_card_style() -> Style {
         & .row-date {
             text-align: right;
             font-variant-numeric: tabular-nums;
+        }
+
+        /* Narrow row: drop columns the way the search rows do — date
+           (10rem) first, then kind (4rem) — and shorten the open
+           button's five tracks by exactly the dropped tracks, so the
+           copy button's column and every remaining value stay where the
+           header says they are. The wrapper's own track list is NOT
+           shortened here: this element is the `file-row` container, and
+           a container query never styles the container itself — the
+           wrapper reads `--listing-row-columns`, which `FileList`'s
+           `listing` container shortens on `.list` at the same two
+           thresholds (this block's `.open` rules are descendants, so
+           they do apply). Keep the thresholds in step verbatim. */
+        @container file-row (max-width: 640px) {
+            &.row .open {
+                grid-column: 1 / 5;
+                grid-template-columns: 1.5rem minmax(0, 1fr) 4rem 6rem;
+            }
+
+            &.row .copy-link {
+                grid-column: 5;
+            }
+
+            & .row-date {
+                display: none;
+            }
+        }
+
+        @container file-row (max-width: 480px) {
+            &.row .open {
+                grid-column: 1 / 4;
+                grid-template-columns: 1.5rem minmax(0, 1fr) 6rem;
+            }
+
+            &.row .copy-link {
+                grid-column: 4;
+            }
+
+            & .row-kind {
+                display: none;
+            }
         }
 
         /* --- the open button itself --- */
@@ -330,7 +380,7 @@ pub fn file_card(props: &FileCardProps) -> Html {
         };
         html! {
             <img class="thumb" src={thumb_url(&props.path)} alt="" loading="lazy"
-                onerror={on_error} />
+                width="32" height="32" onerror={on_error} />
         }
     } else {
         html! {
@@ -468,6 +518,15 @@ mod tests {
                 duration_ms: 100
             })),
             100
+        );
+    }
+
+    #[test]
+    fn list_row_reflows_by_its_own_container() {
+        let css = file_card_style().get_style_str().to_string();
+        assert!(
+            css.contains("container-name: file-row") && css.contains("@container file-row"),
+            "file-row container query missing:\n{css}"
         );
     }
 

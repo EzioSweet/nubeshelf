@@ -50,7 +50,7 @@ pub fn next_image(items: &[Item], path: &str, delta: isize) -> Option<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lib::sort::{sort_items, SortBy, SortDir};
+    use crate::lib::sort::{SortBy, SortDir, sort_items};
     use crate::types::ItemKind;
 
     fn item(name: &str, kind: ItemKind) -> Item {
@@ -76,12 +76,14 @@ mod tests {
             item("c.png", ItemKind::Image),
         ];
         assert_eq!(names(&image_sequence(&items)), vec!["a.jpg", "c.png"]);
-        assert!(image_sequence(&[
-            item("2024", ItemKind::Folder),
-            item("notes.txt", ItemKind::File),
-            item("clip.mov", ItemKind::Video),
-        ])
-        .is_empty());
+        assert!(
+            image_sequence(&[
+                item("2024", ItemKind::Folder),
+                item("notes.txt", ItemKind::File),
+                item("clip.mov", ItemKind::Video),
+            ])
+            .is_empty()
+        );
         assert!(image_sequence(&[]).is_empty());
     }
 

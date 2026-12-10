@@ -22,9 +22,9 @@
 use futures_util::future::LocalBoxFuture;
 use yew::prelude::*;
 
-use crate::api::{list_path, post_unlock, ApiError};
+use crate::api::{ApiError, list_path, post_unlock};
 use crate::lib::path::{normalize_drive_path, spell_like};
-use crate::lib::sort::{sort_items, SortBy, SortDir};
+use crate::lib::sort::{SortBy, SortDir, sort_items};
 use crate::types::{Item, ListResponse};
 
 use super::request_seq::RequestSeq;

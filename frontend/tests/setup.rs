@@ -14,8 +14,8 @@ use yew_router::prelude::*;
 
 use nubeshelf_frontend::api::AUTH_START_PATH;
 use nubeshelf_frontend::components::enrollment_form::{EnrollmentForm, EnrollmentFormProps};
-use nubeshelf_frontend::state::site::use_site_store;
 use nubeshelf_frontend::state::SiteStore;
+use nubeshelf_frontend::state::site::use_site_store;
 use nubeshelf_frontend::types::{Config, Enrollment};
 use nubeshelf_frontend::views::authorize_view::AuthorizeView;
 use nubeshelf_frontend::views::setup_view::SetupView;

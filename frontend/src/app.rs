@@ -14,11 +14,11 @@
 //! task (`/admin` mounts it plain; `/admin/recover` with the recovery
 //! door forced open).
 
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
 use yew::prelude::*;
-use yew_router::prelude::*;
 use yew_router::Routable;
+use yew_router::prelude::*;
 
 use crate::api::post_logout;
 use crate::components::flat_icon::{FlatIcon, FlatIconKind};
@@ -26,10 +26,10 @@ use crate::components::theme_toggle::ThemeToggle;
 use crate::lib::format::logo_image;
 use crate::lib::search::{search_blocked_by_overlay, should_focus_search};
 use crate::route::{
-    landing_redirect, preview_path_from_query, resolve_landing, search_query_from_query,
-    search_query_string, Route,
+    Route, landing_redirect, preview_path_from_query, resolve_landing, search_query_from_query,
+    search_query_string,
 };
-use crate::state::{use_site_store, SiteStore};
+use crate::state::{SiteStore, use_site_store};
 use crate::styles::GlobalTheme;
 use crate::types::Config;
 use crate::views::admin_view::AdminView;
@@ -97,7 +97,7 @@ pub fn brand_logo(props: &BrandLogoProps) -> Html {
                 let broken = broken.clone();
                 Callback::from(move |_: yew::Event| broken.set(true))
             };
-            html! { <img class="logoImg" src={url.clone()} alt="" onerror={on_error} /> }
+            html! { <img class="logoImg" src={url.clone()} alt="" width="24" height="24" onerror={on_error} /> }
         }
         _ if !props.value.is_empty() => {
             html! { <span class="logo">{ props.value.clone() }</span> }
@@ -326,7 +326,7 @@ fn shell() -> Html {
     let body = if !state.load_error.is_empty() {
         html! { <p class="notice">{ &state.load_error }</p> }
     } else if state.config.is_none() {
-        html! { <p class="notice">{"加载中…"}</p> }
+        html! { <p class="notice" role="status">{"加载中…"}</p> }
     } else if redirect.is_some() {
         // The effect above is already navigating; mount nothing meanwhile, so
         // a route the guard rejects is never painted (or fetched) for a frame.
@@ -351,10 +351,15 @@ fn shell() -> Html {
 
     html! {
         <div class="shell">
+            // Skip link: the first focusable element, landing on the
+            // routed view's `<main id="main-content">` (every view that
+            // owns a main carries that id; the loading/error notices
+            // have no main to skip to and render no landmark at all).
+            <a class="skipLink" href="#main-content">{ "跳到主要内容" }</a>
             <header class="topbar">
                 <span class="brand">
                     <BrandLogo value={logo} />
-                    <span class="brandTitle">{ title }</span>
+                    <h1 class="brandTitle">{ title }</h1>
                 </span>
                 <form class="topSearch" role="search" onsubmit={on_search_submit}>
                     <span class="topSearchIcon" aria-hidden="true">

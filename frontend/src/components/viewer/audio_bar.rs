@@ -27,8 +27,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
 
@@ -37,8 +37,8 @@ use crate::lib::format::format_clock;
 use crate::types::Progress;
 
 use super::media::{
-    flush_finished, flush_position, handle_seeked, handle_seeking, issue_resume_seek,
-    media_duration, media_position, use_visibility_flush_and_teardown, MediaShared, ReportCtx,
+    MediaShared, ReportCtx, flush_finished, flush_position, handle_seeked, handle_seeking,
+    issue_resume_seek, media_duration, media_position, use_visibility_flush_and_teardown,
 };
 
 #[derive(Properties, PartialEq)]
@@ -67,6 +67,13 @@ fn audio_bar_style() -> Style {
     Style::new(css!(
         r##"
         & .bar {
+            /* Named container for the bar's own controls: the bar spans
+               the viewport, so its media-query width and its container
+               width coincide today — but the controls answer to the bar
+               they sit in, and the name survives the bar being docked
+               anywhere narrower tomorrow. */
+            container-type: inline-size;
+            container-name: audio-bar;
             position: fixed;
             right: 0;
             bottom: 0;
@@ -76,6 +83,9 @@ fn audio_bar_style() -> Style {
             align-items: center;
             gap: var(--space-3);
             padding: var(--space-2) var(--space-4);
+            padding-right: max(var(--space-4), env(safe-area-inset-right));
+            padding-bottom: max(var(--space-2), env(safe-area-inset-bottom));
+            padding-left: max(var(--space-4), env(safe-area-inset-left));
             background: var(--bg);
             box-shadow: var(--shadow);
         }
@@ -196,6 +206,21 @@ fn audio_bar_style() -> Style {
             flex: none;
             color: var(--danger);
             font-size: 0.8rem;
+        }
+
+        /* Narrow bar: the track name (already ellipsised to nothing)
+           goes first, then the total-length readout — the seek bar is
+           the control that must keep its width. */
+        @container audio-bar (max-width: 576px) {
+            & .name {
+                display: none;
+            }
+        }
+
+        @container audio-bar (max-width: 384px) {
+            & .length {
+                display: none;
+            }
         }
     "##
     ))
@@ -499,10 +524,11 @@ pub fn audio_bar(props: &AudioBarProps) -> Html {
                     type="button"
                     onclick={on_toggle}
                     title={if *playing { "暂停" } else { "播放" }}
+                    aria-label={if *playing { "暂停" } else { "播放" }}
                 >
-                    { if *playing { "⏸" } else { "▶" } }
+                    <span aria-hidden="true">{ if *playing { "⏸" } else { "▶" } }</span>
                 </button>
-                <span class="time">{ elapsed_text }</span>
+                <span class="time elapsed">{ elapsed_text }</span>
                 <input
                     class="seek"
                     type="range"
@@ -515,7 +541,7 @@ pub fn audio_bar(props: &AudioBarProps) -> Html {
                     aria-label="播放进度"
                     disabled={total.is_none()}
                 />
-                <span class="time">{ length_text }</span>
+                <span class="time length">{ length_text }</span>
                 if *failed {
                     <span class="error" role="status">{ "无法播放" }</span>
                 }
@@ -533,5 +559,19 @@ pub fn audio_bar(props: &AudioBarProps) -> Html {
                 </button>
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_bar_reflows_by_its_own_container() {
+        let css = audio_bar_style().get_style_str().to_string();
+        assert!(
+            css.contains("container-name: audio-bar") && css.contains("@container audio-bar"),
+            "audio-bar container query missing:\n{css}"
+        );
     }
 }

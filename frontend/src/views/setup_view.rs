@@ -26,16 +26,16 @@
 //! submit/confirm/cancel live here (the parent of `EnrollmentForm`), which
 //! owns `busy`/`error` and hands them down.
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
 use yew_router::prelude::*;
 
 use crate::api::client::ApiError;
 use crate::api::setup::{
-    cancel_setup, confirm_setup, default_setup_form, get_setup_qr, post_setup,
-    setup_payload_from_form, SetupForm, TenantChoice, AUTH_START_PATH,
+    AUTH_START_PATH, SetupForm, TenantChoice, cancel_setup, confirm_setup, default_setup_form,
+    get_setup_qr, post_setup, setup_payload_from_form,
 };
 use crate::components::enrollment_form::EnrollmentForm;
 use crate::route::Route;
@@ -299,6 +299,12 @@ fn setup_view_style() -> Style {
         padding: var(--space-6) var(--space-4);
 
         & .card {
+            /* Named container for the form's own two-column rows: they
+               answer to the card's width (content-box, padding already
+               excluded), so the pair splits exactly when the card —
+               not the viewport — can hold two readable fields. */
+            container-type: inline-size;
+            container-name: setup-card;
             width: 100%;
             max-width: 640px;
             padding: var(--space-5);
@@ -337,7 +343,7 @@ fn setup_view_style() -> Style {
             gap: var(--space-4);
         }
 
-        @media (min-width: 640px) {
+        @container setup-card (min-width: 576px) {
             & .row {
                 grid-template-columns: 1fr 1fr;
             }
@@ -734,12 +740,15 @@ pub fn setup_view(props: &SetupViewProps) -> Html {
     let custom_tenant = if current_form.tenant.choice == TenantChoice::Custom {
         html! {
             <input
+                id="tenantCustom"
+                name="tenant_custom"
                 class="input mono"
                 type="text"
                 placeholder="contoso.onmicrosoft.com"
                 value={current_form.tenant.custom.clone()}
                 oninput={on_tenant_custom}
                 autocomplete="off"
+                spellcheck="false"
                 aria-label="租户 ID"
             />
         }
@@ -759,6 +768,7 @@ pub fn setup_view(props: &SetupViewProps) -> Html {
                 <label class="label" for="redirectUri">{ "回调地址" }</label>
                 <input
                     id="redirectUri"
+                    name="redirect_uri"
                     class="input mono"
                     type="text"
                     value={current_form.redirect_uri.clone()}
@@ -768,7 +778,7 @@ pub fn setup_view(props: &SetupViewProps) -> Html {
                 />
                 <p class="hint">
                     {
-                        "先到 Azure 应用注册登记，把下面这个地址原样填进\"重定向 URI\"，否则微软会拒绝授权。"
+                        "先到 Azure 应用注册登记，把下面这个地址原样填进“重定向 URI”，否则微软会拒绝授权。"
                     }
                 </p>
             </div>
@@ -778,6 +788,7 @@ pub fn setup_view(props: &SetupViewProps) -> Html {
                     <label class="label" for="tenant">{ "tenant" }</label>
                     <select
                         id="tenant"
+                        name="tenant"
                         class="select"
                         value={tenant_choice_value(current_form.tenant.choice)}
                         onchange={on_tenant_choice}
@@ -791,6 +802,7 @@ pub fn setup_view(props: &SetupViewProps) -> Html {
                     <label class="label" for="streamMode">{ "播放模式" }</label>
                     <select
                         id="streamMode"
+                        name="stream_mode"
                         class="select"
                         value={stream_mode_value(current_form.stream_mode)}
                         onchange={on_stream_mode}
@@ -804,6 +816,7 @@ pub fn setup_view(props: &SetupViewProps) -> Html {
                 <label class="label" for="clientId">{ "client_id" }</label>
                 <input
                     id="clientId"
+                    name="client_id"
                     class="input mono"
                     type="text"
                     value={current_form.client_id.clone()}
@@ -817,15 +830,17 @@ pub fn setup_view(props: &SetupViewProps) -> Html {
                 <label class="label" for="clientSecret">{ "client_secret" }</label>
                 <input
                     id="clientSecret"
+                    name="client_secret"
                     class="input mono"
                     type="password"
                     value={current_form.client_secret.clone()}
                     oninput={on_client_secret}
                     autocomplete="new-password"
-                    placeholder="Azure 应用注册里的密钥值"
+                    spellcheck="false"
+                    placeholder="Azure 应用注册里的密钥值…"
                 />
                 <p class="hint">
-                    { "密钥不会回显，保存后只会显示\"已保存\"。留空表示保持已保存的那个。" }
+                    { "密钥不会回显，保存后只会显示“已保存”。留空表示保持已保存的那个。" }
                 </p>
             </div>
 
@@ -834,10 +849,12 @@ pub fn setup_view(props: &SetupViewProps) -> Html {
                     <label class="label" for="siteTitle">{ "站点标题" }</label>
                     <input
                         id="siteTitle"
+                        name="site_title"
                         class="input"
                         type="text"
                         value={current_form.site_title.clone()}
                         oninput={on_site_title}
+                        autocomplete="off"
                     />
                 </div>
 
@@ -847,11 +864,14 @@ pub fn setup_view(props: &SetupViewProps) -> Html {
                     </label>
                     <input
                         id="siteLogo"
+                        name="site_logo"
                         class="input"
                         type="text"
                         value={current_form.site_logo.clone()}
                         oninput={on_site_logo}
-                        placeholder="一个 emoji，或图片地址"
+                        autocomplete="off"
+                        spellcheck="false"
+                        placeholder="一个 emoji，或图片地址…"
                     />
                 </div>
             </div>
@@ -860,6 +880,7 @@ pub fn setup_view(props: &SetupViewProps) -> Html {
                 <label class="label" for="rootPath">{ "根文件夹" }</label>
                 <input
                     id="rootPath"
+                    name="root_path"
                     class="input mono"
                     type="text"
                     value={current_form.root_path.clone()}
@@ -929,7 +950,7 @@ pub fn setup_view(props: &SetupViewProps) -> Html {
     };
 
     html! {
-        <main class={style.get_class_name().to_string()}>
+        <main id="main-content" class={style.get_class_name().to_string()}>
             <div class="card">
                 <h1 class="title">{ "初始化 —— 连接到你的 OneDrive" }</h1>
                 <p class="subtitle">{ subtitle }</p>
@@ -963,6 +984,19 @@ mod tests {
         let mut form = default_setup_form("https://drive.example.com");
         form.client_id = client_id.to_string();
         form
+    }
+
+    #[test]
+    fn setup_rows_split_by_the_card_container() {
+        let css = setup_view_style().get_style_str().to_string();
+        assert!(
+            css.contains("container-name: setup-card") && css.contains("@container setup-card"),
+            "setup-card container query missing:\n{css}"
+        );
+        assert!(
+            !css.contains("@media (min-width:"),
+            "viewport breakpoint must be gone:\n{css}"
+        );
     }
 
     #[test]

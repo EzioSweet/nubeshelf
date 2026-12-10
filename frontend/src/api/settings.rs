@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::types::{SettingsView, StreamMode};
 
-use super::client::{json_body, request, ApiError, Method};
+use super::client::{ApiError, Method, json_body, request};
 
 /// The eleven writable fields of `PUT /api/settings`, in the order the backend declares them.
 /// `sitePassword` is deliberately absent: `SettingsBody` has no such key.
@@ -413,9 +413,11 @@ mod tests {
             Some("proxy")
         );
         // Blank is omitted (keep), and the stored mode unchanged is omitted too.
-        assert!(build_settings_payload(&blank_form(), &stored())
-            .stream_mode
-            .is_none());
+        assert!(
+            build_settings_payload(&blank_form(), &stored())
+                .stream_mode
+                .is_none()
+        );
         let view = SettingsView {
             stream_mode: StreamMode::Proxy,
             ..stored()
@@ -584,9 +586,11 @@ mod tests {
         let root_view = stored();
         let mut form = settings_form_from_view(&root_view);
         form.root_path = String::new();
-        assert!(build_settings_payload(&form, &root_view)
-            .root_path
-            .is_none());
+        assert!(
+            build_settings_payload(&form, &root_view)
+                .root_path
+                .is_none()
+        );
         // 改成别的值 → 发送 trim 后的原样
         let mut form = settings_form_from_view(&root_view);
         form.root_path = " /Media ".into();
@@ -608,9 +612,11 @@ mod tests {
         // Untouched: the rebuilt textarea parses back to exactly the stored list.
         let form = settings_form_from_view(&view);
         assert_eq!(form.protected_folders_text, "/a\n/b");
-        assert!(build_settings_payload(&form, &view)
-            .protected_folders
-            .is_none());
+        assert!(
+            build_settings_payload(&form, &view)
+                .protected_folders
+                .is_none()
+        );
         // Lines are trimmed and blank lines dropped before comparing and sending.
         let mut form = settings_form_from_view(&view);
         form.protected_folders_text = "  /a  \n\n/b\n/c\n".to_string();
@@ -626,9 +632,11 @@ mod tests {
             Some(Vec::new())
         );
         // Against an empty stored list, an untouched (empty) textarea submits nothing.
-        assert!(build_settings_payload(&blank_form(), &stored())
-            .protected_folders
-            .is_none());
+        assert!(
+            build_settings_payload(&blank_form(), &stored())
+                .protected_folders
+                .is_none()
+        );
     }
 
     #[test]

@@ -25,8 +25,8 @@
 //! calls and applies their outcomes. All four actions — login, migrate,
 //! recover, confirm — share one `busy` flag and one `error` slot.
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
 use yew_router::prelude::*;
@@ -398,12 +398,24 @@ pub fn admin_login(props: &AdminLoginProps) -> Html {
 
     // The old component's `autofocus`, done with a ref: the browser
     // honours the attribute only during the initial parse, and whichever
-    // door renders may mount after the page itself.
+    // door renders may mount after the page itself. Fine pointers only:
+    // on a touch device the mount-time focus raises the soft keyboard
+    // over the very instructions the visitor has yet to read, so the
+    // primary field waits for a deliberate tap there (the Web Interface
+    // Guidelines' autofocus rule). The lock modal keeps its focus — a
+    // password box with nothing behind it is the exception that proves
+    // the carve-out.
     {
         let first_input_ref = first_input_ref.clone();
         use_effect_with((), move |_| {
-            if let Some(el) = first_input_ref.cast::<web_sys::HtmlInputElement>() {
-                let _ = el.focus();
+            let fine_pointer = web_sys::window()
+                .and_then(|window| window.match_media("(pointer: fine)").ok().flatten())
+                .map(|query| query.matches())
+                .unwrap_or(false);
+            if fine_pointer {
+                if let Some(el) = first_input_ref.cast::<web_sys::HtmlInputElement>() {
+                    let _ = el.focus();
+                }
             }
             || {}
         });
@@ -618,6 +630,7 @@ pub fn admin_login(props: &AdminLoginProps) -> Html {
                     <input
                         ref={first_input_ref.clone()}
                         id="legacy-password"
+                        name="legacy_password"
                         class="input"
                         type="password"
                         value={(*password).clone()}
@@ -652,6 +665,7 @@ pub fn admin_login(props: &AdminLoginProps) -> Html {
                     <input
                         ref={first_input_ref.clone()}
                         id="recovery-token"
+                        name="recovery_token"
                         class="input"
                         type="text"
                         value={(*token).clone()}
@@ -693,6 +707,7 @@ pub fn admin_login(props: &AdminLoginProps) -> Html {
                         <input
                             ref={first_input_ref.clone()}
                             id="admin-code"
+                            name="totp_code"
                             class="input"
                             type="text"
                             value={(*code).clone()}
@@ -701,6 +716,7 @@ pub fn admin_login(props: &AdminLoginProps) -> Html {
                             pattern="[0-9]{6}"
                             maxlength="6"
                             autocomplete="one-time-code"
+                            spellcheck="false"
                         />
                         { error_block.clone() }
                         <button class="submit" type="submit" disabled={*busy}>

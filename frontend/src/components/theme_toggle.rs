@@ -13,12 +13,12 @@
 //! key, via [`write_theme`]) happens only on click, exactly as the old
 //! component did — mounting never rewrites what the pre-paint script set.
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use yew::prelude::*;
 
 use crate::lib::theme::{
-    next_theme, read_theme, theme_attribute, write_theme, StorageError, StorageLike, Theme,
+    StorageError, StorageLike, Theme, next_theme, read_theme, theme_attribute, write_theme,
 };
 
 /// The browser's `localStorage` behind the pure theme layer, swallowing

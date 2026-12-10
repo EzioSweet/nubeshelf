@@ -335,10 +335,11 @@ async fn scrim_closes_and_restores_scroll() {
     click(&scrim);
     ticks(20).await;
     assert_eq!(closes.get(), 1, "scrim click must close the preview");
-    assert!(root
-        .query_selector("section[aria-label=\"a.jpg\"]")
-        .unwrap()
-        .is_none());
+    assert!(
+        root.query_selector("section[aria-label=\"a.jpg\"]")
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(body_overflow(), "", "scroll must unlock after scrim close");
     handle.destroy();
     ticks(10).await;

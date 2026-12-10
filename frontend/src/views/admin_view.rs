@@ -13,8 +13,8 @@
 //!    title and connection banner; this component contributes only the
 //!    branch.
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use yew::prelude::*;
 
 use crate::state::site::SiteStore;
@@ -89,7 +89,7 @@ pub fn admin_view(props: &AdminViewProps) -> Html {
     } else {
         let style = admin_view_style();
         html! {
-            <main class={style.get_class_name().to_string()}>
+            <main id="main-content" class={style.get_class_name().to_string()}>
                 <AdminLogin
                     mode={login_mode(
                         props.recover,

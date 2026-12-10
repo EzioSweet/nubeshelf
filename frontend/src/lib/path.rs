@@ -10,7 +10,7 @@
 //!   `/相册/x`), so [`decode_splat_param`] turns it back into a drive path. [`canonical_pathname`]
 //!   is the other direction: it repairs an address bar that never went through the encoder.
 
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use unicode_normalization::UnicodeNormalization;
 
 /// The label for the drive root, where a path has no last segment to show.

@@ -7,8 +7,8 @@
 use std::fmt;
 
 use gloo_net::http::Response;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::types::{Config, MeResponse};
 

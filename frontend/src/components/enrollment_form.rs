@@ -22,8 +22,8 @@
 //! code is emitted: a confirm that failed spent this code's step, so leaving
 //! it in place would invite a retry that can only answer `otp_replayed`.
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
 
@@ -220,11 +220,20 @@ pub fn enrollment_form(props: &EnrollmentFormProps) -> Html {
     // Focus on mount rather than with the `autofocus` attribute: the browser
     // honours that only during the initial parse, and this panel is mounted
     // long after by a parent re-render (the old component's `autofocus`).
+    // Fine pointers only, as on the login page: on touch the visitor must
+    // first scan the QR with this very device's camera, and a keyboard
+    // raised over it helps no one.
     {
         let input_ref = input_ref.clone();
         use_effect_with((), move |_| {
-            if let Some(el) = input_ref.cast::<web_sys::HtmlInputElement>() {
-                let _ = el.focus();
+            let fine_pointer = web_sys::window()
+                .and_then(|window| window.match_media("(pointer: fine)").ok().flatten())
+                .map(|query| query.matches())
+                .unwrap_or(false);
+            if fine_pointer {
+                if let Some(el) = input_ref.cast::<web_sys::HtmlInputElement>() {
+                    let _ = el.focus();
+                }
             }
             || {}
         });
@@ -313,6 +322,8 @@ pub fn enrollment_form(props: &EnrollmentFormProps) -> Html {
                     class="qr"
                     src={props.enrollment.qr_data_url.clone()}
                     alt="管理员认证器绑定二维码"
+                    width="192"
+                    height="192"
                 />
             </div>
 
@@ -321,6 +332,7 @@ pub fn enrollment_form(props: &EnrollmentFormProps) -> Html {
                 <input
                     ref={input_ref}
                     id="enrollment-code"
+                    name="totp_code"
                     class="input"
                     type="text"
                     value={(*code).clone()}
@@ -329,6 +341,7 @@ pub fn enrollment_form(props: &EnrollmentFormProps) -> Html {
                     pattern="[0-9]{6}"
                     maxlength="6"
                     autocomplete="one-time-code"
+                    spellcheck="false"
                 />
 
                 { error_block }

@@ -15,7 +15,7 @@
 //! the `Renderer::new()` body default — the unused `<div id="app">` the Task 1
 //! review flagged is now the mount point the old shell always intended.
 
-use wasm_bindgen::{closure::Closure, JsCast};
+use wasm_bindgen::{JsCast, closure::Closure};
 
 use nubeshelf_frontend::app::App;
 use nubeshelf_frontend::lib::path::canonical_pathname;

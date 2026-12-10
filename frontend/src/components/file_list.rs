@@ -61,6 +61,15 @@ const HEADINGS: [(&str, bool, Option<SortBy>); 5] = [
 fn file_list_style() -> Style {
     Style::new(css!(
         r##"
+        /* Named container for the list header: at narrow listing widths
+           the header drops the same columns the rows drop (see the
+           `file-row` container in `FileCard`, whose thresholds must stay
+           in step with the two below — header and rows are two views of
+           one geometry, and a header naming a column its rows dropped
+           would misalign every label). */
+        container-type: inline-size;
+        container-name: listing;
+
         /* --- the 2000-item cap --- */
         & .banner {
             margin: 0 0 var(--space-3);
@@ -145,6 +154,36 @@ fn file_list_style() -> Style {
             color: var(--muted);
             text-align: center;
         }
+
+        /* Narrow listing: the date column (the widest secondary, 10rem)
+           goes first, then the type column — the name keeps the room.
+           The track list loses exactly the dropped tracks, so the
+           remaining labels stay over their values. The list itself is
+           shortened through the shared `--listing-row-columns` variable
+           rather than a second track list here: the header above and
+           every row in `FileCard` read that variable, so one override
+           on `.list` (a descendant of this container — a container
+           never styles itself) moves both, and the variable's consumers
+           cannot drift from the header that labels them. */
+        @container listing (max-width: 640px) {
+            & .list {
+                --listing-row-columns: 1.5rem minmax(0, 1fr) 4rem 6rem 2.5rem;
+            }
+
+            & .col-date {
+                display: none;
+            }
+        }
+
+        @container listing (max-width: 480px) {
+            & .list {
+                --listing-row-columns: 1.5rem minmax(0, 1fr) 6rem 2.5rem;
+            }
+
+            & .col-kind {
+                display: none;
+            }
+        }
         "##
     ))
     .expect("built-in component stylesheet must parse")
@@ -154,7 +193,7 @@ fn file_list_style() -> Style {
 pub fn file_list(props: &FileListProps) -> Html {
     let style = file_list_style();
     let banner = if props.truncated {
-        html! { <p class="banner" role="status">{ "仅显示前 2000 项" }</p> }
+        html! { <p class="banner" role="status">{ "仅显示前 2000\u{00a0}项" }</p> }
     } else {
         Html::default()
     };
@@ -209,10 +248,19 @@ pub fn file_list(props: &FileListProps) -> Html {
                             };
                             let on_sort = props.on_sort.clone();
                             let onclick = Callback::from(move |_| on_sort.emit(by));
+                            // The `col-*` class is the cell's column name:
+                            // the container queries above drop whole
+                            // columns by it (`.col-date`, then `.col-kind`
+                            // for the plain label below).
+                            let col = match by {
+                                SortBy::Name => "col-name",
+                                SortBy::Size => "col-size",
+                                SortBy::Modified => "col-date",
+                            };
                             let class = if *right {
-                                "head-sort right"
+                                format!("head-sort right {col}")
                             } else {
-                                "head-sort"
+                                format!("head-sort {col}")
                             };
                             let arrow = if active {
                                 html! {
@@ -234,10 +282,18 @@ pub fn file_list(props: &FileListProps) -> Html {
                             }
                         }
                         None => {
-                            if *right {
-                                html! { <span class="right">{ *label }</span> }
+                            // 类型 is the second column `col-kind` drops at
+                            // the narrow breakpoint; 操作 (`col-actions`)
+                            // stays at every width.
+                            let col = if *label == "类型" {
+                                "col-kind"
                             } else {
-                                html! { <span>{ *label }</span> }
+                                "col-actions"
+                            };
+                            if *right {
+                                html! { <span class={format!("right {col}")}>{ *label }</span> }
+                            } else {
+                                html! { <span class={col}>{ *label }</span> }
                             }
                         }
                     })
@@ -260,5 +316,37 @@ pub fn file_list(props: &FileListProps) -> Html {
             { banner }
             { body }
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_header_reflows_by_the_listing_container() {
+        let css = file_list_style().get_style_str().to_string();
+        assert!(
+            css.contains("container-name: listing") && css.contains("@container listing"),
+            "listing container query missing:\n{css}"
+        );
+        // The narrow track lists must lose exactly the dropped columns:
+        // date first (640px), then kind (480px) — the same thresholds the
+        // rows use in `FileCard`'s `file-row` container. They travel
+        // through the shared variable (a row is its own container and
+        // cannot shorten its own wrapper track list), so both the header
+        // and the rows shorten from this one override.
+        assert!(
+            css.contains("col-date"),
+            "date cell must be droppable:\n{css}"
+        );
+        assert!(
+            css.contains("col-kind"),
+            "kind cell must be droppable:\n{css}"
+        );
+        assert!(
+            css.contains("--listing-row-columns: 1.5rem minmax(0, 1fr) 6rem 2.5rem"),
+            "narrowest shared track list missing:\n{css}"
+        );
     }
 }

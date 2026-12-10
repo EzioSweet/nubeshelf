@@ -15,16 +15,16 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use stylist::css;
 use stylist::Style;
-use wasm_bindgen::closure::Closure;
+use stylist::css;
 use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::JsFuture;
 use yew::prelude::*;
 
-use crate::api::{refresh_search, search_path, ApiError};
+use crate::api::{ApiError, refresh_search, search_path};
 use crate::components::copy_link_button::CopyLinkButton;
-use crate::components::flat_icon::{icon_for_entry, FlatIcon};
+use crate::components::flat_icon::{FlatIcon, icon_for_entry};
 use crate::lib::format::{east_offset_minutes, format_date, format_size};
 use crate::lib::path::parent_path;
 use crate::state::progress::progress_label;
@@ -89,6 +89,13 @@ async fn sleep_ms(ms: i32) {
 fn search_results_style() -> Style {
     Style::new(css!(
         r##"
+        /* Named container for the results list: a row's columns answer to
+           the width this section actually gets inside the browser
+           column (capped, padded, or split-screen shrunk), not to the
+           viewport — the same section in a narrow pane must drop its
+           date column even on a wide screen. */
+        container-type: inline-size;
+        container-name: search-results;
         display: flex;
         flex-direction: column;
         gap: var(--space-3);
@@ -104,6 +111,7 @@ fn search_results_style() -> Style {
             margin: 0;
             font-size: 1rem;
             font-weight: 500;
+            text-wrap: balance;
         }
 
         & .term {
@@ -300,7 +308,7 @@ fn search_results_style() -> Style {
             justify-self: end;
         }
 
-        @media (max-width: 640px) {
+        @container search-results (max-width: 640px) {
             & .date {
                 display: none;
             }
@@ -310,7 +318,7 @@ fn search_results_style() -> Style {
             }
         }
 
-        @media (max-width: 480px) {
+        @container search-results (max-width: 480px) {
             & .size {
                 display: none;
             }
@@ -453,7 +461,7 @@ pub fn search_results(props: &SearchResultsProps) -> Html {
     let on_clear_click = Callback::from(move |_| on_clear.emit(()));
 
     let body = match &*outcome {
-        Outcome::Loading => html! { <p class="state-text">{ "加载中…" }</p> },
+        Outcome::Loading => html! { <p class="state-text" role="status">{ "加载中…" }</p> },
         Outcome::Building => html! {
             <div class="state">
                 <p class="state-title">{ "正在建立搜索索引…" }</p>
@@ -487,14 +495,14 @@ pub fn search_results(props: &SearchResultsProps) -> Html {
                         <h2 class="title">{ "全盘搜索" }</h2>
                         <span class="term" title={props.query.clone()}>{ props.query.clone() }</span>
                         <span class="count" role="status">
-                            { format!("{} 项", resp.items.len()) }
+                            { format!("{}\u{00a0}项", resp.items.len()) }
                         </span>
                         <button class="clear" type="button" onclick={on_clear_click.clone()}>
                             { "清除搜索" }
                         </button>
                     </div>
                     if resp.truncated {
-                        <p class="banner" role="status">{ "仅显示前 2000 项" }</p>
+                        <p class="banner" role="status">{ "仅显示前 2000\u{00a0}项" }</p>
                     }
                     if resp.error.is_some() {
                         <p class="banner" role="status">{ "索引更新失败，显示上次的结果。" }</p>
@@ -537,6 +545,20 @@ mod tests {
             message: message.to_string(),
             status: 500,
         }
+    }
+
+    #[test]
+    fn search_rows_reflow_by_the_results_container() {
+        let css = search_results_style().get_style_str().to_string();
+        assert!(
+            css.contains("container-name: search-results")
+                && css.contains("@container search-results"),
+            "search-results container query missing:\n{css}"
+        );
+        assert!(
+            !css.contains("@media (max-width:"),
+            "viewport breakpoints must be gone:\n{css}"
+        );
     }
 
     #[test]

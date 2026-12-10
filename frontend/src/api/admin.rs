@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::types::Enrollment;
 
-use super::client::{json_body, request, ApiError, Method, OkResponse};
+use super::client::{ApiError, Method, OkResponse, json_body, request};
 use super::setup::CodeBody;
 
 /// The body of `POST /api/admin/migrate`: the instance's old site password, sent verbatim.

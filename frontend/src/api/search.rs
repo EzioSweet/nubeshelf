@@ -8,7 +8,7 @@
 
 use crate::types::SearchResponse;
 
-use super::client::{api_url, request, ApiError, Method};
+use super::client::{ApiError, Method, api_url, request};
 
 /// `GET /api/search?q=…` — name search over the whole drive index.
 pub async fn search_path(q: &str) -> Result<SearchResponse, ApiError> {

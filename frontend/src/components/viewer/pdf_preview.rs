@@ -14,8 +14,8 @@
 //! or missing file shows whatever the browser paints for the error
 //! response — and nobody should add a spinner that can never turn red.
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use yew::prelude::*;
 
 use crate::api::preview_url;

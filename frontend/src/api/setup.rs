@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::types::{Enrollment, StreamMode};
 
-use super::client::{json_body, request, ApiError, Method, OkResponse};
+use super::client::{ApiError, Method, OkResponse, json_body, request};
 
 /// The address that starts the Microsoft sign-in; the browser follows the 302 itself.
 pub const AUTH_START_PATH: &str = "/api/auth/start";

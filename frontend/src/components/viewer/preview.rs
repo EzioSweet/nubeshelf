@@ -289,7 +289,7 @@ pub fn player_item_id(item: Option<&Item>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lib::sort::{sort_items, SortBy, SortDir};
+    use crate::lib::sort::{SortBy, SortDir, sort_items};
 
     fn item(name: &str, kind: ItemKind) -> Item {
         Item {

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::lib::path::normalize_drive_path;
 use crate::types::ListResponse;
 
-use super::client::{api_url, json_body, request, ApiError, Method};
+use super::client::{ApiError, Method, api_url, json_body, request};
 
 fn list_url(path: &str) -> String {
     let normalized = normalize_drive_path(path);

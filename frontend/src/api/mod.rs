@@ -18,23 +18,23 @@ pub use admin::{
     confirm_admin_enrollment, get_admin_enrollment, keeps_qr_on_failure, migrate_legacy,
     post_admin_login, recover_admin, start_otp_reset,
 };
-pub use browser::{list_path, post_unlock, UnlockResponse};
+pub use browser::{UnlockResponse, list_path, post_unlock};
 pub use client::{
-    api_url, get_config, get_me, parse_error_body, request, request_text, ApiError, Method,
-    OkResponse,
+    ApiError, Method, OkResponse, api_url, get_config, get_me, parse_error_body, request,
+    request_text,
 };
 pub use preview::{
     absolute_download_url, download_url, preview_url, raw_text, stream_url, thumb_url,
 };
 pub use search::{refresh_search, search_path};
 pub use settings::{
+    CREDENTIAL_FIELDS, CredentialField, SETTINGS_FIELDS, SettingsForm, SettingsPayload,
     build_settings_payload, credential_changes, get_settings, is_blank, is_known_mode,
-    put_settings, settings_form_from_view, CredentialField, SettingsForm, SettingsPayload,
-    CREDENTIAL_FIELDS, SETTINGS_FIELDS,
+    put_settings, settings_form_from_view,
 };
 pub use setup::{
-    cancel_setup, confirm_setup, default_redirect_uri, default_setup_form, get_setup_qr,
-    join_tenant, post_logout, post_setup, setup_payload_from_form, split_tenant, SetupForm,
-    SetupPayload, TenantChoice, TenantField, AUTH_START_PATH,
+    AUTH_START_PATH, SetupForm, SetupPayload, TenantChoice, TenantField, cancel_setup,
+    confirm_setup, default_redirect_uri, default_setup_form, get_setup_qr, join_tenant,
+    post_logout, post_setup, setup_payload_from_form, split_tenant,
 };
 pub use state::put_progress;

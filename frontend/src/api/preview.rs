@@ -13,7 +13,7 @@
 //! Every URL here is built by [`api_url`](super::client::api_url), never by concatenation: a
 //! drive path carries `#`, `%`, `+` and Chinese, and an unescaped `#` would silently truncate it.
 
-use super::client::{api_url, request_text, ApiError, Method};
+use super::client::{ApiError, Method, api_url, request_text};
 
 fn path_param(path: &str) -> (&'static str, Option<String>) {
     ("path", Some(path.to_string()))

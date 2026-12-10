@@ -264,6 +264,14 @@ pub fn view_mode_toggle(props: &ViewModeToggleProps) -> Html {
 fn browser_view_style() -> Style {
     Style::new(css!(
         r##"
+        /* Named container for this view's own chrome: the toolbar and the
+           README card reflow by the width this column actually gets
+           (capped at 67.5rem, shrunk by split screens / zoom), not by the
+           viewport. Nested components carry their own named containers
+           (`listing`, `search-results`), so their queries never resolve
+           against this one by accident. */
+        container-type: inline-size;
+        container-name: browser;
         display: flex;
         flex: 1;
         flex-direction: column;
@@ -515,6 +523,23 @@ fn browser_view_style() -> Style {
         /* The previous listing, kept on screen (and dimmed) while the next one is in flight. */
         & .stale {
             opacity: 0.5;
+        }
+
+        /* Narrow column: the in-directory search takes the toolbar's
+           first row outright (the pill pattern the top bar uses), and
+           the README card drops its redundant tag chip — the card's
+           title already says what it is. */
+        @container browser (max-width: 640px) {
+            & .search {
+                flex: 1 1 100%;
+                max-width: none;
+            }
+        }
+
+        @container browser (max-width: 480px) {
+            & .readme-tag {
+                display: none;
+            }
         }
 
         "##
@@ -896,7 +921,7 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
                 // The modal covers this; the line behind it says why the page is otherwise blank.
                 html! { <p class="state-text">{ "此目录已加锁，请在浮层中输入口令。" }</p> }
             } else if state.loading && state.items.is_empty() {
-                html! { <p class="state-text">{ "加载中…" }</p> }
+                html! { <p class="state-text" role="status">{ "加载中…" }</p> }
             } else if let Some(term) = &global_q {
                 html! {
                     <crate::components::search_results::SearchResults
@@ -913,7 +938,7 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
                 // only ever saw the loaded prefix, and hiding that would
                 // misread a no-match as "the file is not there".
                 let banner = if state.truncated {
-                    html! { <p class="banner" role="status">{ "仅显示前 2000 项" }</p> }
+                    html! { <p class="banner" role="status">{ "仅显示前 2000\u{00a0}项" }</p> }
                 } else {
                     Html::default()
                 };
@@ -1035,7 +1060,7 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
         .collect();
 
     html! {
-        <main class={root_class}>
+        <main id="main-content" class={root_class}>
             <div class="crumbs">
                 <crate::components::breadcrumb::Breadcrumb path={state.path.clone()} />
             </div>
@@ -1059,7 +1084,7 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
                 }
                 if searching && global_q.is_none() {
                     <span class="count" role="status">
-                        { format!("筛选出 {} 项", visible_items.len()) }
+                        { format!("筛选出 {}\u{00a0}项", visible_items.len()) }
                     </span>
                 }
                 <ViewModeToggle mode={*mode} on_change={choose_mode} />
@@ -1083,6 +1108,11 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
                         } else {
                             "当前降序，点击改为升序"
                         }}
+                        aria-label={if sort_dir == SortDir::Asc {
+                            "当前升序，点击改为降序"
+                        } else {
+                            "当前降序，点击改为升序"
+                        }}
                         onclick={on_toggle_dir}
                     >
                         { if sort_dir == SortDir::Asc { "↑" } else { "↓" } }
@@ -1091,7 +1121,7 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
                 }
             </div>
 
-            <div class={if stale { "stale" } else { "" }}>
+            <div class={if stale { "stale" } else { "" }} aria-busy={if stale { "true" } else { "false" }}>
                 { body }
             </div>
 
@@ -1105,6 +1135,15 @@ pub fn browser_view(props: &BrowserViewProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_view_reflows_by_its_own_container_not_the_viewport() {
+        let css = browser_view_style().get_style_str().to_string();
+        assert!(
+            css.contains("container-name: browser") && css.contains("@container browser"),
+            "browser container query missing:\n{css}"
+        );
+    }
 
     #[test]
     fn readme_entry_matches_case_insensitively_but_only_files() {

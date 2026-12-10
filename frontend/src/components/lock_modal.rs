@@ -18,8 +18,8 @@
 //! open with the backend's message showing. Success closes the modal by the
 //! parent clearing its lock state, not by anything here.
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use wasm_bindgen::JsCast;
 use yew::prelude::*;
 
@@ -55,7 +55,13 @@ fn lock_modal_style() -> Style {
         display: flex;
         align-items: center;
         justify-content: center;
+        /* Full-bleed scrim: keep the panel clear of the notch/home-indicator
+           bands on each side (the top bar's max() pattern, for all edges). */
         padding: var(--space-4);
+        padding-top: max(var(--space-4), env(safe-area-inset-top));
+        padding-bottom: max(var(--space-4), env(safe-area-inset-bottom));
+        padding-left: max(var(--space-4), env(safe-area-inset-left));
+        padding-right: max(var(--space-4), env(safe-area-inset-right));
         background: var(--overlay);
         /* Above the topbar and anything the view scrolls under it. */
         z-index: 20;
@@ -345,11 +351,13 @@ pub fn lock_modal(props: &LockModalProps) -> Html {
                     <input
                         ref={input_ref}
                         id="lockPassword"
+                        name="folder_password"
                         class="input"
                         type="password"
                         value={(*password).clone()}
                         oninput={on_input}
                         autocomplete="off"
+                        spellcheck="false"
                     />
 
                     { error_block }

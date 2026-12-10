@@ -11,8 +11,8 @@ pub mod viewer_overlay;
 pub use audio_bar::{AudioBar, AudioBarProps};
 pub use image_nav::{image_sequence, next_image};
 pub use preview::{
-    describe_preview_failure, find_item, viewer_for, viewer_for_path, viewer_label,
-    wants_thumbnail, ViewerKind,
+    ViewerKind, describe_preview_failure, find_item, viewer_for, viewer_for_path, viewer_label,
+    wants_thumbnail,
 };
 pub use video_player::{VideoPlayer, VideoPlayerProps};
 pub use viewer_overlay::{ViewerOverlay, ViewerOverlayProps};

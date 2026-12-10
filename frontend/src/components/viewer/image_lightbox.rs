@@ -17,11 +17,12 @@
 //! icon: an `<img>` cannot read the response body, so the copy says what the
 //! visitor can act on (close and retry) instead of inventing a cause.
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use yew::prelude::*;
 
 use crate::api::stream_url;
+use crate::lib::path::display_name;
 
 #[derive(Properties, PartialEq)]
 pub struct ImageLightboxProps {
@@ -134,10 +135,10 @@ pub fn image_lightbox(props: &ImageLightboxProps) -> Html {
     };
 
     let picture = if *failed {
-        html! { <p class="error">{ "图片无法加载，可能是目录已加锁或文件已删除。" }</p> }
+        html! { <p class="error" role="status">{ "图片无法加载，可能是目录已加锁或文件已删除。" }</p> }
     } else {
         html! {
-            <img class="image" src={stream_url(&props.path)} alt={props.path.clone()} onerror={on_error} />
+            <img class="image" src={stream_url(&props.path)} alt={display_name(&props.path).to_string()} onerror={on_error} />
         }
     };
 
@@ -146,7 +147,9 @@ pub fn image_lightbox(props: &ImageLightboxProps) -> Html {
             let on_prev = on_prev.clone();
             let onclick = Callback::from(move |_| on_prev.emit(()));
             html! {
-                <button class="arrow prev" type="button" {onclick} title="上一张（←）">{ "‹" }</button>
+                <button class="arrow prev" type="button" {onclick} title="上一张（←）" aria-label="上一张">
+                    <span aria-hidden="true">{ "‹" }</span>
+                </button>
             }
         }
         None => Html::default(),
@@ -156,7 +159,9 @@ pub fn image_lightbox(props: &ImageLightboxProps) -> Html {
             let on_next = on_next.clone();
             let onclick = Callback::from(move |_| on_next.emit(()));
             html! {
-                <button class="arrow next" type="button" {onclick} title="下一张（→）">{ "›" }</button>
+                <button class="arrow next" type="button" {onclick} title="下一张（→）" aria-label="下一张">
+                    <span aria-hidden="true">{ "›" }</span>
+                </button>
             }
         }
         None => Html::default(),

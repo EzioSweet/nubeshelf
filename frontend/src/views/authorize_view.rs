@@ -14,8 +14,8 @@
 //!   button. What they get is the fact — the admin has not connected
 //!   OneDrive yet — and the way to become the person who can.
 
-use stylist::css;
 use stylist::Style;
+use stylist::css;
 use yew::prelude::*;
 use yew_router::prelude::*;
 
@@ -164,7 +164,7 @@ pub fn authorize_view(props: &AuthorizeViewProps) -> Html {
     };
 
     html! {
-        <main class={style.get_class_name().to_string()}>
+        <main id="main-content" class={style.get_class_name().to_string()}>
             <div class="card">
                 <h1 class="title">{ "还差最后一步" }</h1>
                 <p class="text">

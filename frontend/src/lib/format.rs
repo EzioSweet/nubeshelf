@@ -6,8 +6,8 @@
 //! to the component layer, which hands the visitor's own offset in).
 
 use crate::types::ItemKind;
-use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 /// The units a byte count is scaled through; 1024-based, as file managers conventionally are.
 const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
